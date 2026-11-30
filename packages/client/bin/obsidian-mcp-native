@@ -1484,6 +1484,29 @@ def has_unresolved_snapshot(state):
     )
 
 
+def source_child_has_pending(child, session):
+    try:
+        with state_lock(child, session, create=False, wait=0) as (state, _):
+            if state is not None and unresolved_reasons(state):
+                return True
+    except FileNotFoundError:
+        pass
+    except BlockingIOError:
+        raise NativeError(
+            "SESSION_WORKSPACE_CHANGED; capture state is busy, retry the transition"
+        ) from None
+    except NativeError as error:
+        raise NativeError(
+            "SESSION_WORKSPACE_CHANGED; original workspace path missing; "
+            f"source state unreadable ({error})"
+        ) from None
+    try:
+        directory = checked_state_directory(child)
+    except FileNotFoundError:
+        return False
+    return any(p.name.startswith(".capture-") for p in streamed_entries(directory))
+
+
 def carried_evidence_refusal(state, repositories):
     if state is None:
         return None
@@ -2433,28 +2456,9 @@ def user_hook(home, profile, event):
             if record is not None and record["workspace"] != key:
                 if not verify_managed_worktree_transition(record, project, mode):
                     bound = record.get("project")
-                    try:
-                        bound_exists = Path(bound).is_dir() if bound else False
-                    except (OSError, RuntimeError):
-                        bound_exists = False
-                    if not bound_exists:
+                    if not bound or not Path(bound).is_dir():
                         child = home / "workspaces" / record["workspace"]
-                        has_pending = False
-                        try:
-                            with state_lock(child, session, wait=0) as (child_state, _):
-                                has_pending = (
-                                    child_state is not None
-                                    and (
-                                        child_state.get("disposition") in ("open", "pending")
-                                        or bool(unresolved_reasons(child_state))
-                                    )
-                                ) or any(
-                                    p.name.startswith(".capture-")
-                                    for p in streamed_entries(checked_state_directory(child))
-                                )
-                        except Exception:
-                            has_pending = True
-                        if has_pending:
+                        if source_child_has_pending(child, session):
                             raise NativeError(
                                 "SESSION_WORKSPACE_CHANGED; original workspace path missing with pending evidence"
                             )

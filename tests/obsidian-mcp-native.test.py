@@ -7285,6 +7285,22 @@ module.hook(home, descriptor, json.loads(event))
         )
         self.assert_refusal_left_binding(worktree_key)
 
+    def test_missing_source_workspace_reports_busy_state_as_busy(self):
+        worktree_key, worktree_child = self.missing_source_worktree()
+        lock = worktree_child / "capture-state" / (self.session_key("session-1") + ".lock")
+        descriptor = os.open(lock, os.O_RDWR)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            advisory = self.hook("UserPromptSubmit", cwd=str(self.project), prompt="next")
+        finally:
+            os.close(descriptor)
+        self.assertIn(
+            "SESSION_WORKSPACE_CHANGED; capture state is busy, retry the transition",
+            json.dumps(advisory),
+        )
+        self.assertNotIn("pending evidence", json.dumps(advisory))
+        self.assert_refusal_left_binding(worktree_key)
+
     def test_managed_worktree_transition_refuses_busy_session_state(self):
         self.configure()
         self.hook("UserPromptSubmit", prompt="original")
