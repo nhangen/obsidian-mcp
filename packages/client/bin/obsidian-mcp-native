@@ -2427,18 +2427,49 @@ def user_hook(home, profile, event):
                 index = archive_index(home, session)
                 if hot is None and active >= MAX_DRAIN_SESSIONS:
                     raise NativeError("DRAIN_SESSION_LIMIT")
-            record, path = read_binding(home, session)
+            record, path = read_binding(home, session, restore=False)
             project, mode = event_workspace(event)
             key = workspace_key(project, mode)
             if record is not None and record["workspace"] != key:
                 if not verify_managed_worktree_transition(record, project, mode):
+                    bound = record.get("project")
+                    try:
+                        bound_exists = Path(bound).is_dir() if bound else False
+                    except (OSError, RuntimeError):
+                        bound_exists = False
+                    if not bound_exists:
+                        child = home / "workspaces" / record["workspace"]
+                        has_pending = False
+                        try:
+                            with state_lock(child, session, wait=0) as (child_state, _):
+                                has_pending = (
+                                    child_state is not None
+                                    and (
+                                        child_state.get("disposition") in ("open", "pending")
+                                        or bool(unresolved_reasons(child_state))
+                                    )
+                                ) or any(
+                                    p.name.startswith(".capture-")
+                                    for p in streamed_entries(checked_state_directory(child))
+                                )
+                        except Exception:
+                            has_pending = True
+                        if has_pending:
+                            raise NativeError(
+                                "SESSION_WORKSPACE_CHANGED; original workspace path missing with pending evidence"
+                            )
+                        raise NativeError(
+                            "SESSION_WORKSPACE_CHANGED; original workspace path missing"
+                        )
                     raise NativeError("SESSION_WORKSPACE_CHANGED")
-                if "archiveGeneration" in record:
+                if index is not None:
                     raise NativeError(
                         "SESSION_WORKSPACE_CHANGED; restore the retained archive "
                         "before a workspace transition"
                     )
                 record = rebind_workspace(home, profile, record, path, project, mode)
+            elif index is not None and index.get("location") == "archive":
+                record, path = read_binding(home, session, restore=True)
             if record is None:
                 if event.get("hook_event_name") != "UserPromptSubmit":
                     raise NativeError("PROMPT_EVENT_REQUIRED")

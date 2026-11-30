@@ -7165,6 +7165,28 @@ module.hook(home, descriptor, json.loads(event))
         self.terminal_session()
         self.hook("UserPromptSubmit", session_id="other", prompt="Other")
         worktree = self.add_worktree()
+        index_path = self.home / "archive" / self.session_key("session-1") / "index.json"
+        self.assertEqual(json.loads(index_path.read_text())["location"], "archive")
+        advisory = self.hook("UserPromptSubmit", cwd=str(worktree), prompt="next")
+        self.assertIn(
+            "SESSION_WORKSPACE_CHANGED; restore the retained archive",
+            json.dumps(advisory),
+        )
+        self.assertEqual(json.loads(index_path.read_text())["location"], "archive")
+        self.assertFalse(
+            (self.home / "workspaces" / self.workspace_key(worktree)).exists()
+        )
+
+    def test_managed_worktree_transition_refuses_restored_hot_archive(self):
+        self.configure()
+        self.terminal_session()
+        self.hook("UserPromptSubmit", session_id="other", prompt="Other")
+        # Restore session-1 in the original workspace
+        self.hook("UserPromptSubmit", session_id="session-1", prompt="Resume in original")
+        index_path = self.home / "archive" / self.session_key("session-1") / "index.json"
+        self.assertEqual(json.loads(index_path.read_text())["location"], "hot")
+        self.assertIn("archiveGeneration", self.binding())
+        worktree = self.add_worktree()
         advisory = self.hook("UserPromptSubmit", cwd=str(worktree), prompt="next")
         self.assertIn(
             "SESSION_WORKSPACE_CHANGED; restore the retained archive",
@@ -7172,6 +7194,59 @@ module.hook(home, descriptor, json.loads(event))
         )
         self.assertFalse(
             (self.home / "workspaces" / self.workspace_key(worktree)).exists()
+        )
+
+    def test_managed_worktree_transition_reports_missing_source_workspace(self):
+        self.configure()
+        worktree = self.add_worktree()
+        self.hook("UserPromptSubmit", cwd=str(worktree), prompt="in worktree")
+        worktree_child = self.home / "workspaces" / self.workspace_key(worktree)
+        state_path = self.session_state(worktree_child)
+        state = json.loads(state_path.read_bytes())
+        result = self.cli(
+            "skip",
+            "--home",
+            str(self.home),
+            "--session",
+            self.session_key("session-1"),
+            "--turn",
+            state["turn"],
+            "--reason",
+            "no_meaningful_work",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        shutil.rmtree(str(worktree))
+        advisory = self.hook("UserPromptSubmit", cwd=str(self.project), prompt="next")
+        self.assertIn(
+            "SESSION_WORKSPACE_CHANGED; original workspace path missing",
+            json.dumps(advisory),
+        )
+        self.assertNotIn("with pending evidence", json.dumps(advisory))
+
+    def test_managed_worktree_transition_reports_missing_source_workspace_with_pending_evidence(self):
+        self.configure()
+        worktree = self.add_worktree()
+        self.hook("UserPromptSubmit", cwd=str(worktree), prompt="in worktree")
+        worktree_child = self.home / "workspaces" / self.workspace_key(worktree)
+        state_path = self.session_state(worktree_child)
+        state = json.loads(state_path.read_bytes())
+        state["commits"]["f0" * 31 + "aa"] = dict(
+            status="pending",
+            event=dict(
+                schemaVersion=1,
+                event="git.commit",
+                outcome="success",
+                repository=str(worktree),
+                commit="0" * 40,
+            ),
+            metadata={},
+        )
+        state_path.write_text(json.dumps(state))
+        shutil.rmtree(str(worktree))
+        advisory = self.hook("UserPromptSubmit", cwd=str(self.project), prompt="next")
+        self.assertIn(
+            "SESSION_WORKSPACE_CHANGED; original workspace path missing with pending evidence",
+            json.dumps(advisory),
         )
 
     def test_managed_worktree_transition_refuses_busy_session_state(self):
