@@ -7241,7 +7241,11 @@ module.hook(home, descriptor, json.loads(event))
         self.assert_refusal_left_binding(worktree_key)
 
     def test_missing_source_workspace_reports_open_turn_as_pending(self):
-        worktree_key, _ = self.missing_source_worktree(skip=False)
+        worktree_key, worktree_child = self.missing_source_worktree(skip=False)
+        state_path = self.session_state(worktree_child)
+        state = json.loads(state_path.read_bytes())
+        state["disposition"] = "open"
+        state_path.write_text(json.dumps(state))
         advisory = self.hook("UserPromptSubmit", cwd=str(self.project), prompt="next")
         self.assertIn(
             "SESSION_WORKSPACE_CHANGED; original workspace path missing with pending evidence",

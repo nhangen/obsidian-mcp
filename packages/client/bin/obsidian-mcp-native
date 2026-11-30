@@ -1487,7 +1487,10 @@ def has_unresolved_snapshot(state):
 def source_child_has_pending(child, session):
     try:
         with state_lock(child, session, create=False, wait=0) as (state, _):
-            if state is not None and unresolved_reasons(state):
+            if state is not None and (
+                state.get("disposition") in ("open", "pending")
+                or unresolved_reasons(state)
+            ):
                 return True
     except FileNotFoundError:
         pass
