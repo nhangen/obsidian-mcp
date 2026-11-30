@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmod, mkdtemp, mkdir, readFile, writeFile, rm, symlink } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, readFile, readdir, writeFile, rm, symlink } from "node:fs/promises";
 import { readFileSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -374,6 +374,40 @@ test("stdio server exposes read-only tools with clean MCP framing", async (t) =>
   assert.equal(server.messages.some((message) => message.parseFailure), false);
   assert.equal(server.trailing(), "");
   assert.doesNotMatch(server.stderr(), /stdout|MCP message/i);
+});
+
+test("stdio read profile rejects a direct write tool call without changing the vault", async (t) => {
+  const fixture = await mkdtemp(join(tmpdir(), "mcp-stdio-read-profile-"));
+  const vault = join(fixture, "vault");
+  const config = join(fixture, "obsidian.local.md");
+  await mkdir(vault);
+  await writeFile(config, `---\nvault_path: ${vault}\n---\n`);
+
+  const server = startServer(config, { MCP_STDIO_PROFILE: "read" });
+  t.after(async () => {
+    server.child.stdin.end();
+    if (server.child.exitCode === null && server.child.signalCode === null) {
+      await once(server.child, "close");
+    }
+    await rm(fixture, { recursive: true, force: true });
+  });
+
+  await server.request({
+    jsonrpc: "2.0", id: 1, method: "initialize",
+    params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "read-profile-test", version: "1" } },
+  }, 1);
+  server.notification({ jsonrpc: "2.0", method: "notifications/initialized" });
+  const result = await server.request({
+    jsonrpc: "2.0", id: 2, method: "tools/call",
+    params: {
+      name: "obsidian_keeper_save",
+      arguments: { title: "Must not save", body: "Read-only boundary", resolved: true, folder_hint: "Inbox" },
+    },
+  }, 2);
+
+  assert.equal(result.error?.code, -32602);
+  assert.equal(result.error?.message, "Tool obsidian_keeper_save not found");
+  assert.deepEqual(await readdir(vault), []);
 });
 
 test("stdio write profile exposes write tools only when explicitly enabled", async (t) => {

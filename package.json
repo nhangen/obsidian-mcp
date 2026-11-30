@@ -45,6 +45,9 @@
     "monitor": "node monitor.mjs",
     "start": "node dist/stdio.mjs",
     "start:http": "node dist/http.mjs",
+    "lint": "eslint eslint.config.mjs monitor.mjs src scripts test --max-warnings 0",
+    "pretest:coverage": "npm run build",
+    "test:coverage": "node --experimental-test-coverage --test-coverage-include='src/**' --test-coverage-lines=90 --test-coverage-branches=80 --test-coverage-functions=90 --test test/*.test.mjs",
     "test": "node --test test/*.test.mjs"
   },
   "engines": {
@@ -57,6 +60,7 @@
   "devDependencies": {
     "@types/node": "24.5.2",
     "esbuild": "0.28.2",
+    "eslint": "10.16.0",
     "typescript": "5.9.2"
   }
 }
