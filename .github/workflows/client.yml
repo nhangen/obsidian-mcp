@@ -25,9 +25,13 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   shell-capture-helper:
-    runs-on: ubuntu-latest
+    runs-on: local-ci-27685571885f8b3e
     timeout-minutes: 15
     env:
       PYTHONDONTWRITEBYTECODE: '1'
@@ -51,7 +55,7 @@ jobs:
         run: bash tests/obsidian-mcp-helper-pack.test.sh
 
   portable-client:
-    runs-on: ubuntu-latest
+    runs-on: local-ci-27685571885f8b3e
     timeout-minutes: 20
     env:
       PYTHONDONTWRITEBYTECODE: '1'
