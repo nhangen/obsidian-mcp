@@ -127,6 +127,7 @@ jobs:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/mcp-v') && vars.MCP_NPM_PUBLISH_ENABLED == 'true'
     needs: [bundle, publish]
     runs-on: ubuntu-latest
+    environment: npm-release
     permissions:
       contents: read
       id-token: write

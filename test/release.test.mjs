@@ -148,7 +148,7 @@ test("release workflow builds immutable revisions and only publishes pushed tags
     ? join(packageRoot, ".github/workflows/mcp-release.yml")
     : join(repositoryRoot, ".github/workflows/mcp-release.yml");
   const workflow = await readFile(workflowPath, "utf8");
-  const publishJob = workflow.slice(workflow.indexOf("\n  publish:"));
+  const [publishJob, npmJob] = workflow.slice(workflow.indexOf("\n  publish:")).split("\n  publish-npm:");
 
   assert.match(workflow, /pull_request:/);
   assert.match(workflow, /inputs\.revision \|\| github\.sha/);
@@ -157,6 +157,10 @@ test("release workflow builds immutable revisions and only publishes pushed tags
   assert.match(publishJob, /if: github\.event_name == 'push' && startsWith\(github\.ref, 'refs\/tags\/mcp-v'\)/);
   assert.match(publishJob, /GitHub Release \$RELEASE_TAG already exists/);
   assert.doesNotMatch(publishJob, /gh release upload|--clobber/);
+  assert.match(npmJob, /if: github\.event_name == 'push' && startsWith\(github\.ref, 'refs\/tags\/mcp-v'\) && vars\.MCP_NPM_PUBLISH_ENABLED == 'true'/);
+  assert.match(npmJob, /needs: \[bundle, publish\]/);
+  assert.match(npmJob, /environment: npm-release/);
+  assert.match(npmJob, /id-token: write/);
   assert.match(workflow, /# v8\.0\.1/);
 });
 

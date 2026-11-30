@@ -472,11 +472,18 @@ of lines, 80% of branches, and 90% of functions. Run the same checks locally wit
 A pushed `mcp-vVERSION` tag must match the package version exactly. The workflow
 retains the tested tarball and release metadata as a CI artifact and inspects
 the npm tarball without uploading it. Tag builds publish both files as GitHub Release
-assets. For npm publication, configure an npm trusted publisher for
-`nhangen/obsidian-mcp` and `mcp-release.yml`, then set the GitHub repository
-variable `MCP_NPM_PUBLISH_ENABLED` to `true`. Only pushed release tags can
-publish, using the same tarball and OIDC rather than a long-lived npm token.
-The npm job runs a publication dry run before uploading.
+assets. Before enabling npm publication:
+
+1. Protect the `mcp-v*` tags so only release maintainers can create them.
+   Create the GitHub `npm-release` environment and restrict deployments to
+   those tags.
+2. In npm, authorize direct publishing for `nhangen/obsidian-mcp`,
+   workflow `mcp-release.yml`, and environment `npm-release`.
+3. Set the GitHub repository variable `MCP_NPM_PUBLISH_ENABLED` to `true`.
+
+The job uses OIDC and publishes the tested tarball. Its dry run does not verify
+OIDC authorization. If npm fails after the GitHub Release job succeeds, re-run
+failed jobs only so the workflow does not attempt to recreate the GitHub Release.
 
 The metadata is generated from the packed tarball. It records the source commit,
 package name and version, SHA-256 of the packaged `contract.json`, SHA-256 of the
