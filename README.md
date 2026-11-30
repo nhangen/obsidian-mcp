@@ -464,12 +464,27 @@ authenticated HTTP idempotency.
 
 ## Release and installation contract
 
-GitHub Actions is the release builder. A pushed `mcp-vVERSION` tag must match the
-package version exactly. The workflow checks out that tag, installs the locked
-dependencies, runs the package test suite, runs `npm pack`, and retains the
-resulting tarball and release metadata as a CI artifact. Tag builds also publish
-both files as GitHub Release assets. The workflow does not publish to the npm
-registry. A maintainer publishes the release tarball with `npm publish`.
+GitHub Actions runs ESLint and the server tests on Node 22 and 24 on Ubuntu and
+macOS before building a release candidate. V8 coverage for `src/` must meet 90%
+of lines, 80% of branches, and 90% of functions. Run the same checks locally with
+`npm run lint` and `npm run test:coverage`.
+
+A pushed `mcp-vVERSION` tag must match the package version exactly. The workflow
+retains the tested tarball and release metadata as a CI artifact and inspects
+the npm tarball without uploading it. Tag builds publish both files as GitHub Release
+assets. Before enabling npm publication:
+
+1. Configure a ruleset that restricts creation of `mcp-v*` tags to release
+   maintainers and prohibits updating or deleting existing release tags.
+   Create the GitHub `npm-release` environment and restrict deployments to
+   those tags.
+2. In npm, authorize direct publishing for `nhangen/obsidian-mcp`,
+   workflow `mcp-release.yml`, and environment `npm-release`.
+3. Set the GitHub repository variable `MCP_NPM_PUBLISH_ENABLED` to `true`.
+
+The job uses OIDC and publishes the tested tarball. Its dry run does not verify
+OIDC authorization. If npm fails after the GitHub Release job succeeds, re-run
+failed jobs only so the workflow does not attempt to recreate the GitHub Release.
 
 The metadata is generated from the packed tarball. It records the source commit,
 package name and version, SHA-256 of the packaged `contract.json`, SHA-256 of the

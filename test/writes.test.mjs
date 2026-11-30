@@ -1437,19 +1437,21 @@ test("stdio does not skip a pending append that matches content from another key
 test("stdio timeout and cancellation never report false write success and keep same-key retry safe", async (t) => {
   const { root, vaultPath, configPath } = await createFixtureVault();
   const server = startStdioServer(configPath, { MCP_KEEPER_SAVE_TIMEOUT_MS: "1000" });
+  const retryServer = startStdioServer(configPath, { MCP_KEEPER_SAVE_TIMEOUT_MS: "5000" });
   let holder;
   t.after(async () => {
     if (holder?.child.exitCode === null) holder.child.kill("SIGKILL");
-    if (!server.child.killed) server.child.stdin.end();
-    await once(server.child, "close").catch(() => {});
+    await Promise.all([stopChild(server.child), stopChild(retryServer.child)]);
     await rm(root, { recursive: true, force: true });
   });
 
-  await server.request({
-    jsonrpc: "2.0", id: 1, method: "initialize",
-    params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "test", version: "1.0" } },
-  }, 1);
-  server.notification({ jsonrpc: "2.0", method: "notifications/initialized" });
+  for (const client of [server, retryServer]) {
+    await client.request({
+      jsonrpc: "2.0", id: 1, method: "initialize",
+      params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "test", version: "1.0" } },
+    }, 1);
+    client.notification({ jsonrpc: "2.0", method: "notifications/initialized" });
+  }
 
   holder = await holdKeeperLock(vaultPath, root, "timeout");
   const timedOut = await server.request({
@@ -1468,14 +1470,14 @@ test("stdio timeout and cancellation never report false write success and keep s
   assert.deepEqual(timeoutOutcome.affected_paths, ["Inbox/Timed Out.md", "Inbox/INDEX.md"]);
   await holder.release();
 
-  const timeoutRetry = await server.request({
+  const timeoutRetry = await retryServer.request({
     jsonrpc: "2.0", id: 5, method: "tools/call",
     params: {
       name: "obsidian_keeper_save",
       arguments: { title: "Timed Out", body: "Timeout body", resolved: true, folder_hint: "Inbox", idempotency_key: "timeout-1", request_id: "timeout-retry" },
     },
   }, 5);
-  assert.equal(timeoutRetry.result.isError, false);
+  assert.equal(timeoutRetry.result.isError, false, JSON.stringify(timeoutRetry.result.structuredContent));
   assert.equal(timeoutRetry.result.structuredContent.status, "committed");
 
   holder = await holdKeeperLock(vaultPath, root, "timeout-keyless");
@@ -1510,14 +1512,14 @@ test("stdio timeout and cancellation never report false write success and keep s
   await holder.release();
   await assert.rejects(access(join(vaultPath, "Inbox", "Cancelled.md")));
 
-  const retried = await server.request({
+  const retried = await retryServer.request({
     jsonrpc: "2.0", id: 4, method: "tools/call",
     params: {
       name: "obsidian_keeper_save",
       arguments: { title: "Cancelled", body: "Cancellation body", resolved: true, folder_hint: "Inbox", idempotency_key: "cancel-1", request_id: "cancel-retry" },
     },
   }, 4);
-  assert.equal(retried.result.isError, false);
+  assert.equal(retried.result.isError, false, JSON.stringify(retried.result.structuredContent));
   assert.equal(retried.result.structuredContent.status, "committed");
   assert.match(await readFile(join(vaultPath, "Inbox", "Cancelled.md"), "utf8"), /Cancellation body/);
   await cancelledHandled;
@@ -1533,14 +1535,14 @@ test("stdio timeout and cancellation never report false write success and keep s
   assert.equal(timedOutAgain.result.isError, true);
   assert.equal(JSON.parse(timedOutAgain.result.content[0].text).code, "SUBPROCESS_TIMEOUT");
   await holder.release();
-  const timeoutRetryAgain = await server.request({
+  const timeoutRetryAgain = await retryServer.request({
     jsonrpc: "2.0", id: 8, method: "tools/call",
     params: {
       name: "obsidian_keeper_save",
       arguments: { title: "Timed Out Again", body: "Timeout body", resolved: true, folder_hint: "Inbox", idempotency_key: "timeout-2", request_id: "timeout-retry-2" },
     },
   }, 8);
-  assert.equal(timeoutRetryAgain.result.isError, false);
+  assert.equal(timeoutRetryAgain.result.isError, false, JSON.stringify(timeoutRetryAgain.result.structuredContent));
   assert.equal(timeoutRetryAgain.result.structuredContent.status, "committed");
 });
 
