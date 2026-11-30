@@ -6986,6 +6986,7 @@ module.hook(home, descriptor, json.loads(event))
         advisory = self.hook("UserPromptSubmit", cwd=str(other), prompt="next")
         self.assertNotIn("decision", advisory)
         self.assertIn("SESSION_WORKSPACE_CHANGED", json.dumps(advisory))
+        self.assertNotIn("path missing", json.dumps(advisory))
         self.assertEqual(path.read_bytes(), before)
         shell = self.hook(
             "PreToolUse",
@@ -7165,6 +7166,27 @@ module.hook(home, descriptor, json.loads(event))
         self.terminal_session()
         self.hook("UserPromptSubmit", session_id="other", prompt="Other")
         worktree = self.add_worktree()
+        index_path = self.home / "archive" / self.session_key("session-1") / "index.json"
+        self.assertEqual(json.loads(index_path.read_text())["location"], "archive")
+        advisory = self.hook("UserPromptSubmit", cwd=str(worktree), prompt="next")
+        self.assertIn(
+            "SESSION_WORKSPACE_CHANGED; restore the retained archive",
+            json.dumps(advisory),
+        )
+        self.assertEqual(json.loads(index_path.read_text())["location"], "archive")
+        self.assertFalse(
+            (self.home / "workspaces" / self.workspace_key(worktree)).exists()
+        )
+
+    def test_retained_session_restores_in_original_workspace_but_refuses_transition(self):
+        self.configure()
+        self.terminal_session()
+        self.hook("UserPromptSubmit", session_id="other", prompt="Other")
+        self.hook("UserPromptSubmit", session_id="session-1", prompt="Resume in original")
+        index_path = self.home / "archive" / self.session_key("session-1") / "index.json"
+        self.assertEqual(json.loads(index_path.read_text())["location"], "hot")
+        self.assertIn("archiveGeneration", self.binding())
+        worktree = self.add_worktree()
         advisory = self.hook("UserPromptSubmit", cwd=str(worktree), prompt="next")
         self.assertIn(
             "SESSION_WORKSPACE_CHANGED; restore the retained archive",
@@ -7173,6 +7195,115 @@ module.hook(home, descriptor, json.loads(event))
         self.assertFalse(
             (self.home / "workspaces" / self.workspace_key(worktree)).exists()
         )
+
+    def missing_source_worktree(self, *, skip=True):
+        self.configure()
+        worktree = self.add_worktree()
+        self.hook("UserPromptSubmit", cwd=str(worktree), prompt="in worktree")
+        worktree_key = self.workspace_key(worktree)
+        worktree_child = self.home / "workspaces" / worktree_key
+        if skip:
+            state = json.loads(self.session_state(worktree_child).read_bytes())
+            result = self.cli(
+                "skip",
+                "--home",
+                str(self.home),
+                "--session",
+                self.session_key("session-1"),
+                "--turn",
+                state["turn"],
+                "--reason",
+                "no_meaningful_work",
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+        shutil.rmtree(str(worktree))
+        return worktree_key, worktree_child
+
+    def assert_refusal_left_binding(self, worktree_key):
+        session = self.session_key("session-1")
+        if (self.home / "bindings" / (session + ".json")).exists():
+            self.assertEqual(self.binding()["workspace"], worktree_key)
+        else:
+            index = self.home / "archive" / session / "index.json"
+            self.assertEqual(json.loads(index.read_text())["location"], "archive")
+        self.assertFalse(
+            (self.home / "workspaces" / self.workspace_key(self.project)).exists()
+        )
+
+    def test_managed_worktree_transition_reports_missing_source_workspace(self):
+        worktree_key, _ = self.missing_source_worktree()
+        advisory = self.hook("UserPromptSubmit", cwd=str(self.project), prompt="next")
+        self.assertIn(
+            "SESSION_WORKSPACE_CHANGED; original workspace path missing",
+            json.dumps(advisory),
+        )
+        self.assertNotIn("with pending evidence", json.dumps(advisory))
+        self.assert_refusal_left_binding(worktree_key)
+
+    def test_missing_source_workspace_reports_open_turn_as_pending(self):
+        worktree_key, worktree_child = self.missing_source_worktree(skip=False)
+        state_path = self.session_state(worktree_child)
+        state = json.loads(state_path.read_bytes())
+        state["disposition"] = "open"
+        state_path.write_text(json.dumps(state))
+        advisory = self.hook("UserPromptSubmit", cwd=str(self.project), prompt="next")
+        self.assertIn(
+            "SESSION_WORKSPACE_CHANGED; original workspace path missing with pending evidence",
+            json.dumps(advisory),
+        )
+        self.assert_refusal_left_binding(worktree_key)
+
+    def test_managed_worktree_transition_reports_missing_source_workspace_with_pending_evidence(self):
+        worktree_key, worktree_child = self.missing_source_worktree()
+        state_path = self.session_state(worktree_child)
+        state = json.loads(state_path.read_bytes())
+        self.assertNotIn(state.get("disposition"), ("open", "pending"))
+        state["commits"]["f0" * 31 + "aa"] = dict(
+            status="pending",
+            event=dict(
+                schemaVersion=1,
+                event="git.commit",
+                outcome="success",
+                repository=str(worktree_child),
+                commit="0" * 40,
+            ),
+            metadata={},
+        )
+        state_path.write_text(json.dumps(state))
+        advisory = self.hook("UserPromptSubmit", cwd=str(self.project), prompt="next")
+        self.assertIn(
+            "SESSION_WORKSPACE_CHANGED; original workspace path missing with pending evidence",
+            json.dumps(advisory),
+        )
+        self.assert_refusal_left_binding(worktree_key)
+
+    def test_missing_source_workspace_reports_publication_temporary_as_pending(self):
+        worktree_key, worktree_child = self.missing_source_worktree()
+        temporary = worktree_child / "capture-state" / ".capture-interrupted"
+        temporary.write_text("{}")
+        os.chmod(temporary, 0o600)
+        advisory = self.hook("UserPromptSubmit", cwd=str(self.project), prompt="next")
+        self.assertIn(
+            "SESSION_WORKSPACE_CHANGED; original workspace path missing with pending evidence",
+            json.dumps(advisory),
+        )
+        self.assert_refusal_left_binding(worktree_key)
+
+    def test_missing_source_workspace_reports_busy_state_as_busy(self):
+        worktree_key, worktree_child = self.missing_source_worktree()
+        lock = worktree_child / "capture-state" / (self.session_key("session-1") + ".lock")
+        descriptor = os.open(lock, os.O_RDWR)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            advisory = self.hook("UserPromptSubmit", cwd=str(self.project), prompt="next")
+        finally:
+            os.close(descriptor)
+        self.assertIn(
+            "SESSION_WORKSPACE_CHANGED; capture state is busy, retry the transition",
+            json.dumps(advisory),
+        )
+        self.assertNotIn("pending evidence", json.dumps(advisory))
+        self.assert_refusal_left_binding(worktree_key)
 
     def test_managed_worktree_transition_refuses_busy_session_state(self):
         self.configure()
