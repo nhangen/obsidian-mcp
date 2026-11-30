@@ -474,7 +474,8 @@ retains the tested tarball and release metadata as a CI artifact and inspects
 the npm tarball without uploading it. Tag builds publish both files as GitHub Release
 assets. Before enabling npm publication:
 
-1. Protect the `mcp-v*` tags so only release maintainers can create them.
+1. Configure a ruleset that restricts creation of `mcp-v*` tags to release
+   maintainers and prohibits updating or deleting existing release tags.
    Create the GitHub `npm-release` environment and restrict deployments to
    those tags.
 2. In npm, authorize direct publishing for `nhangen/obsidian-mcp`,
