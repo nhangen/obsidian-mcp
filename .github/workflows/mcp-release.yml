@@ -80,7 +80,7 @@ jobs:
 
       - name: Inspect the npm tarball without uploading
         run: |
-          set -- release/*.tgz
+          set -- "$PWD"/release/*.tgz
           if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then
             echo "Expected exactly one release tarball" >&2
             exit 1
@@ -145,7 +145,7 @@ jobs:
           path: release
       - name: Publish the packaged server to npm
         run: |
-          set -- release/*.tgz
+          set -- "$PWD"/release/*.tgz
           if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then
             echo "Expected exactly one release tarball" >&2
             exit 1
