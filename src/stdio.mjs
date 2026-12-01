@@ -731,7 +731,7 @@ async function executeKeeperWrite(args, bodyContent, signal, fallback, timeoutMs
         try {
           parsed = parseKeeperOutcome(stdout);
         } catch {
-          // Malformed stdout is handled below via progress markers, else KEEPER_PROTOCOL_ERROR.
+          // Malformed stdout is handled below via the stop code, progress markers, or KEEPER_PROTOCOL_ERROR.
         }
         if (stopping) {
           const errorCode = stopError?.code || "WRITE_FAILED";
