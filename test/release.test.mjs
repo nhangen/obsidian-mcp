@@ -148,19 +148,29 @@ test("release workflow builds immutable revisions and only publishes pushed tags
     ? join(packageRoot, ".github/workflows/mcp-release.yml")
     : join(repositoryRoot, ".github/workflows/mcp-release.yml");
   const workflow = await readFile(workflowPath, "utf8");
-  const [publishJob, npmJob] = workflow.slice(workflow.indexOf("\n  publish:")).split("\n  publish-npm:");
+  const [qualityJob, afterQuality] = workflow.slice(workflow.indexOf("\n  quality:")).split("\n  bundle:");
+  const [bundleJob, afterBundle] = afterQuality.split("\n  publish:");
+  const [publishJob, npmJob] = afterBundle.split("\n  publish-npm:");
 
   assert.match(workflow, /pull_request:/);
+  assert.match(qualityJob, /run: npm run lint/);
+  assert.match(qualityJob, /run: npm run test:coverage/);
+  assert.match(bundleJob, /needs: quality/);
+  assert.match(bundleJob, /name: mcp-server-\$\{\{ steps\.source\.outputs\.commit \}\}/);
   assert.match(workflow, /inputs\.revision \|\| github\.sha/);
   assert.match(workflow, /inputs\.revision \|\| github\.event_name == 'push' && github\.ref_name \|\| github\.sha/);
   assert.match(workflow, /git merge-base --is-ancestor "\$GITHUB_SHA" origin\/master/);
   assert.match(publishJob, /if: github\.event_name == 'push' && startsWith\(github\.ref, 'refs\/tags\/mcp-v'\)/);
+  assert.match(publishJob, /name: mcp-server-\$\{\{ needs\.bundle\.outputs\.source_commit \}\}/);
   assert.match(publishJob, /GitHub Release \$RELEASE_TAG already exists/);
   assert.doesNotMatch(publishJob, /gh release upload|--clobber/);
   assert.match(npmJob, /if: github\.event_name == 'push' && startsWith\(github\.ref, 'refs\/tags\/mcp-v'\) && vars\.MCP_NPM_PUBLISH_ENABLED == 'true'/);
   assert.match(npmJob, /needs: \[bundle, publish\]/);
   assert.match(npmJob, /environment: npm-release/);
   assert.match(npmJob, /id-token: write/);
+  assert.match(npmJob, /name: mcp-server-\$\{\{ needs\.bundle\.outputs\.source_commit \}\}/);
+  assert.match(npmJob, /npm publish --dry-run --ignore-scripts --access public "\$1"/);
+  assert.match(npmJob, /npm publish --ignore-scripts --access public "\$1"/);
   assert.match(workflow, /# v8\.0\.1/);
 });
 
