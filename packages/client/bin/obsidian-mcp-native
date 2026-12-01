@@ -1185,13 +1185,24 @@ def retire_terminal_sessions(home, profile):
             continue
         try:
             with state_lock(child, entry.stem, wait=0) as (state, _):
-                if (
-                    state is not None
-                    and (
-                        state.get("disposition") in ("open", "pending")
-                        or unresolved_reasons(state)
-                    )
-                ) or (active_request(child) or {}).get("session") == entry.stem:
+                if (active_request(child) or {}).get("session") == entry.stem:
+                    active += 1
+                    continue
+                if state is not None and state.get("disposition") in ("open", "pending"):
+                    if (
+                        profile["host"] != "codex"
+                        or any(
+                            field in state
+                            for field in (
+                                "session_request", "session_call", "session_payload_digest",
+                                "session_in_flight", "session_recovery",
+                            )
+                        )
+                        or unresolved_reasons(state) not in ([], ["session_pending"])
+                    ):
+                        active += 1
+                    continue
+                if state is not None and unresolved_reasons(state):
                     active += 1
                     continue
                 if binding["enrolled"] and state is None:
