@@ -406,7 +406,7 @@ test("stdio read profile rejects a direct write tool call without changing the v
   }, 2);
 
   assert.equal(result.error?.code, -32602);
-  assert.match(result.error?.message ?? "", /obsidian_keeper_save/);
+  assert.match(result.error?.message ?? "", /Tool obsidian_keeper_save (?:not found|disabled)/);
 
   const dailyResult = await server.request({
     jsonrpc: "2.0", id: 3, method: "tools/call",
@@ -417,7 +417,7 @@ test("stdio read profile rejects a direct write tool call without changing the v
   }, 3);
 
   assert.equal(dailyResult.error?.code, -32602);
-  assert.match(dailyResult.error?.message ?? "", /obsidian_daily_append/);
+  assert.match(dailyResult.error?.message ?? "", /Tool obsidian_daily_append (?:not found|disabled)/);
   assert.deepEqual(await readdir(vault), []);
 });
 
