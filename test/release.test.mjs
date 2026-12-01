@@ -160,6 +160,16 @@ test("release workflow builds immutable revisions and only publishes pushed tags
   assert.match(bundleJob, /npm pack --dry-run --ignore-scripts --json "\$1" \| node -e/);
   assert.match(bundleJob, /items\[0\]\.name !== "@nhangen\/obsidian-mcp"/);
   assert.match(bundleJob, /throw new Error\(`Missing \$\{required\} in release tarball`\)/);
+  const requiredList = bundleJob.match(/for \(const required of (\[[^\]]+\])\)/);
+  assert.ok(requiredList, "bundle job lists required tarball files");
+  const requiredFiles = JSON.parse(requiredList[1]);
+  const { files: shippedEntries } = JSON.parse(await readFile(join(packageRoot, "package.json"), "utf8"));
+  for (const entry of shippedEntries.filter((item) => !item.endsWith("/"))) {
+    assert.ok(requiredFiles.includes(entry), `release tarball check requires ${entry}`);
+  }
+  for (const runtimeFile of ["package.json", "dist/stdio.mjs", "dist/http.mjs", "dist/helpers/keeper", "dist/runtime-lock.json"]) {
+    assert.ok(requiredFiles.includes(runtimeFile), `release tarball check requires ${runtimeFile}`);
+  }
   assert.match(workflow, /inputs\.revision \|\| github\.sha/);
   assert.match(workflow, /inputs\.revision \|\| github\.event_name == 'push' && github\.ref_name \|\| github\.sha/);
   assert.match(workflow, /git merge-base --is-ancestor "\$GITHUB_SHA" origin\/master/);
