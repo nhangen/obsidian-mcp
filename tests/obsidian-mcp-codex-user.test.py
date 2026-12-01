@@ -7,6 +7,7 @@ import shlex
 import subprocess
 import sys
 import unittest
+from unittest import mock
 
 
 fixture = runpy.run_path(str(Path(__file__).with_name("obsidian-mcp-native.test.py")))
@@ -113,6 +114,56 @@ class CodexUserCaptureTest(NativeCaptureFixture):
         result = self.cli("drain-status", "--home", str(self.home))
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)
+
+    def test_idle_codex_backlog_preserves_evidence_without_blocking_admission(self):
+        legacy_path = self.start()
+        legacy = json.loads(legacy_path.read_bytes())
+        legacy["disposition"] = "pending"
+        legacy_bytes = json.dumps(legacy).encode()
+        legacy_path.write_bytes(legacy_bytes)
+        native = self.load_native()
+        home, profile = native.load_profile(self.home)
+
+        def prompt(session, turn="turn-1"):
+            event = self.event("UserPromptSubmit", prompt="Meaningful work")
+            event.update(session_id=session, turn_id=turn)
+            return json.dumps(native.hook(home, profile, event))
+
+        with mock.patch.object(native, "MAX_DRAIN_SESSIONS", 1):
+            self.assertIn("obsidian_keeper_save", prompt("idle"))
+            self.assertIn("obsidian_keeper_save", prompt("new"))
+            self.assertIn("PREVIOUS_CAPTURE_UNRESOLVED", prompt("session-1", "turn-next"))
+            self.assertEqual(legacy_path.read_bytes(), legacy_bytes)
+            self.assertFalse(self.drain()["quiescent"])
+
+            self.assertEqual(
+                self.hook(
+                    "PreToolUse",
+                    tool_name="mcp__obsidian_write__obsidian_keeper_save",
+                    tool_use_id="writing",
+                    tool_input=self.session_arguments(legacy_path),
+                ),
+                {},
+            )
+            self.assertIn("DRAIN_SESSION_LIMIT", prompt("capacity-full"))
+            self.assertEqual(json.loads(legacy_path.read_bytes())["session_in_flight"], "writing")
+
+    def test_idle_codex_record_with_invalid_evidence_still_counts(self):
+        path = self.start()
+        state = json.loads(path.read_bytes())
+        state["snapshots"] = []
+        original = json.dumps(state).encode()
+        path.write_bytes(original)
+        native = self.load_native()
+        home, profile = native.load_profile(self.home)
+        event = self.event("UserPromptSubmit", prompt="Work in another session")
+        event["session_id"] = "unrelated"
+
+        with mock.patch.object(native, "MAX_DRAIN_SESSIONS", 1):
+            self.assertIn("DRAIN_SESSION_LIMIT", json.dumps(native.hook(home, profile, event)))
+        with mock.patch.object(native, "MAX_DRAIN_SESSIONS", 2):
+            self.assertIn("obsidian_keeper_save", json.dumps(native.hook(home, profile, event)))
+        self.assertEqual(path.read_bytes(), original)
 
     def crash_publication(self, phase, event):
         program = """

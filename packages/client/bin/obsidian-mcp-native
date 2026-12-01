@@ -1170,28 +1170,52 @@ def transition_retention(home, operation, record, before):
     reconcile_retention(home)
 
 
+def idle_codex_backlog(profile, state):
+    if profile["host"] != "codex" or any(
+        field in state
+        for field in (
+            "session_request",
+            "session_call",
+            "session_payload_digest",
+            "session_in_flight",
+            "session_recovery",
+        )
+    ):
+        return False
+    try:
+        return unresolved_reasons(state) in ([], ["session_pending"])
+    except NativeError as error:
+        if str(error) == "DRAIN_STATE_INVALID":
+            return False
+        raise
+
+
 def retire_terminal_sessions(home, profile):
     active = 0
+    publication_pending = {}
     for entry in streamed_entries(home / "bindings"):
         if entry.suffix != ".json" or HEX.fullmatch(entry.stem) is None:
             raise NativeError("SESSION_BINDING_INVALID")
         binding, _ = read_binding(home, entry.stem, restore=False)
         child, _ = bound_child(home, profile, binding, inspect=True)
-        if any(
-            p.name.startswith(".capture-")
-            for p in streamed_entries(checked_state_directory(child))
-        ):
+        if child not in publication_pending:
+            publication_pending[child] = any(
+                p.name.startswith(".capture-")
+                for p in streamed_entries(checked_state_directory(child))
+            )
+        if publication_pending[child]:
             active += 1
             continue
         try:
             with state_lock(child, entry.stem, wait=0) as (state, _):
-                if (
-                    state is not None
-                    and (
-                        state.get("disposition") in ("open", "pending")
-                        or unresolved_reasons(state)
-                    )
-                ) or (active_request(child) or {}).get("session") == entry.stem:
+                if (active_request(child) or {}).get("session") == entry.stem:
+                    active += 1
+                    continue
+                if state is not None and state.get("disposition") in ("open", "pending"):
+                    if not idle_codex_backlog(profile, state):
+                        active += 1
+                    continue
+                if state is not None and unresolved_reasons(state):
                     active += 1
                     continue
                 if binding["enrolled"] and state is None:
@@ -1201,6 +1225,12 @@ def retire_terminal_sessions(home, profile):
                     schemaVersion=1, binding=binding, state=state, generation=generation
                 )
         except BlockingIOError:
+            active += 1
+            continue
+        if any(
+            p.name.startswith(".capture-")
+            for p in streamed_entries(checked_state_directory(child))
+        ):
             active += 1
             continue
         transition_retention(home, "archive", record, archive_index(home, entry.stem))

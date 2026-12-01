@@ -431,6 +431,11 @@ No workspace configuration or instructions are written. Children inherit the
 parent's immutable release and folder settings. Existing pending-request,
 receipt, replay/conflict, recovery, and aggregate drain checks still apply;
 ordinary prompts receive advisory capture failures instead of being blocked.
+Open turns and legacy pending turns with no started write or other unresolved
+work remain available for capture without consuming the 256-session budget for
+enrolling new sessions. This applies to existing records with no migration or
+policy skip. The budget does not block recovery in already enrolled sessions.
+Pending turns still appear in drain reports and must be resolved for handoff.
 Codex commit capture retains its native preparation/executor contract and
 canonical commit route; it does not inherit Claude-only route overrides or
 unprepared direct-MCP commit capture.
