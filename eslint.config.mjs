@@ -7,6 +7,7 @@ export default [{
     "no-constant-binary-expression": "error",
     "no-dupe-args": "error",
     "no-dupe-keys": "error",
+    "no-empty": "error",
     "no-func-assign": "error",
     "no-import-assign": "error",
     "no-unreachable": "error",

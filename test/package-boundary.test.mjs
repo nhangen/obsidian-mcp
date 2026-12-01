@@ -11,7 +11,9 @@ const packageRoot = resolve(dirname(new URL(import.meta.url).pathname), "..");
 let repositoryRoot = packageRoot;
 try {
   repositoryRoot = execFileSync("git", ["rev-parse", "--show-toplevel"], { cwd: packageRoot, encoding: "utf8" }).trim();
-} catch {}
+} catch {
+  // Outside a git checkout (e.g. unpacked tarball), fall back to packageRoot.
+}
 const httpSecret = "0123456789abcdef0123456789abcdef";
 const httpIssuer = "https://issuer.example";
 const httpAudience = "claude-obsidian";
@@ -97,7 +99,9 @@ async function waitForPath(path) {
     try {
       await access(path);
       return;
-    } catch {}
+    } catch {
+      // Poll until the child creates the path or the deadline expires.
+    }
     await new Promise((resolveWait) => setTimeout(resolveWait, 10));
   }
   throw new Error(`timed out waiting for ${path}`);

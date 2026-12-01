@@ -730,7 +730,9 @@ async function executeKeeperWrite(args, bodyContent, signal, fallback, timeoutMs
         let parsed;
         try {
           parsed = parseKeeperOutcome(stdout);
-        } catch {}
+        } catch {
+          // Malformed stdout is handled below via progress markers or exit code.
+        }
         if (stopping) {
           const errorCode = stopError?.code || "WRITE_FAILED";
           const detail = errorCode === "CANCELLED"

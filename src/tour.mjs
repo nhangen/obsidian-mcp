@@ -52,7 +52,9 @@ export function findKnownVaults(configPath = getObsidianConfigPath(), logger = (
               ts: typeof entry.ts === "number" ? entry.ts : 0,
             });
           }
-        } catch {}
+        } catch {
+          // Skip inaccessible or broken vault entries.
+        }
       }
     }
     vaults.sort((a, b) => {
@@ -89,10 +91,14 @@ export function detectDailyNotesPath(vaultPath) {
       if (typeof data.folder === "string" && data.folder.trim() !== "") {
         try {
           return validateDailyPath(data.folder, vaultPath);
-        } catch {}
+        } catch {
+          // Ignore invalid configured daily-notes folder and fall back to defaults.
+        }
       }
     }
-  } catch {}
+  } catch {
+    // Ignore unreadable or malformed daily-notes.json.
+  }
 
   for (const candidate of ["Daily", "Journal", "Dailies", "Notes"]) {
     try {
@@ -100,7 +106,9 @@ export function detectDailyNotesPath(vaultPath) {
       if (existsSync(p) && statSync(p).isDirectory()) {
         return `${candidate}/`;
       }
-    } catch {}
+    } catch {
+      // Skip unreadable candidate directories.
+    }
   }
   return "Daily/";
 }
@@ -133,7 +141,9 @@ export async function countVaultNotes(vaultPath, maxCount = 500) {
           try {
             subEntries = await readdir(join(dir, entry.name), { withFileTypes: true });
             await scan(join(dir, entry.name), subEntries);
-          } catch {}
+          } catch {
+            // Skip unreadable subdirectories when counting notes.
+          }
         }
       } else if (entry.isFile() && entry.name.endsWith(".md")) {
         count++;
@@ -159,7 +169,9 @@ export function resolveServerLauncher(currentFile = fileURLToPath(import.meta.ur
       if (existsSync(candidate)) {
         return { command: process.execPath, argsPrefix: [realpathSync(candidate)] };
       }
-    } catch {}
+    } catch {
+      // Try next launcher candidate or fall back to npx.
+    }
   }
   return npx;
 }
@@ -170,7 +182,9 @@ export async function upsertJsonMcpServerConfig(requestedPath, serverEntry, opti
   let configPath = requestedPath;
   try {
     configPath = await realpath(requestedPath);
-  } catch {}
+  } catch {
+    // Config may not exist yet; use the requested path.
+  }
   let config = {};
   let content;
   let originalMode = 0o600;
@@ -179,7 +193,9 @@ export async function upsertJsonMcpServerConfig(requestedPath, serverEntry, opti
     try {
       const stats = await stat(configPath);
       originalMode = stats.mode & 0o777;
-    } catch {}
+    } catch {
+      // Keep default 0600 permissions if stat fails.
+    }
 
     try {
       content = await readFile(configPath, "utf8");
@@ -249,7 +265,9 @@ export async function upsertJsonMcpServerConfig(requestedPath, serverEntry, opti
   } catch (err) {
     try {
       await rm(tmpFile, { force: true });
-    } catch {}
+    } catch {
+      // Best-effort cleanup before rethrowing the write error.
+    }
     throw err;
   }
 
@@ -437,7 +455,9 @@ export async function runTour(options = {}) {
       try {
         const initial = resolve(options.initialVault);
         if (statSync(initial).isDirectory()) selectedVault = realpathSync(initial);
-      } catch {}
+      } catch {
+        // Reported below via !selectedVault.
+      }
       if (!selectedVault) print(`Provided initial vault is invalid: ${options.initialVault}`);
     }
 
