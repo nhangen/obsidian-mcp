@@ -8,6 +8,7 @@ import { once } from "node:events";
 import { test } from "node:test";
 import { createHmac } from "node:crypto";
 import { writeOutput } from "../src/stdio.mjs";
+import { stopChild } from "./helpers/child.mjs";
 
 const packageRoot = resolve(dirname(new URL(import.meta.url).pathname), "..");
 const stdioEntrypoint = join(packageRoot, "src", "stdio.mjs");
@@ -15,7 +16,9 @@ const httpEntrypoint = join(packageRoot, "src", "http.mjs");
 let repositoryRoot = packageRoot;
 try {
   repositoryRoot = execFileSync("git", ["rev-parse", "--show-toplevel"], { cwd: packageRoot, encoding: "utf8" }).trim();
-} catch {}
+} catch {
+  // Outside a git checkout (e.g. unpacked tarball), fall back to packageRoot.
+}
 const secret = "0123456789abcdef0123456789abcdef";
 const issuer = "https://issuer.example";
 const audience = "claude-obsidian";
@@ -196,7 +199,9 @@ async function waitForPath(path) {
     try {
       await access(path);
       return;
-    } catch {}
+    } catch {
+      // Poll until the child creates the path or the deadline expires.
+    }
     await new Promise((resolveWait) => setTimeout(resolveWait, 20));
   }
   throw new Error(`timed out waiting for ${path}`);
@@ -1544,18 +1549,17 @@ test("stdio timeout and cancellation never report false write success and keep s
   }, 8);
   assert.equal(timeoutRetryAgain.result.isError, false, JSON.stringify(timeoutRetryAgain.result.structuredContent));
   assert.equal(timeoutRetryAgain.result.structuredContent.status, "committed");
-});
 
-// End a server and wait for it, killing it if it does not exit in time, so a
-// failed assertion never leaves a child that keeps the test run alive.
-async function stopChild(child, { graceful = (c) => c.stdin?.end(), waitMs = 5_000 } = {}) {
-  if (child.exitCode !== null || child.signalCode !== null) return;
-  const closed = once(child, "close").catch(() => {});
-  graceful(child);
-  const timer = setTimeout(() => child.kill("SIGKILL"), waitMs);
-  await closed;
-  clearTimeout(timer);
-}
+  const sameProcessRecovery = await server.request({
+    jsonrpc: "2.0", id: 9, method: "tools/call",
+    params: {
+      name: "obsidian_find_notes",
+      arguments: { query: "Timed Out" },
+    },
+  }, 9);
+  assert.equal(sameProcessRecovery.result.isError, false, JSON.stringify(sameProcessRecovery.result.structuredContent));
+  assert.match(sameProcessRecovery.result.content[0].text, /Timed Out\.md/);
+});
 
 // The close of a child that is expected to exit on its own, or a failure (not
 // a hang) when it does not.
