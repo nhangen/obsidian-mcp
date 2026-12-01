@@ -153,10 +153,13 @@ test("release workflow builds immutable revisions and only publishes pushed tags
   const [publishJob, npmJob] = afterBundle.split("\n  publish-npm:");
 
   assert.match(workflow, /pull_request:/);
-  assert.match(qualityJob, /run: npm run lint/);
+  assert.match(qualityJob, /name: Lint\n\s+run: npm run lint/);
   assert.match(qualityJob, /run: npm run test:coverage/);
   assert.match(bundleJob, /needs: quality/);
   assert.match(bundleJob, /name: mcp-server-\$\{\{ steps\.source\.outputs\.commit \}\}/);
+  assert.match(bundleJob, /npm pack --dry-run --ignore-scripts --json "\$1" \| node -e/);
+  assert.match(bundleJob, /items\[0\]\.name !== "@nhangen\/obsidian-mcp"/);
+  assert.match(bundleJob, /throw new Error\(`Missing \$\{required\} in release tarball`\)/);
   assert.match(workflow, /inputs\.revision \|\| github\.sha/);
   assert.match(workflow, /inputs\.revision \|\| github\.event_name == 'push' && github\.ref_name \|\| github\.sha/);
   assert.match(workflow, /git merge-base --is-ancestor "\$GITHUB_SHA" origin\/master/);
@@ -164,6 +167,7 @@ test("release workflow builds immutable revisions and only publishes pushed tags
   assert.match(publishJob, /name: mcp-server-\$\{\{ needs\.bundle\.outputs\.source_commit \}\}/);
   assert.match(publishJob, /GitHub Release \$RELEASE_TAG already exists/);
   assert.doesNotMatch(publishJob, /gh release upload|--clobber/);
+  assert.match(publishJob, /name: Note skipped npm publish\n\s+if: vars\.MCP_NPM_PUBLISH_ENABLED != 'true'\n\s+run: echo "::notice::/);
   assert.match(npmJob, /if: github\.event_name == 'push' && startsWith\(github\.ref, 'refs\/tags\/mcp-v'\) && vars\.MCP_NPM_PUBLISH_ENABLED == 'true'/);
   assert.match(npmJob, /needs: \[bundle, publish\]/);
   assert.match(npmJob, /environment: npm-release/);
