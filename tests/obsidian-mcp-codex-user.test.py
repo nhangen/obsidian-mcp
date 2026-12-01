@@ -148,6 +148,23 @@ class CodexUserCaptureTest(NativeCaptureFixture):
             self.assertIn("DRAIN_SESSION_LIMIT", prompt("capacity-full"))
             self.assertEqual(json.loads(legacy_path.read_bytes())["session_in_flight"], "writing")
 
+    def test_idle_codex_record_with_invalid_evidence_still_counts(self):
+        path = self.start()
+        state = json.loads(path.read_bytes())
+        state["snapshots"] = []
+        original = json.dumps(state).encode()
+        path.write_bytes(original)
+        native = self.load_native()
+        home, profile = native.load_profile(self.home)
+        event = self.event("UserPromptSubmit", prompt="Work in another session")
+        event["session_id"] = "unrelated"
+
+        with mock.patch.object(native, "MAX_DRAIN_SESSIONS", 1):
+            self.assertIn("DRAIN_SESSION_LIMIT", json.dumps(native.hook(home, profile, event)))
+        with mock.patch.object(native, "MAX_DRAIN_SESSIONS", 2):
+            self.assertIn("obsidian_keeper_save", json.dumps(native.hook(home, profile, event)))
+        self.assertEqual(path.read_bytes(), original)
+
     def crash_publication(self, phase, event):
         program = """
 import os, json, runpy, sys
