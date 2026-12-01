@@ -97,7 +97,24 @@ jobs:
               throw new Error("Unexpected tarball package metadata");
             }
             const paths = new Set((items[0].files || []).map((f) => f.path));
-            for (const required of ["package.json", "contract.json", "monitor.mjs", "dist/stdio.mjs", "dist/http.mjs", "dist/helpers/keeper", "dist/runtime-lock.json", "README.md", "LICENSE"]) {
+            for (const required of [
+              "package.json",
+              "contract.json",
+              "monitor.mjs",
+              "README.md",
+              "LICENSE",
+              "dist/stdio.mjs",
+              "dist/http.mjs",
+              "dist/runtime-lock.json",
+              "dist/helpers/keeper",
+              "dist/helpers/commit-meta.sh",
+              "dist/helpers/lib/resolve-config.sh",
+              "dist/helpers/lib/commit-capture-parse.sh",
+              "dist/helpers/lib/note-hash.sh",
+              "dist/helpers/lib/vault-index.sh",
+              "dist/helpers/lib/allowlist-validate.sh",
+              "dist/helpers/lib/dedup-scan.sh"
+            ]) {
               if (!paths.has(required)) throw new Error(`Missing ${required} in release tarball`);
             }
           '

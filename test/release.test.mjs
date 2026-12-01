@@ -167,7 +167,12 @@ test("release workflow builds immutable revisions and only publishes pushed tags
   for (const entry of shippedEntries.filter((item) => !item.endsWith("/"))) {
     assert.ok(requiredFiles.includes(entry), `release tarball check requires ${entry}`);
   }
-  for (const runtimeFile of ["package.json", "dist/stdio.mjs", "dist/http.mjs", "dist/helpers/keeper", "dist/runtime-lock.json"]) {
+  const buildScript = await readFile(join(packageRoot, "scripts", "build.mjs"), "utf8");
+  const helperList = buildScript.match(/const helpers = \[([^\]]+)\]/);
+  assert.ok(helperList, "build script lists bundled helpers");
+  const bundledHelpers = [...helperList[1].matchAll(/"([^"]+)"/g)].map(([, path]) => `dist/helpers/${path}`);
+  assert.ok(bundledHelpers.includes("dist/helpers/keeper"));
+  for (const runtimeFile of ["package.json", "dist/stdio.mjs", "dist/http.mjs", "dist/runtime-lock.json", ...bundledHelpers]) {
     assert.ok(requiredFiles.includes(runtimeFile), `release tarball check requires ${runtimeFile}`);
   }
   assert.match(workflow, /inputs\.revision \|\| github\.sha/);
