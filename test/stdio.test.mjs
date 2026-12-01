@@ -7,13 +7,16 @@ import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { test } from "node:test";
 import { createServer } from "../src/stdio.mjs";
+import { stopChild } from "./helpers/child.mjs";
 
 const packageRoot = resolve(dirname(new URL(import.meta.url).pathname), "..");
 const entrypoint = join(packageRoot, "src", "stdio.mjs");
 let repositoryRoot = packageRoot;
 try {
   repositoryRoot = execFileSync("git", ["rev-parse", "--show-toplevel"], { cwd: packageRoot, encoding: "utf8" }).trim();
-} catch {}
+} catch {
+  // Outside a git checkout (e.g. unpacked tarball), fall back to packageRoot.
+}
 const packageManifest = JSON.parse(readFileSync(join(packageRoot, "package.json"), "utf8"));
 const contract = JSON.parse(await readFile(join(packageRoot, "contract.json"), "utf8"));
 
@@ -385,10 +388,7 @@ test("stdio read profile rejects a direct write tool call without changing the v
 
   const server = startServer(config, { MCP_STDIO_PROFILE: "read" });
   t.after(async () => {
-    server.child.stdin.end();
-    if (server.child.exitCode === null && server.child.signalCode === null) {
-      await once(server.child, "close");
-    }
+    await stopChild(server.child);
     await rm(fixture, { recursive: true, force: true });
   });
 
@@ -406,7 +406,18 @@ test("stdio read profile rejects a direct write tool call without changing the v
   }, 2);
 
   assert.equal(result.error?.code, -32602);
-  assert.equal(result.error?.message, "Tool obsidian_keeper_save not found");
+  assert.match(result.error?.message ?? "", /Tool obsidian_keeper_save (?:not found|disabled)/);
+
+  const dailyResult = await server.request({
+    jsonrpc: "2.0", id: 3, method: "tools/call",
+    params: {
+      name: "obsidian_daily_append",
+      arguments: { content: "Must not append", section: "## Log", date: "2026-09-23" },
+    },
+  }, 3);
+
+  assert.equal(dailyResult.error?.code, -32602);
+  assert.match(dailyResult.error?.message ?? "", /Tool obsidian_daily_append (?:not found|disabled)/);
   assert.deepEqual(await readdir(vault), []);
 });
 
@@ -420,8 +431,7 @@ test("stdio write profile exposes write tools only when explicitly enabled", asy
 
   const server = startServer(config, { MCP_STDIO_PROFILE: "write" });
   t.after(async () => {
-    if (!server.child.killed) server.child.stdin.end();
-    await once(server.child, "close").catch(() => {});
+    await stopChild(server.child);
     await rm(fixture, { recursive: true, force: true });
   });
 

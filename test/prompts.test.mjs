@@ -11,7 +11,9 @@ const entrypoint = join(packageRoot, "src", "stdio.mjs");
 let repositoryRoot = packageRoot;
 try {
   repositoryRoot = execFileSync("git", ["rev-parse", "--show-toplevel"], { cwd: packageRoot, encoding: "utf8" }).trim();
-} catch {}
+} catch {
+  // Outside a git checkout (e.g. unpacked tarball), fall back to packageRoot.
+}
 const promptFixtures = JSON.parse(await readFile(new URL("./fixtures/prompt-contracts.json", import.meta.url), "utf8"));
 
 function startStdioServer(configPath) {

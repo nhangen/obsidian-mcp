@@ -148,19 +148,48 @@ test("release workflow builds immutable revisions and only publishes pushed tags
     ? join(packageRoot, ".github/workflows/mcp-release.yml")
     : join(repositoryRoot, ".github/workflows/mcp-release.yml");
   const workflow = await readFile(workflowPath, "utf8");
-  const [publishJob, npmJob] = workflow.slice(workflow.indexOf("\n  publish:")).split("\n  publish-npm:");
+  const [qualityJob, afterQuality] = workflow.slice(workflow.indexOf("\n  quality:")).split("\n  bundle:");
+  const [bundleJob, afterBundle] = afterQuality.split("\n  publish:");
+  const [publishJob, npmJob] = afterBundle.split("\n  publish-npm:");
 
   assert.match(workflow, /pull_request:/);
+  assert.match(qualityJob, /name: Lint\n\s+run: npm run lint/);
+  assert.match(qualityJob, /run: npm run test:coverage/);
+  assert.match(bundleJob, /needs: quality/);
+  assert.match(bundleJob, /name: mcp-server-\$\{\{ steps\.source\.outputs\.commit \}\}/);
+  assert.match(bundleJob, /npm pack --dry-run --ignore-scripts --json "\$1" \| node -e/);
+  assert.match(bundleJob, /items\[0\]\.name !== "@nhangen\/obsidian-mcp"/);
+  assert.match(bundleJob, /throw new Error\(`Missing \$\{required\} in release tarball`\)/);
+  const requiredList = bundleJob.match(/for \(const required of (\[[^\]]+\])\)/);
+  assert.ok(requiredList, "bundle job lists required tarball files");
+  const requiredFiles = JSON.parse(requiredList[1]);
+  const { files: shippedEntries } = JSON.parse(await readFile(join(packageRoot, "package.json"), "utf8"));
+  for (const entry of shippedEntries.filter((item) => !item.endsWith("/"))) {
+    assert.ok(requiredFiles.includes(entry), `release tarball check requires ${entry}`);
+  }
+  const buildScript = await readFile(join(packageRoot, "scripts", "build.mjs"), "utf8");
+  const helperList = buildScript.match(/const helpers = \[([^\]]+)\]/);
+  assert.ok(helperList, "build script lists bundled helpers");
+  const bundledHelpers = [...helperList[1].matchAll(/"([^"]+)"/g)].map(([, path]) => `dist/helpers/${path}`);
+  assert.ok(bundledHelpers.includes("dist/helpers/keeper"));
+  for (const runtimeFile of ["package.json", "dist/stdio.mjs", "dist/http.mjs", "dist/runtime-lock.json", ...bundledHelpers]) {
+    assert.ok(requiredFiles.includes(runtimeFile), `release tarball check requires ${runtimeFile}`);
+  }
   assert.match(workflow, /inputs\.revision \|\| github\.sha/);
   assert.match(workflow, /inputs\.revision \|\| github\.event_name == 'push' && github\.ref_name \|\| github\.sha/);
   assert.match(workflow, /git merge-base --is-ancestor "\$GITHUB_SHA" origin\/master/);
   assert.match(publishJob, /if: github\.event_name == 'push' && startsWith\(github\.ref, 'refs\/tags\/mcp-v'\)/);
+  assert.match(publishJob, /name: mcp-server-\$\{\{ needs\.bundle\.outputs\.source_commit \}\}/);
   assert.match(publishJob, /GitHub Release \$RELEASE_TAG already exists/);
   assert.doesNotMatch(publishJob, /gh release upload|--clobber/);
+  assert.match(publishJob, /name: Note skipped npm publish\n\s+if: vars\.MCP_NPM_PUBLISH_ENABLED != 'true'\n\s+run: echo "::notice::/);
   assert.match(npmJob, /if: github\.event_name == 'push' && startsWith\(github\.ref, 'refs\/tags\/mcp-v'\) && vars\.MCP_NPM_PUBLISH_ENABLED == 'true'/);
   assert.match(npmJob, /needs: \[bundle, publish\]/);
   assert.match(npmJob, /environment: npm-release/);
   assert.match(npmJob, /id-token: write/);
+  assert.match(npmJob, /name: mcp-server-\$\{\{ needs\.bundle\.outputs\.source_commit \}\}/);
+  assert.match(npmJob, /npm publish --dry-run --ignore-scripts --access public "\$1"/);
+  assert.match(npmJob, /npm publish --ignore-scripts --access public "\$1"/);
   assert.match(workflow, /# v8\.0\.1/);
 });
 

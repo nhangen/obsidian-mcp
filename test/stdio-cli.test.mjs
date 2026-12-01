@@ -13,7 +13,9 @@ const entrypoint = join(packageRoot, "src", "stdio.mjs");
 let repositoryRoot = packageRoot;
 try {
   repositoryRoot = execFileSync("git", ["rev-parse", "--show-toplevel"], { cwd: packageRoot, encoding: "utf8" }).trim();
-} catch {}
+} catch {
+  // Outside a git checkout (e.g. unpacked tarball), fall back to packageRoot.
+}
 const packageManifest = JSON.parse(readFileSync(join(packageRoot, "package.json"), "utf8"));
 
 function startCliServer(args = [], extraEnv = {}) {

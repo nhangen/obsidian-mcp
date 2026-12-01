@@ -10,7 +10,9 @@ const packageRoot = resolve(dirname(new URL(import.meta.url).pathname), "..");
 let repositoryRoot = packageRoot;
 try {
   repositoryRoot = execFileSync("git", ["rev-parse", "--show-toplevel"], { cwd: packageRoot, encoding: "utf8" }).trim();
-} catch {}
+} catch {
+  // Outside a git checkout (e.g. unpacked tarball), fall back to packageRoot.
+}
 
 function run(command, args, environment = {}, cwd = repositoryRoot) {
   return new Promise((resolveRun, rejectRun) => {
