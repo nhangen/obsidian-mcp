@@ -98,7 +98,7 @@ jobs:
       - name: Run portable client fixture suites
         run: |
           python3 tests/obsidian-mcp-bridge-build.test.py
-          for suite in client client-lifecycle commit-event capture-commit native codex-user managed-export; do
+          for suite in client client-lifecycle commit-event capture-commit native codex-user codex-backfill managed-export; do
             bash "tests/obsidian-mcp-${suite}.test.sh"
           done
           bash tests/obsidian-mcp-release-client.test.sh

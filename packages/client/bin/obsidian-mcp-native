@@ -5430,12 +5430,835 @@ def takeover(home, profile, args):
     return result
 
 
+def resolve_backfill_server_command(profile, args):
+    if args.mcp_command and args.vault:
+        raise NativeError("BACKFILL_TARGET_CONFLICT")
+    if args.mcp_command:
+        try:
+            command = json.loads(args.mcp_command)
+        except ValueError:
+            raise NativeError("ARGUMENTS_INVALID") from None
+        if (
+            not isinstance(command, list)
+            or not command
+            or not all(isinstance(part, str) and part for part in command)
+        ):
+            raise NativeError("ARGUMENTS_INVALID")
+        return command
+    if not args.vault:
+        raise NativeError("BACKFILL_VAULT_REQUIRED")
+    vault = Path(args.vault)
+    if not vault.is_dir():
+        raise NativeError("BACKFILL_VAULT_MISSING")
+    server = BUNDLE / "server" / "stdio.mjs"
+    if not server.is_file():
+        repo_server = BUNDLE.parent.parent / "dist" / "stdio.mjs"
+        if repo_server.is_file():
+            server = repo_server
+        else:
+            raise NativeError("BACKFILL_SERVER_MISSING")
+    return [
+        "node",
+        str(server),
+        "--vault",
+        str(vault.resolve()),
+        "--daily-path",
+        profile.get("dailyFolder", "Daily"),
+        "--write",
+    ]
+
+
+def strip_control_chars(text):
+    return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+", " ", text).strip()
+
+
+def codex_rollout_files(codex_home):
+    files = []
+    for sub in ("sessions", "archived_sessions"):
+        root = codex_home / sub
+        if not root.exists() or root.is_symlink() or not root.is_dir():
+            continue
+        for current_root, dirs, names in os.walk(root, followlinks=False):
+            current = Path(current_root)
+            dirs[:] = sorted(
+                d for d in dirs if not (current / d).is_symlink()
+            )
+            for name in sorted(names):
+                if not name.endswith(".jsonl"):
+                    continue
+                candidate = current / name
+                if not candidate.is_symlink() and candidate.is_file():
+                    files.append(candidate)
+    return files
+
+
+def read_codex_session_meta(file_path):
+    try:
+        with file_path.open("r", encoding="utf-8", errors="replace") as stream:
+            for index, raw_line in enumerate(stream):
+                if index >= 32:
+                    break
+                line = raw_line.strip()
+                if not line:
+                    continue
+                obj = json.loads(line)
+                if not isinstance(obj, dict):
+                    continue
+                if obj.get("type") == "session_meta":
+                    payload = obj.get("payload")
+                    if not isinstance(payload, dict):
+                        return None
+                    raw_id = payload.get("id") or payload.get("session_id")
+                    if not isinstance(raw_id, str):
+                        return None
+                    try:
+                        identifier(raw_id)
+                    except NativeError:
+                        return None
+                    cwd = payload.get("cwd")
+                    return {
+                        "raw_id": raw_id,
+                        "session": digest(raw_id.encode()),
+                        "cwd": cwd if isinstance(cwd, str) else None,
+                    }
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def build_codex_session_index(codex_home):
+    index = {}
+    for file_path in codex_rollout_files(codex_home):
+        meta = read_codex_session_meta(file_path)
+        if meta is None:
+            continue
+        index.setdefault(meta["session"], []).append(
+            {
+                "file": file_path,
+                "raw_id": meta["raw_id"],
+                "cwd": meta["cwd"],
+            }
+        )
+    return index
+
+
+def extract_message_text(payload):
+    content = payload.get("content")
+    if isinstance(content, str):
+        return strip_control_chars(content)
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, dict) and isinstance(item.get("text"), str):
+                parts.append(item["text"])
+        return strip_control_chars(" ".join(parts))
+    if isinstance(payload.get("message"), str):
+        return strip_control_chars(payload["message"])
+    return ""
+
+
+def inspect_codex_rollout(file_path, *, build_summary=False):
+    user_messages = 0
+    assistant_messages = 0
+    tool_calls = 0
+    turns = set()
+    first_user = ""
+    last_assistant = ""
+    tools_used = []
+    seen_tools = set()
+    try:
+        with file_path.open("r", encoding="utf-8", errors="replace") as stream:
+            for raw_line in stream:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                obj = json.loads(line)
+                if not isinstance(obj, dict):
+                    continue
+                kind = obj.get("type")
+                payload = obj.get("payload")
+                if not isinstance(payload, dict):
+                    continue
+                turn_id = payload.get("turn_id")
+                if isinstance(turn_id, str) and turn_id:
+                    turns.add(turn_id)
+                ptype = payload.get("type")
+                if kind == "response_item" and ptype == "message":
+                    role = payload.get("role")
+                    if role == "user":
+                        text = extract_message_text(payload)
+                        if text:
+                            user_messages += 1
+                            if build_summary and not first_user:
+                                first_user = text[:240]
+                    elif role == "assistant":
+                        text = extract_message_text(payload)
+                        if text:
+                            assistant_messages += 1
+                            if build_summary:
+                                last_assistant = text[:320]
+                elif kind == "response_item" and ptype == "agent_message":
+                    text = extract_message_text(payload)
+                    if text:
+                        assistant_messages += 1
+                        if build_summary:
+                            last_assistant = text[:320]
+                elif kind == "event_msg" and ptype == "user_message":
+                    text = extract_message_text(payload)
+                    if text:
+                        user_messages += 1
+                        if build_summary and not first_user:
+                            first_user = text[:240]
+                elif kind == "event_msg" and ptype == "agent_message":
+                    text = extract_message_text(payload)
+                    if text:
+                        assistant_messages += 1
+                        if build_summary:
+                            last_assistant = text[:320]
+                elif kind == "response_item" and ptype in (
+                    "function_call",
+                    "custom_tool_call",
+                ):
+                    tool_calls += 1
+                    if build_summary:
+                        name = payload.get("name")
+                        if isinstance(name, str) and name and name not in seen_tools:
+                            seen_tools.add(name)
+                            if len(tools_used) < 12:
+                                tools_used.append(strip_control_chars(name)[:80])
+    except (OSError, ValueError):
+        return None
+    meaningful = user_messages > 0 and (assistant_messages > 0 or tool_calls > 0)
+    result = {
+        "meaningful": meaningful,
+        "activity": {
+            "user_messages": user_messages,
+            "assistant_messages": assistant_messages,
+            "tool_calls": tool_calls,
+            "turn_count": len(turns),
+        },
+    }
+    if build_summary:
+        result["first_user"] = first_user
+        result["last_assistant"] = last_assistant
+        result["tools_used"] = tools_used
+    return result
+
+
+def backfill_workspace_blockers(record, codex_cwd):
+    blockers = []
+    project = record.get("project")
+    mode = record.get("projectMode")
+    if not isinstance(project, str) or not project or not Path(project).is_dir():
+        blockers.append("WORKSPACE_MISSING")
+        return blockers
+    if mode == "git":
+        try:
+            if str(project_root(project, "git")) != project:
+                blockers.append("WORKSPACE_MISMATCH")
+        except NativeError:
+            blockers.append("WORKSPACE_MISMATCH")
+    if isinstance(codex_cwd, str) and codex_cwd:
+        try:
+            resolved_cwd = str(Path(codex_cwd).resolve(strict=True))
+        except (OSError, RuntimeError):
+            blockers.append("CODEX_WORKSPACE_MISMATCH")
+        else:
+            if mode == "git":
+                try:
+                    if (
+                        git(Path(resolved_cwd), "rev-parse", "--show-toplevel").strip()
+                        != project
+                    ):
+                        blockers.append("CODEX_WORKSPACE_MISMATCH")
+                except NativeError:
+                    blockers.append("CODEX_WORKSPACE_MISMATCH")
+            elif mode == "directory":
+                try:
+                    if not Path(resolved_cwd).is_relative_to(Path(project)):
+                        blockers.append("CODEX_WORKSPACE_MISMATCH")
+                except (OSError, RuntimeError, ValueError):
+                    blockers.append("CODEX_WORKSPACE_MISMATCH")
+    return blockers
+
+
+def backfill_authorized_retry(state):
+    req = state.get("session_request")
+    if not isinstance(req, dict):
+        return False
+    if state.get("disposition") != "pending":
+        return False
+    if state.get("session_in_flight") not in (None, False):
+        return False
+    if state.get("session_recovery") is not False:
+        return False
+    payload_digest = state.get("session_payload_digest")
+    if not isinstance(payload_digest, str) or payload_digest != digest(encode(req)):
+        return False
+    if state.get("session_outcome", {}).get("status") == "saved":
+        return False
+    reviews = state.get("recovery_reviews")
+    if not isinstance(reviews, list):
+        return False
+    return any(
+        isinstance(r, dict)
+        and r.get("commit") is None
+        and r.get("payload_sha256") == payload_digest
+        and r.get("verification") == "authoritative-path-inspected"
+        for r in reviews
+    )
+
+
+def has_commit_or_snapshot_evidence(state):
+    return any(
+        bool(state.get(field))
+        for field in (
+            "commits",
+            "outside_commits",
+            "snapshots",
+            "watch_resolutions",
+            "snapshot_resolutions",
+        )
+    )
+
+
+def read_state_readonly(child, session):
+    path = child / "capture-state" / (session + ".json")
+    if path.is_symlink():
+        raise NativeError("STATE_INVALID")
+    if not path.exists():
+        return None
+    try:
+        state = json.loads(private_read(path, limit=LIMIT))
+    except ValueError:
+        raise NativeError("STATE_INVALID") from None
+    if not isinstance(state, dict) or state.get("schemaVersion") != 1:
+        raise NativeError("STATE_INVALID")
+    if state.get("session") != session:
+        raise NativeError("STATE_INVALID")
+    return state
+
+
+def backfill_classify(home, profile, session, record, state, codex_index, *, child=None):
+    blockers = []
+    if state is None:
+        if not record.get("enrolled"):
+            return "existing_receipts", {
+                "session": session,
+                "workspace": record.get("workspace"),
+                "project": record.get("project"),
+                "projectMode": record.get("projectMode"),
+                "disposition": "retired",
+            }
+        return "manual_review", {
+            "session": session,
+            "workspace": record.get("workspace"),
+            "project": record.get("project"),
+            "projectMode": record.get("projectMode"),
+            "blockers": ["ENROLLED_STATE_MISSING"],
+        }
+
+    disposition = state.get("disposition")
+    plan = state.get("session_save") if isinstance(state.get("session_save"), dict) else {}
+    base_entry = {
+        "session": session,
+        "turn": state.get("turn"),
+        "workspace": record.get("workspace"),
+        "project": record.get("project"),
+        "projectMode": record.get("projectMode"),
+        "disposition": disposition,
+        "idempotency_key": plan.get("idempotency_key"),
+        "path": plan.get("path"),
+        "daily": plan.get("daily"),
+    }
+
+    if child is not None:
+        try:
+            if any(
+                p.name.startswith(".capture-")
+                for p in streamed_entries(checked_state_directory(child))
+            ):
+                blockers.append("PUBLICATION_AMBIGUOUS")
+        except NativeError:
+            blockers.append("PUBLICATION_AMBIGUOUS")
+
+    if has_commit_or_snapshot_evidence(state):
+        blockers.append("COMMIT_OR_SNAPSHOT_EVIDENCE")
+
+    if state.get("session_in_flight") not in (None, False) or (
+        child is not None and (active_request(child) or {}).get("session") == session
+    ):
+        blockers.append("IN_FLIGHT_WRITE")
+
+    try:
+        reasons = unresolved_reasons(state)
+    except NativeError:
+        blockers.append("STATE_INVALID")
+        return "manual_review", {**base_entry, "blockers": list(dict.fromkeys(blockers))}
+
+    if (
+        not blockers
+        and disposition == "saved"
+        and not reasons
+        and not state.get("session_recovery")
+    ):
+        return "existing_receipts", {
+            **base_entry,
+            "outcome_status": state.get("session_outcome", {}).get("status", "saved"),
+        }
+
+    if (
+        not blockers
+        and disposition == "skipped_by_policy"
+        and not reasons
+    ):
+        return "existing_receipts", {
+            **base_entry,
+            "skip_reason": state.get("skip_reason"),
+        }
+
+    prepared_retry = backfill_authorized_retry(state)
+    if not prepared_retry:
+        outcome_status = state.get("session_outcome", {}).get("status")
+        if (
+            state.get("session_recovery")
+            or outcome_status in ("unresolved", "partial", "conflict", "failed")
+            or state.get("session_request") is not None
+        ):
+            blockers.append("AMBIGUOUS_RECEIPT")
+
+    matches = codex_index.get(session, [])
+    codex_match = None
+    if len(matches) == 0:
+        blockers.append("CODEX_SESSION_UNMATCHED")
+        blockers.extend(backfill_workspace_blockers(record, None))
+    elif len(matches) > 1:
+        blockers.append("AMBIGUOUS_CODEX_SESSION")
+        blockers.extend(backfill_workspace_blockers(record, None))
+    else:
+        codex_match = matches[0]
+        blockers.extend(backfill_workspace_blockers(record, codex_match.get("cwd")))
+        rollout = inspect_codex_rollout(codex_match["file"], build_summary=False)
+        if rollout is None:
+            blockers.append("CODEX_SESSION_INVALID")
+        elif not rollout["meaningful"] and not prepared_retry:
+            blockers.append("NO_MEANINGFUL_WORK")
+        else:
+            base_entry["activity"] = rollout["activity"]
+            base_entry["codex_session_file"] = str(codex_match["file"])
+
+    if disposition not in ("open", "pending"):
+        blockers.append("STATE_INVALID")
+
+    if blockers:
+        deduped = list(dict.fromkeys(blockers))
+        return "manual_review", {**base_entry, "blockers": deduped}
+
+    return "candidates", {
+        **base_entry,
+        "prepared_retry": prepared_retry,
+        "raw_session_id": codex_match["raw_id"],
+    }
+
+
+def backfill_inventory(home, profile, codex_home):
+    if not attached_profile(profile) or profile.get("host") != "codex" or capture_scope(profile) != "user":
+        raise NativeError("BACKFILL_PROFILE_UNSUPPORTED")
+    profile_blockers = []
+    if unpublished_user_state(home):
+        profile_blockers.append("PUBLICATION_PENDING")
+    if (home / "retention-journal.json").exists() or (home / "retention-journal.json").is_symlink():
+        profile_blockers.append("RETENTION_JOURNAL_PENDING")
+    rebinds = home / REBIND_JOURNAL
+    if (rebinds.exists() or rebinds.is_symlink()) and any(streamed_entries(rebinds)):
+        profile_blockers.append("REBIND_JOURNAL_PENDING")
+
+    codex_index = build_codex_session_index(codex_home)
+    candidates = []
+    existing_receipts = []
+    manual_review = []
+    seen_sessions = set()
+
+    bindings_dir = home / "bindings"
+    if bindings_dir.exists() or bindings_dir.is_symlink():
+        for entry in sorted(streamed_entries(bindings_dir), key=lambda p: p.name):
+            if entry.suffix != ".json" or HEX.fullmatch(entry.stem) is None:
+                manual_review.append({"session": entry.stem, "blockers": ["SESSION_BINDING_INVALID"]})
+                continue
+            session = entry.stem
+            seen_sessions.add(session)
+            try:
+                record, _ = read_binding(home, session, restore=False)
+                if record is None:
+                    raise NativeError("SESSION_BINDING_INVALID")
+                child, descriptor = bound_child(home, profile, record, inspect=True)
+                state = read_state_readonly(child, session)
+                category, item = backfill_classify(
+                    home, profile, session, record, state, codex_index, child=child
+                )
+            except NativeError as error:
+                manual_review.append({"session": session, "blockers": [str(error)]})
+                continue
+            if category == "candidates":
+                candidates.append(item)
+            elif category == "existing_receipts":
+                existing_receipts.append(item)
+            else:
+                manual_review.append(item)
+
+    archive_dir = home / "archive"
+    if archive_dir.exists() or archive_dir.is_symlink():
+        for entry in sorted(streamed_entries(archive_dir), key=lambda p: p.name):
+            session = entry.name
+            if session in seen_sessions:
+                continue
+            if HEX.fullmatch(session) is None:
+                manual_review.append({"session": session, "blockers": ["RETENTION_ARCHIVE_INVALID"]})
+                continue
+            try:
+                index = archive_index(home, session)
+                if index is None:
+                    raise NativeError("RETENTION_ARCHIVE_MISSING")
+                archived = archived_record(home, session, index)
+                record = archived["binding"]
+                state = archived["state"]
+                category, item = backfill_classify(
+                    home, profile, session, record, state, codex_index, child=None
+                )
+                item["archived"] = True
+            except NativeError as error:
+                manual_review.append({"session": session, "blockers": [str(error)]})
+                continue
+            if category == "candidates":
+                candidates.append(item)
+            elif category == "existing_receipts":
+                existing_receipts.append(item)
+            else:
+                manual_review.append(item)
+
+    return {
+        "profile_blockers": profile_blockers,
+        "candidates": candidates,
+        "existing_receipts": existing_receipts,
+        "manual_review": manual_review,
+    }
+
+
+def redact_candidate_for_report(item):
+    return {
+        key: value
+        for key, value in item.items()
+        if key not in ("raw_session_id",)
+    }
+
+
+def build_backfill_summary(item, state):
+    rollout = inspect_codex_rollout(Path(item["codex_session_file"]), build_summary=True)
+    if rollout is None or not rollout["meaningful"]:
+        raise NativeError("NO_MEANINGFUL_WORK")
+    activity = rollout["activity"]
+    lines = [
+        f"Backfilled Codex session for workspace `{Path(item['project']).name}`.",
+        f"- Date: {state['session_save']['date']}",
+        f"- Turn: `{item['turn']}`",
+        f"- Activity: {activity['user_messages']} user message(s), "
+        f"{activity['assistant_messages']} assistant response(s), "
+        f"{activity['tool_calls']} tool call(s).",
+    ]
+    if rollout["tools_used"]:
+        lines.append("- Tools used: " + ", ".join(rollout["tools_used"]))
+    if rollout["first_user"]:
+        lines.append("- Initial request topic: " + rollout["first_user"])
+    if rollout["last_assistant"]:
+        lines.append("- Final outcome summary: " + rollout["last_assistant"])
+    body = "\n".join(lines)
+    if len(body) > 65536:
+        body = body[:65536]
+    return body
+
+
+class BackfillMcpClient:
+    def __init__(self, command, env=None):
+        self.command = command
+        self.env = env
+        self.proc = None
+        self.next_id = 1
+
+    def __enter__(self):
+        self.proc = subprocess.Popen(
+            self.command,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=self.env,
+        )
+        init_result = self._request(
+            "initialize",
+            {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": "obsidian-mcp-native-backfill", "version": "1"},
+            },
+        )
+        if "error" in init_result:
+            raise NativeError("BACKFILL_MCP_INIT_FAILED")
+        self._notify("notifications/initialized", {})
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if self.proc is not None:
+            try:
+                if self.proc.stdin:
+                    self.proc.stdin.close()
+            except OSError:
+                pass
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait(timeout=5)
+
+    def _notify(self, method, params):
+        payload = json.dumps({"jsonrpc": "2.0", "method": method, "params": params})
+        self.proc.stdin.write(payload + "\n")
+        self.proc.stdin.flush()
+
+    def _request(self, method, params):
+        req_id = self.next_id
+        self.next_id += 1
+        payload = json.dumps(
+            {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}
+        )
+        self.proc.stdin.write(payload + "\n")
+        self.proc.stdin.flush()
+        while True:
+            line = self.proc.stdout.readline()
+            if not line:
+                return {"error": {"message": "MCP server closed stdout"}}
+            line = line.strip()
+            if not line:
+                continue
+            msg = json.loads(line)
+            if msg.get("id") == req_id:
+                return msg
+
+    def call_tool(self, name, arguments):
+        response = self._request("tools/call", {"name": name, "arguments": arguments})
+        if "error" in response:
+            return {"isError": True, "error": response["error"]}
+        return response.get("result", {"isError": True})
+
+
+def resolve_selected_sessions(args):
+    if not args.sessions:
+        return None
+    selected = set()
+    for raw in args.sessions.split(","):
+        token = raw.strip()
+        if not token:
+            continue
+        if HEX.fullmatch(token):
+            selected.add(token)
+        else:
+            identifier(token)
+            selected.add(digest(token.encode()))
+    return selected
+
+
+def run_backfill(home, profile, args):
+    codex_home = Path(
+        args.codex_home or os.environ.get("CODEX_HOME") or (Path.home() / ".codex")
+    )
+    inventory = backfill_inventory(home, profile, codex_home)
+    total_records = (
+        len(inventory["candidates"])
+        + len(inventory["existing_receipts"])
+        + len(inventory["manual_review"])
+    )
+    if not args.apply:
+        return {
+            "status": "dry_run",
+            "mode": "dry_run",
+            "home": str(home),
+            "codex_home": str(codex_home),
+            "profile_blockers": inventory["profile_blockers"],
+            "total_records": total_records,
+            "eligible_count": len(inventory["candidates"]),
+            "existing_receipt_count": len(inventory["existing_receipts"]),
+            "manual_review_count": len(inventory["manual_review"]),
+            "candidates": [redact_candidate_for_report(c) for c in inventory["candidates"]],
+            "existing_receipts": inventory["existing_receipts"],
+            "manual_review": inventory["manual_review"],
+        }
+
+    if inventory["profile_blockers"]:
+        raise NativeError(inventory["profile_blockers"][0])
+
+    selected_set = resolve_selected_sessions(args)
+    if selected_set is None and args.limit is None:
+        raise NativeError("BACKFILL_BATCH_SELECTION_REQUIRED")
+    if args.limit is not None and args.limit <= 0:
+        raise NativeError("ARGUMENTS_INVALID")
+
+    server_command = resolve_backfill_server_command(profile, args)
+
+    candidates = inventory["candidates"]
+    skipped_blocked = []
+    skipped_existing = []
+    if selected_set is not None:
+        candidates = [c for c in candidates if c["session"] in selected_set]
+        skipped_blocked = [
+            m for m in inventory["manual_review"] if m["session"] in selected_set
+        ]
+        skipped_existing = [
+            e for e in inventory["existing_receipts"] if e["session"] in selected_set
+        ]
+    if args.limit is not None:
+        candidates = candidates[: args.limit]
+
+    saved = []
+    failed = []
+    env = dict(os.environ)
+    if args.vault:
+        env["OBSIDIAN_VAULT_PATH"] = str(Path(args.vault).resolve())
+
+    with BackfillMcpClient(server_command, env=env) as mcp_client:
+        for item in candidates:
+            session = item["session"]
+            call_id = "backfill-" + digest((session + ":" + item["turn"]).encode())[:16]
+            try:
+                with lock_budget(hook_lock_wait()), gate_lock(home, nonblocking=True):
+                    record, _ = read_binding(home, session, restore=False)
+                    if record is None:
+                        raise NativeError("SESSION_BINDING_REQUIRED")
+                    if item.get("archived"):
+                        record, _ = read_binding(home, session, restore=True)
+                    child, descriptor = bound_child(home, profile, record)
+                    if any(
+                        p.name.startswith(".capture-")
+                        for p in streamed_entries(checked_state_directory(child))
+                    ):
+                        raise NativeError("PUBLICATION_AMBIGUOUS")
+                    state = read_state_readonly(child, session)
+                    if state is None:
+                        raise NativeError("ENROLLED_STATE_MISSING")
+                    if item["prepared_retry"]:
+                        arguments = state["session_request"]
+                    else:
+                        plan = state["session_save"]
+                        body = build_backfill_summary(item, state)
+                        arguments = {
+                            "title": plan["title"],
+                            "folder_hint": plan["folder"],
+                            "body": body,
+                            "resolved": True,
+                            "session_link_date": plan["date"],
+                            "idempotency_key": plan["idempotency_key"],
+                        }
+                    if not keeper_arguments_valid(arguments):
+                        raise NativeError("SESSION_REQUEST_INVALID")
+                    pre_event = {
+                        "hook_event_name": "PreToolUse",
+                        "session_id": item["raw_session_id"],
+                        "turn_id": item["turn"],
+                        "cwd": record["project"],
+                        "tool_name": "mcp__obsidian_write__obsidian_keeper_save",
+                        "tool_use_id": call_id,
+                        "tool_input": arguments,
+                    }
+                    pre_result = host_output(
+                        descriptor,
+                        engine_hook(child, descriptor, pre_event),
+                        "PreToolUse",
+                    )
+                if pre_result != {}:
+                    failed.append(
+                        {
+                            "session": session,
+                            "reason": "PRETOOLUSE_DENIED",
+                        }
+                    )
+                    continue
+
+                tool_response = mcp_client.call_tool("obsidian_keeper_save", arguments)
+                post_event = {
+                    "hook_event_name": "PostToolUse",
+                    "session_id": item["raw_session_id"],
+                    "turn_id": item["turn"],
+                    "cwd": record["project"],
+                    "tool_name": "mcp__obsidian_write__obsidian_keeper_save",
+                    "tool_use_id": call_id,
+                    "tool_input": arguments,
+                    "tool_response": tool_response,
+                }
+                with lock_budget(hook_lock_wait()), gate_lock(home, nonblocking=True):
+                    host_output(
+                        descriptor,
+                        engine_hook(child, descriptor, post_event),
+                        "PostToolUse",
+                    )
+                    with state_lock(child, session) as (verified_state, _):
+                        if (
+                            verified_state is not None
+                            and verified_state.get("disposition") == "saved"
+                            and verified_state.get("session_outcome", {}).get("status") == "saved"
+                            and verified_state.get("session_recovery") is False
+                        ):
+                            saved.append(
+                                {
+                                    "session": session,
+                                    "path": verified_state["session_save"]["path"],
+                                    "daily": verified_state["session_save"]["daily"],
+                                    "idempotency_key": verified_state["session_save"][
+                                        "idempotency_key"
+                                    ],
+                                    "outcome_status": verified_state["session_outcome"][
+                                        "status"
+                                    ],
+                                }
+                            )
+                        else:
+                            failed.append(
+                                {
+                                    "session": session,
+                                    "reason": "RECEIPT_VERIFICATION_FAILED",
+                                    "outcome_status": (verified_state or {})
+                                    .get("session_outcome", {})
+                                    .get("status"),
+                                }
+                            )
+            except NativeError as error:
+                failed.append({"session": session, "reason": str(error)})
+
+    updated = backfill_inventory(home, profile, codex_home)
+    return {
+        "status": "applied" if not failed else "partial",
+        "mode": "apply",
+        "home": str(home),
+        "codex_home": str(codex_home),
+        "total_records": total_records,
+        "attempted_count": len(candidates),
+        "saved_count": len(saved),
+        "failed_count": len(failed),
+        "skipped_blocked_count": len(skipped_blocked),
+        "skipped_existing_count": len(skipped_existing),
+        "remaining_eligible_count": len(updated["candidates"]),
+        "manual_review_count": len(updated["manual_review"]),
+        "saved": saved,
+        "failed": failed,
+        "skipped_blocked": skipped_blocked,
+        "skipped_existing": skipped_existing,
+    }
+
+
 def main():
     parser = ArgumentParser(description=__doc__)
     parser.add_argument(
         "operation",
         choices=(
             "add-commit",
+            "backfill",
             "create",
             "attach",
             "capabilities",
@@ -5481,6 +6304,13 @@ def main():
         "--reason", choices=SKIP_REASONS
     )
     parser.add_argument("--repair-state", action="store_true")
+    parser.add_argument("--codex-home")
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--apply", action="store_true")
+    parser.add_argument("--sessions")
+    parser.add_argument("--limit", type=int)
+    parser.add_argument("--vault")
+    parser.add_argument("--mcp-command")
     args, extra = parser.parse_known_args()
     with ExitStack() as locks:
         return dispatch_command(args, extra, locks)
@@ -5545,12 +6375,14 @@ def dispatch_command(args, extra, locks):
     else:
         if not args.home:
             raise NativeError("HOME_REQUIRED")
+        if args.dry_run and args.apply:
+            raise NativeError("ARGUMENTS_INVALID")
         inspection = args.operation in (
             "profile-status",
             "drain-status",
             "status",
             "request",
-        )
+        ) or (args.operation == "backfill" and not args.apply)
         home, profile = load_profile(args.home, inspect=inspection)
         if (
             attached_profile(profile)
@@ -5566,6 +6398,7 @@ def dispatch_command(args, extra, locks):
             )
         scope = capture_scope(profile)
         if scope == "user" and args.operation not in (
+            "backfill",
             "profile-status",
             "drain-status",
             "hook",
@@ -5664,6 +6497,8 @@ def dispatch_command(args, extra, locks):
                 if scope == "user"
                 else drain_status(home)
             )
+        elif args.operation == "backfill":
+            result = run_backfill(home, profile, args)
         elif args.operation == "execute-commit":
             return execute_commit(home, profile, args, locks)
         elif args.operation == "add-commit":

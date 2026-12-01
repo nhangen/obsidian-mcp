@@ -436,6 +436,16 @@ work remain available for capture without consuming the 256-session budget for
 enrolling new sessions. This applies to existing records with no migration or
 policy skip. The budget does not block recovery in already enrolled sessions.
 Pending turns still appear in drain reports and must be resolved for handoff.
+`backfill --home <attached-profile> [--codex-home <dir>] --dry-run` inventories
+retained attached-Codex records against local Codex rollout sessions without
+modifying capture or vault state, separating eligible candidates, existing
+receipts, and manual-review blockers (unmatched chats, missing workspaces,
+ambiguous receipts, in-flight writes, and commit or snapshot evidence) without
+including transcript excerpts or note bodies. `--apply` with `--limit` or
+`--sessions` processes an explicitly selected batch through the existing guarded
+capture route (`--vault` or `--mcp-command`), preserving prepared retry
+payloads and idempotency keys and verifying the write receipt before reporting
+a save.
 Codex commit capture retains its native preparation/executor contract and
 canonical commit route; it does not inherit Claude-only route overrides or
 unprepared direct-MCP commit capture.
