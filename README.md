@@ -14,7 +14,7 @@ is the first npm release.
 
 ## Install from npm
 
-You need Node.js 20 or newer, Bash, Git, and standard Unix utilities. On
+You need Node.js 22 or newer, Bash, Git, and standard Unix utilities. On
 Windows, use a Unix environment such as WSL.
 
 ```bash
@@ -191,7 +191,7 @@ evidence that an installed host delivered its hooks or persisted a real session.
 
 ## Build and configure
 
-Use Node.js 20 or newer (CI pins 24.9.0), npm, Bash, Git, and standard Unix
+Use Node.js 22 or newer, npm, Bash, Git, and standard Unix
 utilities including awk, sed, find, grep, and tar. Windows hosts need a compatible
 Unix environment such as WSL. Run from this repository's root:
 
