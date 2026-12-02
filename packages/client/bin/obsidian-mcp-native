@@ -5528,11 +5528,16 @@ def read_codex_session_meta(file_path):
     return None
 
 
+ROLLOUT_NAME = re.compile(r"rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-(.+)\.jsonl")
+
+
 def build_codex_session_index(codex_home):
     index = {}
+    unreadable = []
     for file_path in codex_rollout_files(codex_home):
         meta = read_codex_session_meta(file_path)
         if meta is None:
+            unreadable.append(file_path)
             continue
         index.setdefault(meta["session"], []).append(
             {
@@ -5541,6 +5546,19 @@ def build_codex_session_index(codex_home):
                 "cwd": meta["cwd"],
             }
         )
+    for file_path in unreadable:
+        owners = {
+            session
+            for session, entries in index.items()
+            if any(e["raw_id"] and e["raw_id"] in file_path.name for e in entries)
+        }
+        named = ROLLOUT_NAME.fullmatch(file_path.name)
+        if named:
+            owners.add(digest(named.group(1).encode()))
+        for session in owners:
+            index.setdefault(session, []).append(
+                {"file": file_path, "raw_id": None, "cwd": None, "unreadable": True}
+            )
     return index
 
 
@@ -5836,6 +5854,9 @@ def backfill_classify(home, profile, session, record, state, codex_index, *, chi
         blockers.extend(backfill_workspace_blockers(record, None))
     elif len(matches) > 1:
         blockers.append("AMBIGUOUS_CODEX_SESSION")
+        blockers.extend(backfill_workspace_blockers(record, None))
+    elif matches[0].get("unreadable"):
+        blockers.append("CODEX_SESSION_INVALID")
         blockers.extend(backfill_workspace_blockers(record, None))
     else:
         codex_match = matches[0]
