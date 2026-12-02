@@ -6,8 +6,9 @@ This copy pins the independently published server `mcp-v0.2.5`; it does not
 activate or replace any existing host integration. The upstream source and
 auth/session patch are retained; Express and Undici dependencies are patched,
 rebuilt and repinned with regenerated notices and provenance. The rebuild gate
-requires a valid zero-vulnerability audit report. This is source/fixture delivery toward issue #2, not proof of
-automatic-capture acceptance on every host or a published client release.
+requires a valid zero-vulnerability audit report. Start with the root README's [release install and first connection](../../README.md#http-server-and-portable-client-quickstart).
+Published client bundles do not activate automatic capture. Host-specific
+capture acceptance is tracked separately.
 
 This plugin-free client bundle connects to the catalog-pinned server release through separate read and write Streamable HTTP profiles. It does not require an Obsidian vault mount or an installed Obsidian plugin on the client.
 
@@ -37,8 +38,8 @@ If packing fails after creating the output directory, the error names the
 incomplete directory to inspect and remove before retrying; it is not overwritten
 or silently deleted.
 
-Install with `python3 bin/obsidian-mcp-client-install --bundle <bundle>
---release-sha256 <digest>`. `--dry-run` makes no managed-directory changes. Releases
+Install with the separate verified bootstrap, using
+`python3 /trusted/obsidian-mcp-client-install --bundle <bundle> --release-sha256 <digest>`. `--dry-run` makes no managed-directory changes. Releases
 are immutable and retained under `<prefix>/releases/<release-id>`; `current`,
 `previous`, and `disabled` are the only completed-state pointers. Upgrades and
 `--rollback` keep the client enabled or disabled as it was; `--disable` and
@@ -70,8 +71,8 @@ the bundled stdio server directly:
 ```
 
 It runs `server/stdio.mjs`, a self-contained build of the server with its keeper
-helpers alongside, and forwards every argument. Node.js is the only runtime
-requirement. Set `MCP_REPOSITORY_ROOTS` to the checkouts that
+helpers alongside, and forwards every argument. Use Node.js 22+ and the Unix runtime
+prerequisites from the [root README](../../README.md#start-here). Set `MCP_REPOSITORY_ROOTS` to the checkouts that
 `obsidian_commit_meta` may read.
 
 The bundle includes a commit-capture consumer. The default pinned release
