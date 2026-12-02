@@ -5,7 +5,7 @@ Connect Claude Code to Obsidian MCP over stdio or authenticated Streamable HTTP 
 ## Prerequisites
 
 - **Claude Code CLI**: A build supporting MCP; verify it against your installed version.
-- **Node.js**: 22 or newer for Streamable HTTP read bridge / launchers; Node 20+ for stdio.
+- **Node.js**: 22 or newer for Streamable HTTP read bridge / launchers; Node 20+ for the published v0.2.5 stdio package.
 - **Python**: 3.11+ for the portable client bundle only. The npm stdio server doesn't need it.
 
 ## Connection Setup
@@ -27,7 +27,7 @@ you want writing off. See the
 
 ### 2. Streamable HTTP (Remote Server)
 
-For remote server deployments (e.g., dedicated server, Tailscale tailnet), install the client bundle with `python3 bin/obsidian-mcp-client-install` and configure the launchers:
+For a remote vault, [install the published portable client](../../README.md#http-server-and-portable-client-quickstart), then configure the launchers:
 
 ```json
 {

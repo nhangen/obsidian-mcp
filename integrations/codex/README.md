@@ -9,7 +9,7 @@ establish hook delivery or automatic-capture acceptance on your installed build.
 ## Prerequisites
 
 - **Codex CLI**: 0.163.0 or newer for native hook-based capture; 0.135.0 or newer for skill-driven capture.
-- **Node.js**: 22 or newer for Streamable HTTP read bridge / launchers; Node 20+ for stdio.
+- **Node.js**: 22 or newer for Streamable HTTP read bridge / launchers; Node 20+ for the published v0.2.5 stdio package.
 - **Python**: 3.11 or newer for native capture execution and metadata parsing.
 
 ## Local stdio server (npm package)
@@ -26,8 +26,8 @@ remove it with `codex mcp remove obsidian-write`. To uninstall, run
 that server. For `obsidian_commit_meta`, add
 `--repo-root <absolute path>` to the server command.
 
-The rest of this page covers the portable client, which connects to a remote
-server.
+For a remote vault, [install the published portable client](../../README.md#http-server-and-portable-client-quickstart)
+before configuring the launchers below.
 
 ## Connection Setup (`config.toml`)
 

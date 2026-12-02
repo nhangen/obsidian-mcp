@@ -5,12 +5,13 @@ Connect OpenCode to Obsidian MCP for vault exploration, structured metadata insp
 ## Prerequisites
 
 - **OpenCode**: Any release supporting JSON-RPC Model Context Protocol (MCP) servers.
-- **Node.js**: 22 or newer for Streamable HTTP read bridge / launchers; Node 20+ for stdio.
+- **Node.js**: 22 or newer for Streamable HTTP read bridge / launchers; Node 20+ for the published v0.2.5 stdio package.
 - **Python**: 3.11 or newer for this client bundle.
 
 ## Configuration (`opencode.json` / `opencode.jsonc`)
 
-Add the `obsidian` and `obsidian-write` MCP servers to your OpenCode configuration:
+For a remote vault, [install the published portable client](../../README.md#http-server-and-portable-client-quickstart),
+then add the `obsidian` and `obsidian-write` entries to your OpenCode configuration:
 
 ```jsonc
 {
