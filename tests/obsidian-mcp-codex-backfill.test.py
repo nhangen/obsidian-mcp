@@ -856,6 +856,7 @@ for line in sys.stdin:
             self.project,
             secret_marker=(
                 'api_key=sk-live-abcdefghijklmnopqrstuvwx {"db_password": "hunter2hunter2"}'
+                ' password: "correct horse battery"'
                 " -----BEGIN RSA PRIVATE KEY----- MIIEowIBAAKCAQEA"
             ),
         )
@@ -865,7 +866,12 @@ for line in sys.stdin:
         self.assertEqual(result.returncode, 0, result.stderr)
         report = json.loads(result.stdout)
         note = (self.vault / report["saved"][0]["path"]).read_text(encoding="utf-8")
-        for secret in ("sk-live-abcdefghijklmnopqrstuvwx", "hunter2hunter2", "MIIEowIBAAKCAQEA"):
+        for secret in (
+            "sk-live-abcdefghijklmnopqrstuvwx",
+            "hunter2hunter2",
+            "horse battery",
+            "MIIEowIBAAKCAQEA",
+        ):
             self.assertNotIn(secret, note)
         self.assertIn("First user message (excerpt):", note)
         self.assertIn("Last assistant message (excerpt):", note)

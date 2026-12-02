@@ -5977,7 +5977,8 @@ def redact_candidate_for_report(item):
 
 EXCERPT_CREDENTIAL = re.compile(
     r"(?i)(?:"
-    r"[\"']?\w*(?:password|passwd|secret|token|api[_-]?key|authorization)[\"']?\s*[:=]\s*[\"']?[^\s\"',}]+"
+    r"[\"']?\w*(?:password|passwd|secret|token|api[_-]?key|authorization)[\"']?\s*[:=]\s*"
+    r"(?:\"(?:[^\"\\]|\\.)*(?:\"|$)|'(?:[^'\\]|\\.)*(?:'|$)|[^\s,}]+)"
     r"|bearer\s+[A-Za-z0-9._~+/=-]{12,}"
     r"|sk-[A-Za-z0-9_-]{16,}"
     r"|gh[pousr]_[A-Za-z0-9]{20,}"
