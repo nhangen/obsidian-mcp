@@ -213,7 +213,7 @@ def run_rehearsal(live_profile: Path | None) -> dict:
         "platform": platform.system(),
         "machine": platform.machine(),
         "live_profile_checked": str(live_profile) if live_profile else None,
-        "live_profile_untouched": True,
+        "live_profile_untouched": live_profile is not None,
         "dry_run_total": dry["total_records"],
         "applied_saved": applied["saved_count"],
         "rerun_skipped_existing": rerun["skipped_existing_count"],
