@@ -854,7 +854,10 @@ for line in sys.stdin:
         session_hash, _, _ = self.enroll_record(
             "codex-secret-prompt",
             self.project,
-            secret_marker="api_key=sk-live-abcdefghijklmnopqrstuvwx",
+            secret_marker=(
+                'api_key=sk-live-abcdefghijklmnopqrstuvwx {"db_password": "hunter2hunter2"}'
+                " -----BEGIN RSA PRIVATE KEY----- MIIEowIBAAKCAQEA"
+            ),
         )
         result = self.backfill(
             "--apply", "--sessions", session_hash, "--vault", str(self.vault)
@@ -862,7 +865,8 @@ for line in sys.stdin:
         self.assertEqual(result.returncode, 0, result.stderr)
         report = json.loads(result.stdout)
         note = (self.vault / report["saved"][0]["path"]).read_text(encoding="utf-8")
-        self.assertNotIn("sk-live-abcdefghijklmnopqrstuvwx", note)
+        for secret in ("sk-live-abcdefghijklmnopqrstuvwx", "hunter2hunter2", "MIIEowIBAAKCAQEA"):
+            self.assertNotIn(secret, note)
         self.assertIn("First user message (excerpt):", note)
         self.assertIn("Last assistant message (excerpt):", note)
         self.assertNotIn("Final outcome summary", note)
