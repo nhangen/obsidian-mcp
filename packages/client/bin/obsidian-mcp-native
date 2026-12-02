@@ -5950,7 +5950,7 @@ def redact_candidate_for_report(item):
     return {
         key: value
         for key, value in item.items()
-        if key not in ("raw_session_id",)
+        if key not in ("raw_session_id", "codex_session_file")
     }
 
 
@@ -6144,8 +6144,10 @@ def run_backfill(home, profile, args):
             "existing_receipt_count": len(inventory["existing_receipts"]),
             "manual_review_count": len(inventory["manual_review"]),
             "candidates": [redact_candidate_for_report(c) for c in inventory["candidates"]],
-            "existing_receipts": inventory["existing_receipts"],
-            "manual_review": inventory["manual_review"],
+            "existing_receipts": [
+                redact_candidate_for_report(e) for e in inventory["existing_receipts"]
+            ],
+            "manual_review": [redact_candidate_for_report(m) for m in inventory["manual_review"]],
         }
 
     if inventory["profile_blockers"]:
@@ -6323,8 +6325,8 @@ def run_backfill(home, profile, args):
         "manual_review_count": len(updated["manual_review"]),
         "saved": saved,
         "failed": failed,
-        "skipped_blocked": skipped_blocked,
-        "skipped_existing": skipped_existing,
+        "skipped_blocked": [redact_candidate_for_report(m) for m in skipped_blocked],
+        "skipped_existing": [redact_candidate_for_report(e) for e in skipped_existing],
     }
 
 
