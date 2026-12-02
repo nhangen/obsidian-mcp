@@ -857,6 +857,8 @@ for line in sys.stdin:
             secret_marker=(
                 'api_key=sk-live-abcdefghijklmnopqrstuvwx {"db_password": "hunter2hunter2"}'
                 ' password: "correct horse battery"'
+                " Authorization: Bearer ghx9AbCdEfGhIjKlMnOp"
+                " curl -H 'Authorization: Basic dXNlcjpwYXNzd29yZA=='"
                 " -----BEGIN RSA PRIVATE KEY----- MIIEowIBAAKCAQEA"
             ),
         )
@@ -870,12 +872,28 @@ for line in sys.stdin:
             "sk-live-abcdefghijklmnopqrstuvwx",
             "hunter2hunter2",
             "horse battery",
+            "ghx9AbCdEfGhIjKlMnOp",
+            "dXNlcjpwYXNzd29yZA",
             "MIIEowIBAAKCAQEA",
         ):
             self.assertNotIn(secret, note)
         self.assertIn("First user message (excerpt):", note)
         self.assertIn("Last assistant message (excerpt):", note)
         self.assertNotIn("Final outcome summary", note)
+
+    def test_secret_past_the_excerpt_cut_is_still_scrubbed(self):
+        self.attach_user_profile()
+        session_hash, _, _ = self.enroll_record(
+            "codex-long-prompt",
+            self.project,
+            secret_marker="x" * 200 + " sk-abcdefghijklmnopqrstuvwxyz",
+        )
+        result = self.backfill("--apply", "--sessions", session_hash, "--vault", str(self.vault))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        note = (self.vault / json.loads(result.stdout)["saved"][0]["path"]).read_text(
+            encoding="utf-8"
+        )
+        self.assertNotIn("sk-abcdefghij", note)
 
     def test_busy_gate_keeps_the_batch_report(self):
         self.attach_user_profile()

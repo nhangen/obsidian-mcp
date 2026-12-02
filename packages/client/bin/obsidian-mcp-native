@@ -5610,31 +5610,31 @@ def inspect_codex_rollout(file_path, *, build_summary=False):
                         if text:
                             user_messages += 1
                             if build_summary and not first_user:
-                                first_user = text[:240]
+                                first_user = text[:EXCERPT_SCAN]
                     elif role == "assistant":
                         text = extract_message_text(payload)
                         if text:
                             assistant_messages += 1
                             if build_summary:
-                                last_assistant = text[:320]
+                                last_assistant = text[:EXCERPT_SCAN]
                 elif kind == "response_item" and ptype == "agent_message":
                     text = extract_message_text(payload)
                     if text:
                         assistant_messages += 1
                         if build_summary:
-                            last_assistant = text[:320]
+                            last_assistant = text[:EXCERPT_SCAN]
                 elif kind == "event_msg" and ptype == "user_message":
                     text = extract_message_text(payload)
                     if text:
                         user_messages += 1
                         if build_summary and not first_user:
-                            first_user = text[:240]
+                            first_user = text[:EXCERPT_SCAN]
                 elif kind == "event_msg" and ptype == "agent_message":
                     text = extract_message_text(payload)
                     if text:
                         assistant_messages += 1
                         if build_summary:
-                            last_assistant = text[:320]
+                            last_assistant = text[:EXCERPT_SCAN]
                 elif kind == "response_item" and ptype in (
                     "function_call",
                     "custom_tool_call",
@@ -5977,7 +5977,8 @@ def redact_candidate_for_report(item):
 
 EXCERPT_CREDENTIAL = re.compile(
     r"(?i)(?:"
-    r"[\"']?\w*(?:password|passwd|secret|token|api[_-]?key|authorization)[\"']?\s*[:=]\s*"
+    r"[\"']?\b[\w-]{0,32}?(?:password|passwd|secret|token|api[_-]?key|authorization)[\"']?\s*[:=]\s*"
+    r"(?:(?:bearer|basic|token|digest)\s+)?"
     r"(?:\"(?:[^\"\\]|\\.)*(?:\"|$)|'(?:[^'\\]|\\.)*(?:'|$)|[^\s,}]+)"
     r"|bearer\s+[A-Za-z0-9._~+/=-]{12,}"
     r"|sk-[A-Za-z0-9_-]{16,}"
@@ -5991,8 +5992,11 @@ EXCERPT_CREDENTIAL = re.compile(
 )
 
 
-def scrub_excerpt(text):
-    return EXCERPT_CREDENTIAL.sub("[redacted]", text)
+EXCERPT_SCAN = 4096
+
+
+def scrub_excerpt(text, limit):
+    return EXCERPT_CREDENTIAL.sub("[redacted]", text)[:limit]
 
 
 def build_backfill_summary(item, state):
@@ -6011,10 +6015,10 @@ def build_backfill_summary(item, state):
     if rollout["tools_used"]:
         lines.append("- Tools used: " + ", ".join(rollout["tools_used"]))
     if rollout["first_user"]:
-        lines.append("- First user message (excerpt): " + scrub_excerpt(rollout["first_user"]))
+        lines.append("- First user message (excerpt): " + scrub_excerpt(rollout["first_user"], 240))
     if rollout["last_assistant"]:
         lines.append(
-            "- Last assistant message (excerpt): " + scrub_excerpt(rollout["last_assistant"])
+            "- Last assistant message (excerpt): " + scrub_excerpt(rollout["last_assistant"], 320)
         )
     body = "\n".join(lines)
     if len(body) > 65536:
