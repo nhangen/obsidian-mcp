@@ -895,6 +895,25 @@ for line in sys.stdin:
         )
         self.assertNotIn("sk-abcdefghij", note)
 
+    def test_unexpected_error_keeps_the_batch_report(self):
+        self.attach_user_profile()
+        session_hash, _, state_path = self.enroll_record("codex-unreadable-state", self.project)
+        server = self.fake_mcp(
+            f"os.chmod({str(state_path)!r}, 0)\n"
+            "res = {'isError': True}\n"
+            "print(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'result': res}), flush=True)"
+        )
+        try:
+            result = self.backfill("--apply", "--sessions", session_hash, "--mcp-command", server)
+        finally:
+            state_path.chmod(0o600)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["status"], "partial")
+        failure = report["failed"][0]
+        self.assertEqual(failure["reason"], "BACKFILL_UNEXPECTED_ERROR")
+        self.assertTrue(failure["write_attempted"])
+
     def test_busy_gate_keeps_the_batch_report(self):
         self.attach_user_profile()
         first, _, _ = self.enroll_record("codex-busy-1", self.project)

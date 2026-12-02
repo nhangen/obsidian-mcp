@@ -6354,6 +6354,14 @@ def run_backfill(home, profile, args):
                         "write_attempted": write_attempted,
                     }
                 )
+            except (OSError, KeyError, TypeError, ValueError, RuntimeError):
+                failed.append(
+                    {
+                        "session": session,
+                        "reason": "BACKFILL_UNEXPECTED_ERROR",
+                        "write_attempted": write_attempted,
+                    }
+                )
             except NativeError as error:
                 failed.append(
                     {
@@ -6363,7 +6371,13 @@ def run_backfill(home, profile, args):
                     }
                 )
 
-    updated = backfill_inventory(home, profile, codex_home)
+    inventory_error = None
+    try:
+        updated = backfill_inventory(home, profile, codex_home)
+    except NativeError as error:
+        updated, inventory_error = None, str(error)
+    except (OSError, KeyError, TypeError, ValueError, RuntimeError):
+        updated, inventory_error = None, "BACKFILL_UNEXPECTED_ERROR"
     return {
         "status": "applied" if not failed and not unmatched_selection else "partial",
         "mode": "apply",
@@ -6376,8 +6390,9 @@ def run_backfill(home, profile, args):
         "skipped_blocked_count": len(skipped_blocked),
         "skipped_existing_count": len(skipped_existing),
         "unmatched_selection_count": unmatched_selection,
-        "remaining_eligible_count": len(updated["candidates"]),
-        "manual_review_count": len(updated["manual_review"]),
+        "remaining_eligible_count": None if updated is None else len(updated["candidates"]),
+        "manual_review_count": None if updated is None else len(updated["manual_review"]),
+        "inventory_error": inventory_error,
         "saved": saved,
         "failed": failed,
         "skipped_blocked": [redact_candidate_for_report(m) for m in skipped_blocked],
