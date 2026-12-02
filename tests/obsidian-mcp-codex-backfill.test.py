@@ -849,40 +849,46 @@ for line in sys.stdin:
         self.assertIn("BACKFILL_MCP_INIT_FAILED", result.stderr)
         self.assertEqual(state_path.read_bytes(), before)
 
-    def test_apply_note_labels_excerpts_and_scrubs_credentials(self):
-        self.attach_user_profile()
-        session_hash, _, _ = self.enroll_record(
-            "codex-secret-prompt",
-            self.project,
-            secret_marker=(
-                'api_key=sk-live-abcdefghijklmnopqrstuvwx {"db_password": "hunter2hunter2"}'
-                ' password: "correct horse battery"'
-                " Authorization: Bearer ghx9AbCdEfGhIjKlMnOp"
-                " curl -H 'Authorization: Basic dXNlcjpwYXNzd29yZA=='"
-                " GOOGLE_APPLICATION_SERVICE_ACCOUNT_PRIVATE_password=hunter3xyz"
-                " aws_secret_key=wJalrXUtnFEMIK7MDENG"
-                " Authorization: Negotiate YIIGhgYGKwYBBQUCoIIGejCCBnag"
-                " -----BEGIN RSA PRIVATE KEY----- MIIEowIBAAKCAQEA"
-            ),
-        )
+    def apply_and_read_note(self, raw_id, marker):
+        session_hash, _, _ = self.enroll_record(raw_id, self.project, secret_marker=marker)
         result = self.backfill(
             "--apply", "--sessions", session_hash, "--vault", str(self.vault)
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         report = json.loads(result.stdout)
-        note = (self.vault / report["saved"][0]["path"]).read_text(encoding="utf-8")
-        for secret in (
-            "sk-live-abcdefghijklmnopqrstuvwx",
-            "hunter2hunter2",
-            "horse battery",
-            "ghx9AbCdEfGhIjKlMnOp",
-            "dXNlcjpwYXNzd29yZA",
-            "hunter3xyz",
-            "wJalrXUtnFEMIK7MDENG",
-            "YIIGhgYGKwYB",
-            "MIIEowIBAAKCAQEA",
-        ):
-            self.assertNotIn(secret, note)
+        return (self.vault / report["saved"][0]["path"]).read_text(encoding="utf-8")
+
+    def test_apply_note_labels_excerpts_and_scrubs_credentials(self):
+        self.attach_user_profile()
+        cases = [
+            (
+                'api_key=sk-live-abcdefghijklmnopqrstuvwx {"db_password": "hunter2hunter2"}'
+                ' password: "correct horse battery"',
+                ["sk-live-abcdefghijklmnopqrstuvwx", "hunter2hunter2", "horse battery"],
+            ),
+            (
+                "Authorization: Bearer ghx9AbCdEfGhIjKlMnOp"
+                " curl -H 'Authorization: Basic dXNlcjpwYXNzd29yZA=='"
+                " Authorization: Negotiate YIIGhgYGKwYBBQUCoIIGejCCBnag",
+                ["ghx9AbCdEfGhIjKlMnOp", "dXNlcjpwYXNzd29yZA", "YIIGhgYGKwYB"],
+            ),
+            (
+                "GOOGLE_APPLICATION_SERVICE_ACCOUNT_PRIVATE_password=hunter3xyz"
+                " aws_secret_key=wJalrXUtnFEMIK7MDENG"
+                " password_for_the_production_db=prodleak123",
+                ["hunter3xyz", "wJalrXUtnFEMIK7MDENG", "prodleak123"],
+            ),
+            (
+                "passphrase=phraseleak9 private_key=pkleak9876 pwd=pwdleak555"
+                " -----BEGIN RSA PRIVATE KEY----- MIIEowIBAAKCAQEA",
+                ["phraseleak9", "pkleak9876", "pwdleak555", "MIIEowIBAAKCAQEA"],
+            ),
+        ]
+        for index, (marker, secrets) in enumerate(cases):
+            self.assertLess(len(marker), 200)
+            note = self.apply_and_read_note(f"codex-secret-prompt-{index}", marker)
+            for secret in secrets:
+                self.assertNotIn(secret, note)
         self.assertIn("First user message (excerpt):", note)
         self.assertIn("Last assistant message (excerpt):", note)
         self.assertNotIn("Final outcome summary", note)
