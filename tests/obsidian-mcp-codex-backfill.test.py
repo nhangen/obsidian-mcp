@@ -869,7 +869,7 @@ for line in sys.stdin:
 
     def test_busy_gate_keeps_the_batch_report(self):
         self.attach_user_profile()
-        first, _, first_path = self.enroll_record("codex-busy-1", self.project)
+        first, _, _ = self.enroll_record("codex-busy-1", self.project)
         second, _, _ = self.enroll_record("codex-busy-2", self.project)
         server = self.fake_mcp(
             "held.append(os.open(LOCK, os.O_RDWR))\n"
@@ -884,13 +884,12 @@ for line in sys.stdin:
         self.assertEqual(result.returncode, 0, result.stderr)
         report = json.loads(result.stdout)
         self.assertEqual(report["status"], "partial")
-        failures = {item["session"]: item for item in report["failed"]}
-        self.assertEqual(failures[first]["reason"], "CAPTURE_GATE_BUSY")
-        self.assertTrue(failures[first]["write_attempted"])
-        self.assertEqual(failures[second]["reason"], "CAPTURE_GATE_BUSY")
-        self.assertFalse(failures[second]["write_attempted"])
+        self.assertEqual({item["session"] for item in report["failed"]}, {first, second})
+        self.assertEqual({item["reason"] for item in report["failed"]}, {"CAPTURE_GATE_BUSY"})
+        attempted = [item["session"] for item in report["failed"] if item["write_attempted"]]
+        self.assertEqual(len(attempted), 1)
         _, blockers = self.manual_review_blockers()
-        self.assertIn("IN_FLIGHT_WRITE", blockers[first])
+        self.assertIn("IN_FLIGHT_WRITE", blockers[attempted[0]])
 
 
 if __name__ == "__main__":

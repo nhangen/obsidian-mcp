@@ -6127,6 +6127,7 @@ def run_backfill(home, profile, args):
         for item in candidates:
             session = item["session"]
             call_id = "backfill-" + digest((session + ":" + item["turn"]).encode())[:16]
+            write_attempted = False
             try:
                 with lock_budget(hook_lock_wait()), gate_lock(home, nonblocking=True):
                     record, _ = read_binding(home, session, restore=False)
@@ -6177,10 +6178,12 @@ def run_backfill(home, profile, args):
                         {
                             "session": session,
                             "reason": "PRETOOLUSE_DENIED",
+                            "write_attempted": False,
                         }
                     )
                     continue
 
+                write_attempted = True
                 tool_response = mcp_client.call_tool("obsidian_keeper_save", arguments)
                 post_event = {
                     "hook_event_name": "PostToolUse",
@@ -6223,13 +6226,28 @@ def run_backfill(home, profile, args):
                                 {
                                     "session": session,
                                     "reason": "RECEIPT_VERIFICATION_FAILED",
+                                    "write_attempted": True,
                                     "outcome_status": (verified_state or {})
                                     .get("session_outcome", {})
                                     .get("status"),
                                 }
                             )
+            except BlockingIOError:
+                failed.append(
+                    {
+                        "session": session,
+                        "reason": "CAPTURE_GATE_BUSY",
+                        "write_attempted": write_attempted,
+                    }
+                )
             except NativeError as error:
-                failed.append({"session": session, "reason": str(error)})
+                failed.append(
+                    {
+                        "session": session,
+                        "reason": str(error),
+                        "write_attempted": write_attempted,
+                    }
+                )
 
     updated = backfill_inventory(home, profile, codex_home)
     return {
