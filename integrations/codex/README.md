@@ -14,13 +14,9 @@ establish hook delivery or automatic-capture acceptance on your installed build.
 
 ## Local stdio server (npm package)
 
-When the vault is on the same machine as Codex, add the npm package as one server:
-
-```bash
-codex mcp add obsidian -- npx -y @nhangen/obsidian-mcp --vault /absolute/path/to/vault --daily-path Daily/ --write
-```
-
-Use `--read` to allow search only. This adds MCP tools, not automatic capture.
+When the vault is on the same machine as Codex, follow the root
+[local server setup](../../README.md#install-from-npm) to install and register
+the npm package. This adds MCP tools, not automatic capture.
 To skip the approval prompt on each save, add
 `default_tools_approval_mode = "auto"` under `[mcp_servers.obsidian]` in
 `config.toml`, the same setting the read server uses below. An `obsidian-write`

@@ -27,61 +27,52 @@ portable client on the app machine. You don't need an Obsidian plugin for either
 
 Use macOS, Linux, or a Linux shell under WSL. For WSL, run the MCP app and the
 server or client launcher inside WSL so they share paths and executable lookup.
-Use Node.js 24 LTS with npm, Bash, Git, and standard Unix tools, including OpenSSL for the HTTP demo. The portable
-client also needs Python 3.11+ and the download steps use `curl`, `tar`, and
+Use Node.js 24 LTS with npm, Bash, Git, and standard Unix tools. The HTTP demo
+uses OpenSSL. The portable client also needs Python 3.11+ and the download steps use `curl`, `tar`, and
 `shasum` or `sha256sum`. Check that `node --version`, `npm --version` and, for
 the portable client, `python3 --version` work in your shell.
 
 ## Install from npm
 
-You need Node.js 22 or newer, Bash, Git, and standard Unix utilities. On
-Windows, use a Unix environment such as WSL.
+The published server is [`@nhangen/obsidian-mcp@0.2.5`](https://www.npmjs.com/package/@nhangen/obsidian-mcp/v/0.2.5).
+You don't need to clone the repo. Use the absolute path to your vault directory,
+not to its `.obsidian` subdirectory. Pick the instructions for your app.
+
+Install into a user-owned directory (no `sudo` or global npm setup needed):
 
 ```bash
-npx -y @nhangen/obsidian-mcp@0.2.5
+server_prefix="$HOME/.local/share/obsidian-mcp-server"
+npm install --prefix "$server_prefix" @nhangen/obsidian-mcp@0.2.5
+server_bin="$server_prefix/node_modules/.bin/obsidian-mcp"
+"$server_bin" --help
 ```
-
-Run it in a terminal. The setup tour finds your vaults, asks for the daily notes
-folder, asks whether to enable writing, and configures Claude Code, Claude
-Desktop, or both. Pressing Enter at the writing question enables it.
-
-The tour looks for the `claude` command line and for Claude Desktop, and its
-default connects the ones it finds. Choose another number to connect fewer.
-
-Pressing Enter accepts the default at every question. When the tour finds no
-vault, or you choose a custom directory, the default is the current folder if it
-is a vault, then an existing
-`~/Documents/Obsidian` or `~/Obsidian`. If none applies, Enter creates
-`~/Documents/Obsidian`.
-
-If Claude Desktop reports `spawn npx ENOENT` or can't find `node`, it isn't
-seeing your shell `PATH`. Run `npm install -g @nhangen/obsidian-mcp`, then run
-`obsidian-mcp --tour` and replace the entry. The new entry records the full path
-to Node.
 
 To register a read-only server in Claude Code or Codex, first replace the vault
 path. Keep the quotes if your path contains spaces.
 
 ```bash
 # Claude Code
-claude mcp add -s user obsidian -- npx -y @nhangen/obsidian-mcp@0.2.5 --vault "/absolute/path/to/vault" --read
+claude mcp add -s user obsidian -- "$server_bin" --vault "/absolute/path/to/vault" --read
 claude mcp list
 
 # Codex CLI
-codex mcp add obsidian -- npx -y @nhangen/obsidian-mcp@0.2.5 --vault "/absolute/path/to/vault" --read
+codex mcp add obsidian -- "$server_bin" --vault "/absolute/path/to/vault" --read
 codex mcp list
 ```
 
 For Claude Desktop, open **Settings → Developer → Edit Config**, merge the
 entry below into your existing settings, then fully quit and reopen the app.
-Other apps using an `mcpServers` JSON config can use the same entry.
+Other apps using an `mcpServers` JSON config can use the same entry. Set
+`command` to the absolute path printed by `command -v node` and the first
+argument to the value of `$server_bin`. JSON paths do not expand `$HOME` or `~`.
+For OpenCode, use the [local configuration example](integrations/opencode/README.md#local-stdio-server-npm-package).
 
 ```json
 {
   "mcpServers": {
     "obsidian": {
-      "command": "npx",
-      "args": ["-y", "@nhangen/obsidian-mcp@0.2.5", "--vault", "/absolute/path/to/vault", "--read"]
+      "command": "/absolute/path/to/node",
+      "args": ["/absolute/path/to/obsidian-mcp-server/node_modules/.bin/obsidian-mcp", "--vault", "/absolute/path/to/vault", "--read"]
     }
   }
 }
@@ -104,16 +95,19 @@ With `--write`, the server also offers
 Code entry, run the tour again and let it replace the entry, or run
 `claude mcp remove obsidian -s user` and add it again.
 
+### Optional setup tour
+
+Run `"$server_bin" --tour` interactively if you want help finding
+a vault or generating a Claude Code or Desktop entry. Select only the apps you
+want to configure. At the writing prompt, enter `n` for read-only access.
+Pressing Enter there enables writing.
+
 ### Update
 
-When you run the tour through `npx`, it pins the version it ran. To update, run
-`npx -y @nhangen/obsidian-mcp@latest`, and restart the app. The tour replaces
-the Claude Desktop entry and keeps a backup. For Claude Code, if it asks to
-replace the existing `obsidian` entry, answer `Y`. If you installed with `npm install -g`,
-run `npm install -g @nhangen/obsidian-mcp@latest` and restart the app. A global
-install's entry records the path to Node, so run the tour again after you switch
-Node versions. The tour's banner shows the version it runs:
-`Obsidian MCP Server Setup (vX.Y.Z)`. If you added an unpinned entry by hand, `npx` chooses the version.
+Install the desired npm version into the same `$server_prefix` directory, then
+restart the app. The launcher path stays the same. For entries created by the
+tour, run it again if the configured Node path has changed, and reselect your
+vault and write setting.
 
 ### Uninstall
 
@@ -127,7 +121,8 @@ Node versions. The tour's banner shows the version it runs:
   if present) from `claude_desktop_config.json`,
   then restart the app. The file is in `~/Library/Application Support/Claude/` on
   macOS, `%APPDATA%\Claude\` on Windows, and `~/.config/Claude/` (or `$XDG_CONFIG_HOME/Claude/`) on Linux.
-- Global install: `npm uninstall -g @nhangen/obsidian-mcp`
+- Remove the package after removing its app entries with
+  `npm uninstall --prefix "$HOME/.local/share/obsidian-mcp-server" @nhangen/obsidian-mcp`.
 - Codex and OpenCode: see their guides under
   [`integrations`](https://github.com/nhangen/obsidian-mcp/tree/master/integrations).
 
@@ -164,9 +159,12 @@ server_pid=$!
 
 Look for `mcp-http-listening` in `$demo/server.log` before continuing. If the
 port is in use, change `MCP_HTTP_PORT` and update the allowed origin to match,
-then restart the command. The commands below clear the secret from the shell
-after issuing a token. Generate the token on the server machine. The signing
-secret stays on that machine, and only the scoped token goes to the client.
+then restart the command. Generate the token on the server machine. After
+issuing it, the commands below clear the secret from this shell. Only the
+scoped token goes to the client. If the demo token expires or you need to
+restart the demo after clearing the secret, remove the demo registration, stop
+the old server if it is running, and repeat step 1 to generate a new secret
+and token. Reuse the verified client install in step 3.
 
 ```bash
 (umask 077
@@ -261,8 +259,19 @@ If the endpoint is `https://mcp.example.com/mcp`, allow
 Host if the proxy forwards that Host. Issue a fresh token with the real
 server's issuer and audience. Transfer only the token over a secure channel,
 keep it in a user-owned non-symlink file with mode `0600`, and point the
-client at the HTTPS URL and that local file. Remove `OBSIDIAN_MCP_ALLOW_HTTP`
-from its settings. The client doesn't need filesystem access to the remote vault.
+client at the HTTPS URL and that local file. In the host registration from
+step 3, use these values in place of the demo settings and omit the
+`OBSIDIAN_MCP_ALLOW_HTTP` line.
+
+```text
+OBSIDIAN_MCP_READ_ENDPOINT=https://mcp.example.com/mcp
+OBSIDIAN_MCP_READ_CREDENTIAL_PROVIDER=file
+OBSIDIAN_MCP_READ_TOKEN_FILE=/absolute/private/path/read.jwt
+```
+
+Run `chmod 600 /absolute/private/path/read.jwt` as the app user after copying
+the token. Restart the app and search for a known note in the remote vault.
+The client doesn't need filesystem access to that vault.
 
 For optional writes, issue a separate token with `scope: "vault:write"` and
 register `obsidian-mcp-write` using the corresponding `OBSIDIAN_MCP_WRITE_*`
@@ -273,7 +282,7 @@ stable [idempotency key](#write-contract) for each intended change.
 
 | Symptom | What to check |
 | --- | --- |
-| `command not found`, `ENOENT`, or a subprocess closes immediately | Verify the runtime versions above. GUI apps may not inherit your shell's `PATH`. For local Claude Desktop use the global-install tour above to record the full Node path. For the portable client, use the absolute launcher path and provide a host `PATH` containing Node and Python. |
+| `command not found`, `ENOENT`, or a subprocess closes immediately | Verify the runtime versions above. GUI apps may not inherit your shell's `PATH`. For Claude Desktop use the absolute Node and installed launcher paths above. For old entries that use `npx`, switch to the installed launcher, especially when starting the app from the source checkout. For the portable client, use the absolute launcher path and provide a host `PATH` containing Node and Python. |
 | Local server opens the setup tour instead of serving MCP | Register it in the app with `--vault` or `--serve`. A bare interactive launch is the setup tour. |
 | Vault not found, configuration invalid, or no search results | Use an absolute vault directory readable by the server user. For HTTP, set `OBSIDIAN_LOCAL_MD` to the private config file, not the vault directory. Check the target note is a readable `.md` file within that vault. Writes need filesystem permission and daily operations need a valid vault-relative `daily_path`. |
 | Checksum, bundle, or installer fails | Re-download all four matching assets into a new directory. Verify before extracting. Do not reuse a partly extracted bundle or overwrite a tampered installed release. |
@@ -719,9 +728,20 @@ verifying the artifact checksum, contract, configuration and handshake.
 
 ## Self-Host Deployment and Service Management
 
-Deployments can manage the Streamable HTTP server via `systemd` on Linux or `launchd` on macOS. Services run against the locally installed package artifact with explicit environment configuration and restricted file permissions.
+Start with the published package and confirm a read before adding a service
+manager. The example below uses a [prebuilt tarball installation](#release-and-installation-contract)
+and Linux systemd. On macOS, the same HTTP launcher and environment can run in
+the foreground without systemd.
 
 ### systemd service example (`/etc/systemd/system/obsidian-mcp.service`)
+
+Create or choose an unprivileged service user and group before installing this
+unit. Change `User` and `Group` to match. The service account must be able to
+traverse the parent directories and read the vault, the installed package and
+`obsidian.local.md`. Point `ExecStart` at the actual absolute path to Node.
+Set `ReadWritePaths` to the real, already existing vault path if you enable
+writes, and grant that account filesystem write permission. For a read-only
+deployment, omit `ReadWritePaths` and keep the vault read-only for that user.
 
 ```ini
 [Unit]
@@ -742,7 +762,7 @@ LimitNOFILE=65536
 # Security sandbox
 ProtectSystem=strict
 ProtectHome=read-only
-ReadWritePaths=/var/log/obsidian-mcp /srv/obsidian-vault
+ReadWritePaths=/srv/obsidian-vault
 PrivateTmp=true
 NoNewPrivileges=true
 
@@ -769,10 +789,13 @@ MCP_HTTP_JWT_SECRET=<generate-secret-using-openssl-rand-hex-32>
 MCP_HTTP_JWT_ISSUER=https://issuer.example
 MCP_HTTP_JWT_AUDIENCE=claude-obsidian
 MCP_HTTP_ALLOWED_HOSTS=127.0.0.1,localhost,mcp.example.com
-MCP_HTTP_ALLOWED_ORIGINS=https://client.example
+MCP_HTTP_ALLOWED_ORIGINS=https://mcp.example.com
 ```
 
 File permissions must protect credentials (`chmod 0600 /etc/obsidian-mcp/server.env`).
+After installing the unit and its configuration, run
+`sudo systemctl daemon-reload` and `sudo systemctl enable --now obsidian-mcp`.
+Use `sudo journalctl -u obsidian-mcp -n 50` to confirm startup or see failures.
 
 ### Reverse proxy TLS termination
 

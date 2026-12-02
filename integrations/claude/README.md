@@ -12,19 +12,10 @@ Connect Claude Code to Obsidian MCP over stdio or authenticated Streamable HTTP 
 
 ### 1. Stdio (Local Server)
 
-When the vault is on the same machine as Claude Code, run the setup tour from the
-npm package:
-
-```bash
-npx -y @nhangen/obsidian-mcp
-```
-
-To configure it by hand, add one `obsidian` entry. Use `--write` to allow saving,
-or `--read` to allow search only:
-
-```bash
-claude mcp add -s user obsidian -- npx -y @nhangen/obsidian-mcp --vault /absolute/path/to/vault --daily-path Daily/ --write
-```
+When the vault is on the same machine as Claude Code, follow the root
+[local server setup](../../README.md#install-from-npm) to install the published
+package and register it in read-only mode. Switch to `--write` only if you
+want to enable saves.
 
 For `obsidian_commit_meta`, add `--repo-root <absolute path>` to the server
 command.

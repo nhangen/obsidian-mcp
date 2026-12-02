@@ -42,15 +42,17 @@ Add the `obsidian` and `obsidian-write` MCP servers to your OpenCode configurati
 
 ### Local stdio server (npm package)
 
-When the vault is on the same machine as OpenCode, you can use the npm package as
-one local server instead of the two launchers. Use `--read` to allow search only:
+When the vault is on the same machine as OpenCode, follow the root
+[local server setup](../../README.md#install-from-npm) to install the npm package.
+Use the absolute value of `$server_bin` in place of the launcher path below.
+Switch to `--write` only if you want to enable saves.
 
 ```json
 {
   "mcp": {
     "obsidian": {
       "type": "local",
-      "command": ["npx", "-y", "@nhangen/obsidian-mcp", "--vault", "/absolute/path/to/vault", "--daily-path", "Daily/", "--write"]
+      "command": ["/absolute/path/to/obsidian-mcp-server/node_modules/.bin/obsidian-mcp", "--vault", "/absolute/path/to/vault", "--read"]
     }
   }
 }
