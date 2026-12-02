@@ -5975,6 +5975,25 @@ def redact_candidate_for_report(item):
     }
 
 
+EXCERPT_CREDENTIAL = re.compile(
+    r"(?i)(?:"
+    r"(?:password|passwd|secret|token|api[_-]?key|authorization)\s*[:=]\s*\S+"
+    r"|bearer\s+[A-Za-z0-9._~+/=-]{12,}"
+    r"|sk-[A-Za-z0-9_-]{16,}"
+    r"|gh[pousr]_[A-Za-z0-9]{20,}"
+    r"|xox[abprs]-[A-Za-z0-9-]{10,}"
+    r"|AKIA[0-9A-Z]{16}"
+    r"|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"
+    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----"
+    r"|https?://[^\s/:@]+:[^\s/@]+@"
+    r")"
+)
+
+
+def scrub_excerpt(text):
+    return EXCERPT_CREDENTIAL.sub("[redacted]", text)
+
+
 def build_backfill_summary(item, state):
     rollout = inspect_codex_rollout(Path(item["codex_session_file"]), build_summary=True)
     if rollout is None or not rollout["meaningful"]:
@@ -5991,9 +6010,11 @@ def build_backfill_summary(item, state):
     if rollout["tools_used"]:
         lines.append("- Tools used: " + ", ".join(rollout["tools_used"]))
     if rollout["first_user"]:
-        lines.append("- Initial request topic: " + rollout["first_user"])
+        lines.append("- First user message (excerpt): " + scrub_excerpt(rollout["first_user"]))
     if rollout["last_assistant"]:
-        lines.append("- Final outcome summary: " + rollout["last_assistant"])
+        lines.append(
+            "- Last assistant message (excerpt): " + scrub_excerpt(rollout["last_assistant"])
+        )
     body = "\n".join(lines)
     if len(body) > 65536:
         body = body[:65536]

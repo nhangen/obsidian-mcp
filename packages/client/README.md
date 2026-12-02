@@ -445,7 +445,9 @@ including transcript excerpts or note bodies. `--apply` with `--limit` or
 `--sessions` processes an explicitly selected batch through the existing guarded
 capture route (`--vault` or `--mcp-command`), preserving prepared retry
 payloads and idempotency keys and verifying the write receipt before reporting
-a save.
+a save. Each new note records activity counts, tool names, and short excerpts of
+the first user message and the last assistant message, with common credential
+patterns replaced by `[redacted]`.
 Codex commit capture retains its native preparation/executor contract and
 canonical commit route; it does not inherit Claude-only route overrides or
 unprepared direct-MCP commit capture.
