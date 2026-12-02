@@ -6206,7 +6206,14 @@ def run_backfill(home, profile, args):
     candidates = inventory["candidates"]
     skipped_blocked = []
     skipped_existing = []
+    unmatched_selection = 0
     if selected_set is not None:
+        known = {
+            entry.get("session")
+            for group in ("candidates", "existing_receipts", "manual_review")
+            for entry in inventory[group]
+        }
+        unmatched_selection = len(selected_set - known)
         candidates = [c for c in candidates if c["session"] in selected_set]
         skipped_blocked = [
             m for m in inventory["manual_review"] if m["session"] in selected_set
@@ -6353,7 +6360,7 @@ def run_backfill(home, profile, args):
 
     updated = backfill_inventory(home, profile, codex_home)
     return {
-        "status": "applied" if not failed else "partial",
+        "status": "applied" if not failed and not unmatched_selection else "partial",
         "mode": "apply",
         "home": str(home),
         "codex_home": str(codex_home),
@@ -6363,6 +6370,7 @@ def run_backfill(home, profile, args):
         "failed_count": len(failed),
         "skipped_blocked_count": len(skipped_blocked),
         "skipped_existing_count": len(skipped_existing),
+        "unmatched_selection_count": unmatched_selection,
         "remaining_eligible_count": len(updated["candidates"]),
         "manual_review_count": len(updated["manual_review"]),
         "saved": saved,
