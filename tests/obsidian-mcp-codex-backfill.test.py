@@ -859,6 +859,9 @@ for line in sys.stdin:
                 ' password: "correct horse battery"'
                 " Authorization: Bearer ghx9AbCdEfGhIjKlMnOp"
                 " curl -H 'Authorization: Basic dXNlcjpwYXNzd29yZA=='"
+                " GOOGLE_APPLICATION_SERVICE_ACCOUNT_PRIVATE_password=hunter3xyz"
+                " aws_secret_key=wJalrXUtnFEMIK7MDENG"
+                " Authorization: Negotiate YIIGhgYGKwYBBQUCoIIGejCCBnag"
                 " -----BEGIN RSA PRIVATE KEY----- MIIEowIBAAKCAQEA"
             ),
         )
@@ -874,6 +877,9 @@ for line in sys.stdin:
             "horse battery",
             "ghx9AbCdEfGhIjKlMnOp",
             "dXNlcjpwYXNzd29yZA",
+            "hunter3xyz",
+            "wJalrXUtnFEMIK7MDENG",
+            "YIIGhgYGKwYB",
             "MIIEowIBAAKCAQEA",
         ):
             self.assertNotIn(secret, note)
@@ -893,7 +899,7 @@ for line in sys.stdin:
         note = (self.vault / json.loads(result.stdout)["saved"][0]["path"]).read_text(
             encoding="utf-8"
         )
-        self.assertNotIn("sk-abcdefghij", note)
+        self.assertNotIn("sk-ab", note)
 
     def test_unexpected_error_keeps_the_batch_report(self):
         self.attach_user_profile()
@@ -910,6 +916,8 @@ for line in sys.stdin:
         self.assertEqual(result.returncode, 0, result.stderr)
         report = json.loads(result.stdout)
         self.assertEqual(report["status"], "partial")
+        self.assertIsNotNone(report["inventory_error"])
+        self.assertIsNone(report["remaining_eligible_count"])
         failure = report["failed"][0]
         self.assertEqual(failure["reason"], "BACKFILL_UNEXPECTED_ERROR")
         self.assertTrue(failure["write_attempted"])
