@@ -5,26 +5,17 @@ Connect Claude Code to Obsidian MCP over stdio or authenticated Streamable HTTP 
 ## Prerequisites
 
 - **Claude Code CLI**: A build supporting MCP; verify it against your installed version.
-- **Node.js**: 22 or newer for Streamable HTTP read bridge / launchers; Node 20+ for stdio.
+- **Node.js**: 22 or newer for Streamable HTTP read bridge / launchers; Node 20+ for the published v0.2.5 stdio package.
 - **Python**: 3.11+ for the portable client bundle only. The npm stdio server doesn't need it.
 
 ## Connection Setup
 
 ### 1. Stdio (Local Server)
 
-When the vault is on the same machine as Claude Code, run the setup tour from the
-npm package:
-
-```bash
-npx -y @nhangen/obsidian-mcp
-```
-
-To configure it by hand, add one `obsidian` entry. Use `--write` to allow saving,
-or `--read` to allow search only:
-
-```bash
-claude mcp add -s user obsidian -- npx -y @nhangen/obsidian-mcp --vault /absolute/path/to/vault --daily-path Daily/ --write
-```
+When the vault is on the same machine as Claude Code, follow the root
+[local server setup](../../README.md#install-from-npm) to install the published
+package and register it in read-only mode. Switch to `--write` only if you
+want to enable saves.
 
 For `obsidian_commit_meta`, add `--repo-root <absolute path>` to the server
 command.
@@ -36,7 +27,7 @@ you want writing off. See the
 
 ### 2. Streamable HTTP (Remote Server)
 
-For remote server deployments (e.g., dedicated server, Tailscale tailnet), install the client bundle with `python3 bin/obsidian-mcp-client-install` and configure the launchers:
+For a remote vault, [install the published portable client](../../README.md#http-server-and-portable-client-quickstart), then configure the launchers:
 
 ```json
 {

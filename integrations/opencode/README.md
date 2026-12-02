@@ -5,12 +5,13 @@ Connect OpenCode to Obsidian MCP for vault exploration, structured metadata insp
 ## Prerequisites
 
 - **OpenCode**: Any release supporting JSON-RPC Model Context Protocol (MCP) servers.
-- **Node.js**: 22 or newer for Streamable HTTP read bridge / launchers; Node 20+ for stdio.
+- **Node.js**: 22 or newer for Streamable HTTP read bridge / launchers; Node 20+ for the published v0.2.5 stdio package.
 - **Python**: 3.11 or newer for this client bundle.
 
 ## Configuration (`opencode.json` / `opencode.jsonc`)
 
-Add the `obsidian` and `obsidian-write` MCP servers to your OpenCode configuration:
+For a remote vault, [install the published portable client](../../README.md#http-server-and-portable-client-quickstart),
+then add the `obsidian` and `obsidian-write` entries to your OpenCode configuration:
 
 ```jsonc
 {
@@ -42,15 +43,17 @@ Add the `obsidian` and `obsidian-write` MCP servers to your OpenCode configurati
 
 ### Local stdio server (npm package)
 
-When the vault is on the same machine as OpenCode, you can use the npm package as
-one local server instead of the two launchers. Use `--read` to allow search only:
+When the vault is on the same machine as OpenCode, follow the root
+[local server setup](../../README.md#install-from-npm) to install the npm package.
+Use the absolute value of `$server_bin` in place of the launcher path below.
+Switch to `--write` only if you want to enable saves.
 
 ```json
 {
   "mcp": {
     "obsidian": {
       "type": "local",
-      "command": ["npx", "-y", "@nhangen/obsidian-mcp", "--vault", "/absolute/path/to/vault", "--daily-path", "Daily/", "--write"]
+      "command": ["/absolute/path/to/obsidian-mcp-server/node_modules/.bin/obsidian-mcp", "--vault", "/absolute/path/to/vault", "--read"]
     }
   }
 }
