@@ -11,6 +11,7 @@ from heapq import nlargest
 import json
 import os
 from pathlib import Path
+import queue
 import re
 import runpy
 import platform as platformlib
@@ -20,6 +21,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 try:
@@ -5977,33 +5979,65 @@ def build_backfill_summary(item, state):
     return body
 
 
+BACKFILL_MCP_TIMEOUT = 120
+BACKFILL_PROTOCOL_VERSIONS = ("2026-07-28", "2025-11-25")
+
+
+def backfill_mcp_timeout():
+    override = os.environ.get("OBSIDIAN_MCP_TEST_BACKFILL_MCP_TIMEOUT")
+    if override is None:
+        return BACKFILL_MCP_TIMEOUT
+    try:
+        seconds = float(override)
+    except ValueError:
+        raise NativeError("CONFIG_INVALID") from None
+    if not 0 < seconds <= BACKFILL_MCP_TIMEOUT:
+        raise NativeError("CONFIG_INVALID")
+    return seconds
+
+
 class BackfillMcpClient:
     def __init__(self, command, env=None):
         self.command = command
         self.env = env
         self.proc = None
         self.next_id = 1
+        self.lines = queue.Queue()
+        self.timeout = backfill_mcp_timeout()
 
     def __enter__(self):
-        self.proc = subprocess.Popen(
-            self.command,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            env=self.env,
-        )
-        init_result = self._request(
-            "initialize",
-            {
-                "protocolVersion": "2024-11-05",
-                "capabilities": {},
-                "clientInfo": {"name": "obsidian-mcp-native-backfill", "version": "1"},
-            },
-        )
-        if "error" in init_result:
-            raise NativeError("BACKFILL_MCP_INIT_FAILED")
-        self._notify("notifications/initialized", {})
+        try:
+            self.proc = subprocess.Popen(
+                self.command,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                env=self.env,
+            )
+        except OSError:
+            raise NativeError("BACKFILL_SERVER_MISSING") from None
+        threading.Thread(target=self._read_lines, daemon=True).start()
+        try:
+            init_result = self._request(
+                "initialize",
+                {
+                    "protocolVersion": BACKFILL_PROTOCOL_VERSIONS[-1],
+                    "capabilities": {},
+                    "clientInfo": {"name": "obsidian-mcp-native-backfill", "version": "1"},
+                },
+            )
+            result = init_result.get("result")
+            if (
+                "error" in init_result
+                or not isinstance(result, dict)
+                or result.get("protocolVersion") not in BACKFILL_PROTOCOL_VERSIONS
+            ):
+                raise NativeError("BACKFILL_MCP_INIT_FAILED")
+            self._send({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}})
+        except BaseException:
+            self.__exit__(None, None, None)
+            raise
         return self
 
     def __exit__(self, exc_type, exc, tb):
@@ -6019,27 +6053,48 @@ class BackfillMcpClient:
                 self.proc.kill()
                 self.proc.wait(timeout=5)
 
-    def _notify(self, method, params):
-        payload = json.dumps({"jsonrpc": "2.0", "method": method, "params": params})
-        self.proc.stdin.write(payload + "\n")
-        self.proc.stdin.flush()
+    def alive(self):
+        return self.proc is not None and self.proc.poll() is None
+
+    def _read_lines(self):
+        try:
+            for line in self.proc.stdout:
+                self.lines.put(line)
+        except (OSError, ValueError):
+            pass
+        self.lines.put(None)
+
+    def _send(self, message):
+        try:
+            self.proc.stdin.write(json.dumps(message) + "\n")
+            self.proc.stdin.flush()
+        except (OSError, ValueError):
+            return False
+        return True
 
     def _request(self, method, params):
         req_id = self.next_id
         self.next_id += 1
-        payload = json.dumps(
-            {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}
-        )
-        self.proc.stdin.write(payload + "\n")
-        self.proc.stdin.flush()
+        if not self._send({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}):
+            return {"error": {"message": "MCP server stdin closed"}}
+        deadline = time.monotonic() + self.timeout
         while True:
-            line = self.proc.stdout.readline()
-            if not line:
+            try:
+                line = self.lines.get(timeout=max(deadline - time.monotonic(), 0))
+            except queue.Empty:
+                self.proc.kill()
+                return {"error": {"message": "MCP server timed out"}}
+            if line is None:
                 return {"error": {"message": "MCP server closed stdout"}}
             line = line.strip()
             if not line:
                 continue
-            msg = json.loads(line)
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                return {"error": {"message": "MCP server sent invalid JSON"}}
+            if not isinstance(msg, dict):
+                return {"error": {"message": "MCP server sent a non-object message"}}
             if msg.get("id") == req_id:
                 return msg
 
@@ -6047,7 +6102,8 @@ class BackfillMcpClient:
         response = self._request("tools/call", {"name": name, "arguments": arguments})
         if "error" in response:
             return {"isError": True, "error": response["error"]}
-        return response.get("result", {"isError": True})
+        result = response.get("result")
+        return result if isinstance(result, dict) else {"isError": True}
 
 
 def resolve_selected_sessions(args):
@@ -6129,6 +6185,8 @@ def run_backfill(home, profile, args):
             call_id = "backfill-" + digest((session + ":" + item["turn"]).encode())[:16]
             write_attempted = False
             try:
+                if not mcp_client.alive():
+                    raise NativeError("BACKFILL_MCP_UNAVAILABLE")
                 with lock_budget(hook_lock_wait()), gate_lock(home, nonblocking=True):
                     record, _ = read_binding(home, session, restore=False)
                     if record is None:
