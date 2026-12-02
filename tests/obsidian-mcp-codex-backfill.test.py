@@ -576,7 +576,7 @@ for line in sys.stdin:
     if "id" not in msg:
         continue
     if msg["method"] == "initialize":
-        res = {"protocolVersion": "2024-11-05", "capabilities": {}, "serverInfo": {"name": "fail", "version": "1"}}
+        res = {"protocolVersion": "2025-11-25", "capabilities": {}, "serverInfo": {"name": "fail", "version": "1"}}
     else:
         res = {"isError": True, "content": [{"type": "text", "text": "simulated write failure"}]}
     print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": res}), flush=True)
@@ -604,6 +604,293 @@ for line in sys.stdin:
         self.assertIs(state["session_in_flight"], False)
         self.assertTrue(state["session_recovery"])
         self.assertNotEqual(state["disposition"], "saved")
+
+        review = self.backfill("--dry-run")
+        self.assertEqual(review.returncode, 0, review.stderr)
+        blockers = {
+            item["session"]: item["blockers"]
+            for item in json.loads(review.stdout)["manual_review"]
+        }
+        self.assertIn("AMBIGUOUS_RECEIPT", blockers[session_hash])
+        again = self.backfill(
+            "--apply",
+            "--sessions",
+            session_hash,
+            "--mcp-command",
+            json.dumps([sys.executable, str(failing_mcp)]),
+        )
+        self.assertEqual(again.returncode, 0, again.stderr)
+        again_report = json.loads(again.stdout)
+        self.assertEqual(again_report["attempted_count"], 0)
+        self.assertEqual(again_report["skipped_blocked_count"], 1)
+
+    def backfill(self, *args):
+        return self.cli(
+            "backfill",
+            "--home",
+            str(self.home),
+            "--codex-home",
+            str(self.codex_home),
+            *args,
+        )
+
+    def fake_mcp(self, on_call, *, protocol="2025-11-25"):
+        path = self.directory / f"fake-mcp-{len(list(self.directory.glob('fake-mcp-*')))}.py"
+        path.write_text(
+            "import fcntl, json, os, sys\n"
+            f"LOCK = {str(self.home / 'capture-state' / 'active.lock')!r}\n"
+            "held = []\n"
+            "for line in sys.stdin:\n"
+            "    msg = json.loads(line)\n"
+            "    if 'id' not in msg:\n"
+            "        continue\n"
+            "    if msg['method'] == 'initialize':\n"
+            f"        res = {{'protocolVersion': {protocol!r}, 'capabilities': {{}}, 'serverInfo': {{'name': 'fake', 'version': '1'}}}}\n"
+            "        print(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'result': res}), flush=True)\n"
+            "        continue\n"
+            + "".join("    " + line + "\n" for line in on_call.splitlines()),
+            encoding="utf-8",
+        )
+        return json.dumps([sys.executable, str(path)])
+
+    def prepared_retry_record(self, raw_id):
+        session_hash, _, state_path = self.enroll_record(raw_id, self.project)
+        plan = json.loads(state_path.read_bytes())["session_save"]
+        request = {
+            "title": plan["title"],
+            "folder_hint": plan["folder"],
+            "body": f"Prepared body for {raw_id}",
+            "resolved": True,
+            "session_link_date": plan["date"],
+            "idempotency_key": plan["idempotency_key"],
+        }
+        common = dict(
+            session_id=raw_id,
+            turn_id="turn-1",
+            cwd=str(self.project),
+            tool_name="mcp__obsidian_write__obsidian_keeper_save",
+            tool_use_id=f"call-{raw_id}",
+            tool_input=request,
+        )
+        self.assertEqual(self.hook("PreToolUse", **common), {})
+        self.hook("PostToolUse", **common, tool_response={"isError": True})
+        payload = json.loads(state_path.read_bytes())["session_payload_digest"]
+        authorized = self.cli(
+            "retry",
+            "--home",
+            str(self.home),
+            "--session",
+            session_hash,
+            "--payload-sha256",
+            payload,
+            "--verification",
+            "authoritative-path-inspected",
+        )
+        self.assertEqual(authorized.returncode, 0, authorized.stderr)
+        return session_hash, state_path
+
+    def manual_review_blockers(self):
+        result = self.backfill("--dry-run")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        return report, {item["session"]: item["blockers"] for item in report["manual_review"]}
+
+    def test_replay_gate_rejects_unreviewed_or_mismatched_prepared_requests(self):
+        self.attach_user_profile()
+        authorized, _ = self.prepared_retry_record("codex-retry-authorized")
+        unreviewed, unreviewed_path = self.prepared_retry_record("codex-retry-unreviewed")
+        wrong_digest, wrong_digest_path = self.prepared_retry_record("codex-retry-digest")
+        wrong_review, wrong_review_path = self.prepared_retry_record("codex-retry-review")
+        wrong_check, wrong_check_path = self.prepared_retry_record("codex-retry-verification")
+
+        def edit(path, change):
+            state = json.loads(path.read_bytes())
+            change(state)
+            path.write_bytes(json.dumps(state).encode())
+
+        edit(unreviewed_path, lambda s: s.update(recovery_reviews=[]))
+        edit(
+            wrong_digest_path,
+            lambda s: s["session_request"].update(body="Tampered prepared body"),
+        )
+        edit(
+            wrong_review_path,
+            lambda s: s["recovery_reviews"][-1].update(payload_sha256="0" * 64),
+        )
+        edit(
+            wrong_check_path,
+            lambda s: s["recovery_reviews"][-1].update(verification="not-inspected"),
+        )
+
+        report, blockers = self.manual_review_blockers()
+        prepared = {
+            item["session"]: item["prepared_retry"] for item in report["candidates"]
+        }
+        self.assertIs(prepared[authorized], True)
+        for session in (unreviewed, wrong_digest, wrong_review, wrong_check):
+            self.assertNotIn(session, prepared)
+            self.assertIn("AMBIGUOUS_RECEIPT", blockers[session])
+
+    def test_apply_requires_bounded_unambiguous_selection(self):
+        self.attach_user_profile()
+        session_hash, _, _ = self.enroll_record("codex-guarded", self.project)
+        vault = ("--vault", str(self.vault))
+        cases = (
+            (("--apply", *vault), "BACKFILL_BATCH_SELECTION_REQUIRED"),
+            (("--apply", "--limit", "0", *vault), "ARGUMENTS_INVALID"),
+            (("--apply", "--dry-run", "--limit", "1", *vault), "ARGUMENTS_INVALID"),
+            (
+                ("--apply", "--limit", "1", *vault, "--mcp-command", self.fake_mcp("pass")),
+                "BACKFILL_TARGET_CONFLICT",
+            ),
+        )
+        vault_before = tree_snapshot(self.vault)
+        for args, code in cases:
+            with self.subTest(args=args):
+                result = self.backfill(*args)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(code, result.stderr)
+        self.assertEqual(tree_snapshot(self.vault), vault_before)
+
+        unknown = self.backfill(
+            "--apply", "--sessions", f"{session_hash},codex-not-a-session", *vault
+        )
+        self.assertEqual(unknown.returncode, 0, unknown.stderr)
+        report = json.loads(unknown.stdout)
+        self.assertEqual(report["status"], "partial")
+        self.assertEqual(report["unmatched_selection_count"], 1)
+        self.assertEqual(report["saved_count"], 1)
+
+    def test_reports_never_carry_raw_codex_session_ids(self):
+        self.attach_user_profile()
+        other = self.directory / "elsewhere"
+        other.mkdir()
+        self.enroll_record("codex-raw-eligible", self.project)
+        self.enroll_record("codex-raw-mismatch", self.project, rollout_cwd=str(other))
+        dry = self.backfill("--dry-run")
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        self.assertNotIn("codex-raw-", dry.stdout)
+        applied = self.backfill(
+            "--apply",
+            "--limit",
+            "5",
+            "--sessions",
+            ",".join(
+                (self.session_key("codex-raw-eligible"), self.session_key("codex-raw-mismatch"))
+            ),
+            "--vault",
+            str(self.vault),
+        )
+        self.assertEqual(applied.returncode, 0, applied.stderr)
+        self.assertNotIn("codex-raw-", applied.stdout)
+
+    def test_unreadable_rollout_is_not_treated_as_absent(self):
+        self.attach_user_profile()
+        dup_hash, _, _ = self.enroll_record("codex-unreadable-dup", self.project)
+        sessions = self.codex_home / "sessions" / "2026" / "12" / "01"
+        (sessions / "rollout-2026-12-01T11-00-00-codex-unreadable-dup-copy.jsonl").write_text(
+            "{not-json\n", encoding="utf-8"
+        )
+        only_hash, _, _ = self.enroll_record(
+            "codex-unreadable-only", self.project, create_rollout=False
+        )
+        (sessions / "rollout-2026-12-01T11-00-00-codex-unreadable-only.jsonl").write_text(
+            "{not-json\n", encoding="utf-8"
+        )
+        report, blockers = self.manual_review_blockers()
+        self.assertIn("AMBIGUOUS_CODEX_SESSION", blockers[dup_hash])
+        self.assertIn("CODEX_SESSION_INVALID", blockers[only_hash])
+        self.assertNotIn("CODEX_SESSION_UNMATCHED", blockers[only_hash])
+
+    def assert_unknown_outcome_recorded(self, result, state_path):
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["status"], "partial")
+        self.assertEqual(report["saved_count"], 0)
+        self.assertTrue(report["failed"][0]["write_attempted"])
+        state = json.loads(state_path.read_bytes())
+        self.assertIs(state["session_in_flight"], False)
+        self.assertTrue(state["session_recovery"])
+
+    def test_malformed_server_output_still_records_the_attempted_write(self):
+        self.attach_user_profile()
+        for name, output in (("garbage", "'not json'"), ("array", "'[1]'")):
+            with self.subTest(output=name):
+                session_hash, _, state_path = self.enroll_record(
+                    f"codex-bad-{name}", self.project
+                )
+                server = self.fake_mcp(f"print({output}, flush=True)\nbreak")
+                result = self.backfill(
+                    "--apply", "--sessions", session_hash, "--mcp-command", server
+                )
+                self.assert_unknown_outcome_recorded(result, state_path)
+
+    def test_hung_server_times_out_and_records_the_attempted_write(self):
+        self.attach_user_profile()
+        session_hash, _, state_path = self.enroll_record("codex-hung", self.project)
+        self.environment["OBSIDIAN_MCP_TEST_BACKFILL_MCP_TIMEOUT"] = "1"
+        result = self.backfill(
+            "--apply", "--sessions", session_hash, "--mcp-command", self.fake_mcp("pass")
+        )
+        self.assert_unknown_outcome_recorded(result, state_path)
+
+    def test_unsupported_protocol_version_is_refused_before_any_write(self):
+        self.attach_user_profile()
+        session_hash, _, state_path = self.enroll_record("codex-old-protocol", self.project)
+        before = state_path.read_bytes()
+        result = self.backfill(
+            "--apply",
+            "--sessions",
+            session_hash,
+            "--mcp-command",
+            self.fake_mcp("pass", protocol="2024-11-05"),
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("BACKFILL_MCP_INIT_FAILED", result.stderr)
+        self.assertEqual(state_path.read_bytes(), before)
+
+    def test_apply_note_labels_excerpts_and_scrubs_credentials(self):
+        self.attach_user_profile()
+        session_hash, _, _ = self.enroll_record(
+            "codex-secret-prompt",
+            self.project,
+            secret_marker="api_key=sk-live-abcdefghijklmnopqrstuvwx",
+        )
+        result = self.backfill(
+            "--apply", "--sessions", session_hash, "--vault", str(self.vault)
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        note = (self.vault / report["saved"][0]["path"]).read_text(encoding="utf-8")
+        self.assertNotIn("sk-live-abcdefghijklmnopqrstuvwx", note)
+        self.assertIn("First user message (excerpt):", note)
+        self.assertIn("Last assistant message (excerpt):", note)
+        self.assertNotIn("Final outcome summary", note)
+
+    def test_busy_gate_keeps_the_batch_report(self):
+        self.attach_user_profile()
+        first, _, first_path = self.enroll_record("codex-busy-1", self.project)
+        second, _, _ = self.enroll_record("codex-busy-2", self.project)
+        server = self.fake_mcp(
+            "held.append(os.open(LOCK, os.O_RDWR))\n"
+            "fcntl.flock(held[-1], fcntl.LOCK_EX)\n"
+            "res = {'isError': True}\n"
+            "print(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'result': res}), flush=True)"
+        )
+        self.environment["OBSIDIAN_MCP_TEST_HOOK_LOCK_WAIT"] = "0.5"
+        result = self.backfill(
+            "--apply", "--sessions", f"{first},{second}", "--mcp-command", server
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["status"], "partial")
+        failures = {item["session"]: item for item in report["failed"]}
+        self.assertEqual(failures[first]["reason"], "CAPTURE_GATE_BUSY")
+        self.assertTrue(failures[first]["write_attempted"])
+        self.assertEqual(failures[second]["reason"], "CAPTURE_GATE_BUSY")
+        self.assertFalse(failures[second]["write_attempted"])
+        _, blockers = self.manual_review_blockers()
+        self.assertIn("IN_FLIGHT_WRITE", blockers[first])
 
 
 if __name__ == "__main__":
