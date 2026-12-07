@@ -700,7 +700,7 @@ def read_hot_binding(home, session):
 def validate_binding(record, session):
     if (
         not isinstance(record, dict)
-        or set(record) - {"archiveGeneration", "continuationCapture"}
+        or set(record) - {"archiveGeneration", "archiveWorkspace", "continuationCapture"}
         != {
             "schemaVersion",
             "session",
@@ -722,6 +722,16 @@ def validate_binding(record, session):
             and (
                 not isinstance(record["archiveGeneration"], str)
                 or HEX.fullmatch(record["archiveGeneration"]) is None
+            )
+        )
+        or (
+            "archiveWorkspace" in record
+            and (
+                "archiveGeneration" not in record
+                or record["projectMode"] != "git"
+                or not isinstance(record["archiveWorkspace"], str)
+                or HEX.fullmatch(record["archiveWorkspace"]) is None
+                or record["archiveWorkspace"] == record["workspace"]
             )
         )
         or (
@@ -808,6 +818,14 @@ def validate_archive(value, session, generation):
     return value
 
 
+def matches_archive_binding(binding, predecessor):
+    return (
+        binding["session"] == predecessor["session"]
+        and binding["projectMode"] == predecessor["projectMode"]
+        and binding.get("archiveWorkspace", binding["workspace"]) == predecessor["workspace"]
+    )
+
+
 def archived_record(home, session, index):
     generation = index["generation"]
     directory = home / "archive" / session
@@ -827,11 +845,9 @@ def archived_record(home, session, index):
     while predecessor := value["binding"].get("archiveGeneration"):
         if predecessor == checkpoint:
             raise NativeError("RETENTION_LINEAGE_INVALID")
+        binding = value["binding"]
         value = read_generation(predecessor)
-        if any(
-            value["binding"][key] != current["binding"][key]
-            for key in ("session", "workspace", "project", "projectMode")
-        ):
+        if not matches_archive_binding(binding, value["binding"]):
             raise NativeError("RETENTION_LINEAGE_INVALID")
         distance += 1
         if distance == power:
@@ -863,7 +879,8 @@ def retained_locator(home, session, envelope, *, create=False, first_generation=
         not isinstance(value, dict)
         or set(value) != {"session", "workspace", "firstGeneration"}
         or value.get("session") != session
-        or value.get("workspace") != envelope["binding"]["workspace"]
+        or not isinstance(value.get("workspace"), str)
+        or HEX.fullmatch(value["workspace"]) is None
         or not isinstance(value.get("firstGeneration"), str)
         or HEX.fullmatch(value["firstGeneration"]) is None
         or (
@@ -883,6 +900,14 @@ def retained_locator(home, session, envelope, *, create=False, first_generation=
         raise NativeError("RETENTION_ARCHIVE_INVALID") from None
     if "archiveGeneration" in first_record["binding"]:
         raise NativeError("RETENTION_LINEAGE_INVALID")
+    if first_record["binding"]["workspace"] != value["workspace"]:
+        raise NativeError("RETENTION_BINDING_INVALID")
+
+
+def restored_binding(envelope):
+    binding = dict(envelope["binding"], archiveGeneration=envelope["generation"])
+    binding.pop("archiveWorkspace", None)
+    return binding
 
 
 def read_binding(home, session, *, restore=True):
@@ -898,16 +923,7 @@ def read_binding(home, session, *, restore=True):
         if (
             hot is None
             or hot.get("archiveGeneration") != index["generation"]
-            or any(
-                hot.get(k) != archived["binding"].get(k)
-                for k in (
-                    "schemaVersion",
-                    "session",
-                    "workspace",
-                    "project",
-                    "projectMode",
-                )
-            )
+            or not matches_archive_binding(hot, archived["binding"])
         ):
             raise NativeError("RETENTION_CONFLICT")
         return hot, path
@@ -990,10 +1006,13 @@ def validate_retention_journal(home, value, *, unpublished=False):
     elif before["location"] != "hot":
         raise NativeError("RETENTION_JOURNAL_INVALID")
     if before is not None:
-        archived_record(home, session, before)
+        prior = archived_record(home, session, before)
         if (
             value["operation"] == "archive"
-            and binding.get("archiveGeneration") != before["generation"]
+            and (
+                binding.get("archiveGeneration") != before["generation"]
+                or not matches_archive_binding(binding, prior["binding"])
+            )
         ):
             raise NativeError("RETENTION_LINEAGE_INVALID")
     with state_lock(child, session, create=False) as (state, _):
@@ -1009,7 +1028,7 @@ def validate_retention_journal(home, value, *, unpublished=False):
             ):
                 raise NativeError("RETENTION_CONFLICT")
         elif (
-            (hot is not None and hot != dict(binding, archiveGeneration=generation))
+            (hot is not None and hot != restored_binding(envelope))
             or (state is not None and state != envelope["state"])
             or (
                 index == after
@@ -1128,7 +1147,7 @@ def reconcile_retention(home):
             retained_locator(home, session, envelope)
             if private_read(target, limit=RETENTION_LIMIT) != encode(envelope):
                 raise NativeError("RETENTION_CONFLICT")
-            restored = dict(binding, archiveGeneration=generation)
+            restored = restored_binding(envelope)
             if (
                 (hot is not None and hot != restored)
                 or (state is not None and state != envelope["state"])
@@ -1358,11 +1377,11 @@ def verify_managed_worktree_transition(record, project, mode):
     bound = record.get("project")
     if bound == project:
         return False
-    if worktree_origin(project) == bound:
-        return project in registered_worktrees(bound)
-    if worktree_origin(bound) == project:
-        return bound in registered_worktrees(project)
-    return False
+    bound_origin = worktree_origin(bound) or bound
+    project_origin = worktree_origin(project) or project
+    return bound_origin == project_origin and {bound, project}.issubset(
+        registered_worktrees(bound_origin)
+    )
 
 
 REBIND_JOURNAL = "rebind-journal"
@@ -1702,6 +1721,12 @@ def rebind_workspace(home, profile, record, path, project, mode):
                 rebound = dict(
                     record, workspace=target, project=project, projectMode=mode
                 )
+                if "archiveGeneration" in rebound:
+                    anchor = record.get("archiveWorkspace", record["workspace"])
+                    if target == anchor:
+                        rebound.pop("archiveWorkspace", None)
+                    else:
+                        rebound["archiveWorkspace"] = anchor
                 atomic_write(path, encode(rebound))
             except NativeError:
                 reconcile_rebinds(home)
@@ -2501,11 +2526,8 @@ def user_hook(home, profile, event):
                             "SESSION_WORKSPACE_CHANGED; original workspace path missing"
                         )
                     raise NativeError("SESSION_WORKSPACE_CHANGED")
-                if index is not None:
-                    raise NativeError(
-                        "SESSION_WORKSPACE_CHANGED; restore the retained archive "
-                        "before a workspace transition"
-                    )
+                if index is not None and index["location"] == "archive":
+                    record, path = read_binding(home, session, restore=True)
                 record = rebind_workspace(home, profile, record, path, project, mode)
             elif index is not None and index.get("location") == "archive":
                 record, path = read_binding(home, session, restore=True)

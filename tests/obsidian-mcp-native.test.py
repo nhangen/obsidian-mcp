@@ -7161,24 +7161,65 @@ module.hook(home, descriptor, json.loads(event))
         self.assertEqual(self.binding()["project"], str(self.project))
         self.assertFalse(any((self.home / "rebind-journal").glob("*.json")))
 
-    def test_managed_worktree_transition_refuses_retained_archive(self):
+    def test_retained_capture_moves_between_registered_siblings(self):
+        self.configure()
+        source = self.add_worktree()
+        target = (self.directory / "target-worktree").resolve()
+        self.git("worktree", "add", str(target))
+        self.hook("UserPromptSubmit", cwd=str(source), prompt="Work")
+        old_child = self.home / "workspaces" / self.workspace_key(source)
+        path = self.session_state(old_child)
+        self.save(path)
+        self.hook("UserPromptSubmit", session_id="other", prompt="Other")
+        index_path = self.home / "archive" / self.session_key("session-1") / "index.json"
+        index = json.loads(index_path.read_text())
+        self.assertEqual(index["location"], "archive")
+        original = index_path.parent / (index["generation"] + ".json")
+        frozen = original.read_bytes()
+        saved = json.loads(frozen)["state"]
+        self.assertEqual(saved["disposition"], "saved")
+
+        output = self.hook("SessionStart", cwd=str(target), source="resume")
+        self.assertNotIn("SESSION_WORKSPACE_CHANGED", json.dumps(output))
+        self.assertEqual(self.binding()["project"], str(target))
+        target_child = self.home / "workspaces" / self.workspace_key(target)
+        self.assertEqual(json.loads(self.session_state(target_child).read_text()), saved)
+        self.assertFalse(path.exists())
+
+        self.hook("UserPromptSubmit", session_id="next-other", prompt="Other")
+        latest = json.loads(index_path.read_text())
+        self.assertEqual(latest["location"], "archive")
+        self.assertNotEqual(latest["generation"], index["generation"])
+        self.assertEqual(original.read_bytes(), frozen)
+        self.git("worktree", "remove", str(source))
+        output = self.hook("SessionStart", cwd=str(target), source="resume")
+        self.assertNotIn("RETENTION_", json.dumps(output))
+        self.assertEqual(self.binding()["project"], str(target))
+        self.assertNotIn("archiveWorkspace", self.binding())
+        self.assertEqual(json.loads(self.session_state(target_child).read_text()), saved)
+
+    def test_retained_capture_refuses_unrelated_checkout(self):
         self.configure()
         self.terminal_session()
         self.hook("UserPromptSubmit", session_id="other", prompt="Other")
-        worktree = self.add_worktree()
         index_path = self.home / "archive" / self.session_key("session-1") / "index.json"
-        self.assertEqual(json.loads(index_path.read_text())["location"], "archive")
-        advisory = self.hook("UserPromptSubmit", cwd=str(worktree), prompt="next")
-        self.assertIn(
-            "SESSION_WORKSPACE_CHANGED; restore the retained archive",
-            json.dumps(advisory),
+        frozen = index_path.read_bytes()
+        unrelated = self.directory / "unrelated"
+        unrelated.mkdir()
+        subprocess.run(
+            ["git", "-C", str(unrelated), "init"],
+            env=self.environment,
+            capture_output=True,
+            check=True,
         )
-        self.assertEqual(json.loads(index_path.read_text())["location"], "archive")
+        output = self.hook("SessionStart", cwd=str(unrelated), source="resume")
+        self.assertIn("SESSION_WORKSPACE_CHANGED", json.dumps(output))
+        self.assertEqual(index_path.read_bytes(), frozen)
         self.assertFalse(
-            (self.home / "workspaces" / self.workspace_key(worktree)).exists()
+            (self.home / "workspaces" / self.workspace_key(unrelated)).exists()
         )
 
-    def test_retained_session_restores_in_original_workspace_but_refuses_transition(self):
+    def test_restored_capture_moves_from_primary_to_registered_worktree(self):
         self.configure()
         self.terminal_session()
         self.hook("UserPromptSubmit", session_id="other", prompt="Other")
@@ -7188,13 +7229,9 @@ module.hook(home, descriptor, json.loads(event))
         self.assertIn("archiveGeneration", self.binding())
         worktree = self.add_worktree()
         advisory = self.hook("UserPromptSubmit", cwd=str(worktree), prompt="next")
-        self.assertIn(
-            "SESSION_WORKSPACE_CHANGED; restore the retained archive",
-            json.dumps(advisory),
-        )
-        self.assertFalse(
-            (self.home / "workspaces" / self.workspace_key(worktree)).exists()
-        )
+        self.assertNotIn("SESSION_WORKSPACE_CHANGED", json.dumps(advisory))
+        self.assertEqual(self.binding()["project"], str(worktree))
+        self.assertEqual(self.binding()["archiveWorkspace"], self.workspace_key(self.project))
 
     def missing_source_worktree(self, *, skip=True):
         self.configure()
