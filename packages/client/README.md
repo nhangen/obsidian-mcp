@@ -714,9 +714,11 @@ Admission counts a busy session conservatively as active without refusing unrela
 workspaces below the active-work limit. Wrapped Git execution pins its child/session
 state before releasing the parent lock, so independent workspace commits can proceed.
 
-Resuming an archived session restores only its exact validated binding and state;
-missing or conflicting evidence never falls back to fresh enrollment. Earlier
-archive generations remain retained. Read-only status, request, profile validation,
+Resuming an archived session restores its validated binding and state. Codex can
+then carry that state between checkouts registered with the same Git repository,
+including sibling worktrees. The transfer preserves saved receipts and earlier
+archive generations. Missing or conflicting evidence still blocks capture.
+Read-only status, request, profile validation,
 and drain validate descriptors, parent identity, release pins, and retained state
 without requiring a retired workspace to exist. Execution still checks the live
 project. Child creation stages its complete private descriptor and empty state
