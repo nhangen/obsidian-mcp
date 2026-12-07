@@ -1333,8 +1333,7 @@ def event_workspace(event):
     )
 
 
-def worktree_origin(root):
-    """Return the primary checkout of a managed worktree, else None."""
+def worktree_common_dir(root):
     try:
         common_text = git(root, "rev-parse", "--git-common-dir", allow_failure=True)
     except (NativeError, OSError, subprocess.SubprocessError):
@@ -1346,14 +1345,7 @@ def worktree_origin(root):
     if not candidate.is_absolute():
         candidate = Path(root) / candidate
     try:
-        common = candidate.resolve(strict=True)
-    except (OSError, RuntimeError):
-        return None
-    origin = common.parent
-    if origin == Path(root).resolve():
-        return None
-    try:
-        return str(origin.resolve(strict=True))
+        return candidate.resolve(strict=True)
     except (OSError, RuntimeError):
         return None
 
@@ -1377,10 +1369,11 @@ def verify_managed_worktree_transition(record, project, mode):
     bound = record.get("project")
     if bound == project:
         return False
-    bound_origin = worktree_origin(bound) or bound
-    project_origin = worktree_origin(project) or project
-    return bound_origin == project_origin and {bound, project}.issubset(
-        registered_worktrees(bound_origin)
+    common = worktree_common_dir(bound)
+    return (
+        common is not None
+        and common == worktree_common_dir(project)
+        and {bound, project}.issubset(registered_worktrees(bound))
     )
 
 
@@ -1639,7 +1632,12 @@ def rebind_journal_source_to_clear(home, entry):
         raise NativeError(invalid + "; session binding unreadable") from None
     if record is None or record["workspace"] not in (value["source"], value["target"]):
         raise NativeError(invalid + "; session binding mismatch")
-    return value["source"] if record["workspace"] == value["target"] else value["target"]
+    stale = value["source"] if record["workspace"] == value["target"] else value["target"]
+    return stale, value["target"]
+
+
+def rebind_staging(directory, session):
+    return directory / (".rebind-" + session)
 
 
 def reconcile_rebinds(home):
@@ -1648,10 +1646,18 @@ def reconcile_rebinds(home):
     if not directory.exists() and not directory.is_symlink():
         return
     for entry in list(streamed_entries(directory)):
-        stale = rebind_journal_source_to_clear(home, entry)
-        if stale is None:
+        move = rebind_journal_source_to_clear(home, entry)
+        if move is None:
             entry.unlink()
             continue
+        stale, target = move
+        new_directory = checked_state_directory(home / "workspaces" / target)
+        for parent in (home / "bindings", new_directory):
+            staging = rebind_staging(parent, entry.stem)
+            if staging.exists() or staging.is_symlink():
+                private_read(staging)
+                staging.unlink()
+                sync_directory(parent)
         clear_session_files(home / "workspaces" / stale, entry.stem)
         entry.unlink()
         sync_directory(directory)
@@ -1672,10 +1678,27 @@ def rebind_workspace(home, profile, record, path, project, mode):
     journal = home / REBIND_JOURNAL / (session + ".json")
     rebound = None
     try:
-        with state_lock(old_child, session, wait=0) as (state, _):
+        with state_lock(old_child, session, wait=0) as (state, state_path):
             refusal = carried_evidence_refusal(state, (record["project"], project))
             if refusal is not None:
                 raise NativeError("SESSION_WORKSPACE_CHANGED; " + refusal)
+            if state is not None:
+                try:
+                    target_position = git_position(Path(project))
+                    if state.get("git_watch") and not state.get("stop_watched"):
+                        _, descriptor = bound_child(home, profile, record)
+                        watch_git_history(
+                            old_child, session, state, state_path, descriptor,
+                            commit_routes(descriptor), persist_cursor=False,
+                        )
+                except WATCH_ERRORS:
+                    raise NativeError(
+                        "SESSION_WORKSPACE_CHANGED; could not verify checkout history"
+                    ) from None
+                refusal = carried_evidence_refusal(state, (record["project"], project))
+                if refusal is not None:
+                    raise NativeError("SESSION_WORKSPACE_CHANGED; " + refusal)
+                state = dict(state, git_watch=target_position)
             new_child = provision_child(home, profile, project, mode)
             new_directory = checked_state_directory(new_child)
             destination_state = new_directory / (session + ".json")
@@ -1709,7 +1732,10 @@ def rebind_workspace(home, profile, record, path, project, mode):
             )
             try:
                 if state is not None:
-                    atomic_write(destination_state, encode(state))
+                    atomic_write(
+                        destination_state, encode(state),
+                        staging=rebind_staging(new_directory, session),
+                    )
                 if carries_gate:
                     with gate_lock(new_child) as gate:
                         owner = active_request(new_child)
@@ -1717,7 +1743,10 @@ def rebind_workspace(home, profile, record, path, project, mode):
                             raise NativeError(
                                 "SESSION_WORKSPACE_CHANGED; destination capture gate is held by another session"
                             )
-                        atomic_write(gate / ACTIVE, encode(active))
+                        atomic_write(
+                            gate / ACTIVE, encode(active),
+                            staging=rebind_staging(gate, session),
+                        )
                 rebound = dict(
                     record, workspace=target, project=project, projectMode=mode
                 )
@@ -1727,7 +1756,9 @@ def rebind_workspace(home, profile, record, path, project, mode):
                         rebound.pop("archiveWorkspace", None)
                     else:
                         rebound["archiveWorkspace"] = anchor
-                atomic_write(path, encode(rebound))
+                atomic_write(
+                    path, encode(rebound), staging=rebind_staging(path.parent, session)
+                )
             except NativeError:
                 reconcile_rebinds(home)
                 raise
@@ -2822,7 +2853,9 @@ def user_drain_status(home, profile):
                     raise NativeError("RETENTION_ARCHIVE_INVALID")
                 index = archive_index(home, session)
                 current = archived_record(home, session, index)
-                bound_child(home, profile, current["binding"], inspect=True)
+                if index["location"] == "archive":
+                    bound_child(home, profile, current["binding"], inspect=True)
+                    archive_count += 1
                 read_binding(home, session, restore=False)
                 for entry in streamed_entries(directory):
                     if entry.name == "index.json":
@@ -2834,8 +2867,6 @@ def user_drain_status(home, profile):
                     except ValueError:
                         raise NativeError("RETENTION_ARCHIVE_INVALID") from None
                     validate_archive(archived, session, entry.stem)
-                if index["location"] == "archive":
-                    archive_count += 1
         locators = home / "retained-bindings"
         if locators.exists() or locators.is_symlink():
             for entry in streamed_entries(locators):
@@ -3513,7 +3544,7 @@ def accounted_commits(state):
     return commits
 
 
-def watch_git_history(home, session, state, path, profile, routes):
+def watch_git_history(home, session, state, path, profile, routes, *, persist_cursor=True):
     """Capture project commits from HEAD reflog movement, however they ran.
 
     A static parser cannot see commits inside scripts, eval, or interpreters,
@@ -3531,7 +3562,8 @@ def watch_git_history(home, session, state, path, profile, routes):
         return None
     if before is None:
         state["git_watch"] = current
-        atomic_write(path, encode(state))
+        if persist_cursor:
+            atomic_write(path, encode(state))
         return None
     entries = reflog_entries(root, before)
     unproven = entries is None or (
@@ -3552,7 +3584,8 @@ def watch_git_history(home, session, state, path, profile, routes):
                 unproven = True
     state["git_watch"] = current
     if not unproven and not fresh:
-        atomic_write(path, encode(state))
+        if persist_cursor:
+            atomic_write(path, encode(state))
         return None
     failure = "COMMIT_AMBIGUOUS"
     if not unproven and fresh == [current["head"]]:

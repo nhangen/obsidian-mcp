@@ -2467,11 +2467,11 @@ class NativeCaptureTest(NativeCaptureFixture):
         locator = self.corrupt_file(
             home / "retained-bindings" / (session + ".json"),
             json.dumps(
-                dict(session=session, workspace="w" * 64, firstGeneration=first)
+                dict(session=session, workspace="a" * 64, firstGeneration=first)
             ).encode(),
         )
         self.corrupt_file(home / "archive" / session / (first + ".json"), b"{")
-        envelope = dict(binding=dict(workspace="w" * 64), generation=first)
+        envelope = dict(binding=dict(workspace="a" * 64), generation=first)
         with self.assertRaises(module.NativeError) as raised:
             module.retained_locator(home, session, envelope)
         self.assertEqual(str(raised.exception), "RETENTION_ARCHIVE_INVALID")
@@ -7166,25 +7166,42 @@ module.hook(home, descriptor, json.loads(event))
         source = self.add_worktree()
         target = (self.directory / "target-worktree").resolve()
         self.git("worktree", "add", str(target))
+        subprocess.run(
+            ["git", "-C", str(target), "commit", "--allow-empty", "-m", "Previous work"],
+            env=self.environment,
+            capture_output=True,
+            check=True,
+        )
         self.hook("UserPromptSubmit", cwd=str(source), prompt="Work")
         old_child = self.home / "workspaces" / self.workspace_key(source)
         path = self.session_state(old_child)
-        self.save(path)
+        hook = self.hook
+        with mock.patch.object(
+            self, "hook", side_effect=lambda name, **kwargs: hook(name, cwd=str(source), **kwargs)
+        ):
+            self.save(path)
         self.hook("UserPromptSubmit", session_id="other", prompt="Other")
         index_path = self.home / "archive" / self.session_key("session-1") / "index.json"
         index = json.loads(index_path.read_text())
         self.assertEqual(index["location"], "archive")
         original = index_path.parent / (index["generation"] + ".json")
         frozen = original.read_bytes()
-        saved = json.loads(frozen)["state"]
+        envelope = json.loads(frozen)
+        self.assertEqual(envelope["binding"]["project"], str(source))
+        saved = envelope["state"]
         self.assertEqual(saved["disposition"], "saved")
 
         output = self.hook("SessionStart", cwd=str(target), source="resume")
         self.assertNotIn("SESSION_WORKSPACE_CHANGED", json.dumps(output))
         self.assertEqual(self.binding()["project"], str(target))
         target_child = self.home / "workspaces" / self.workspace_key(target)
-        self.assertEqual(json.loads(self.session_state(target_child).read_text()), saved)
+        target_state = self.session_state(target_child)
+        moved = json.loads(target_state.read_text())
+        self.assertNotEqual(moved["git_watch"], saved["git_watch"])
+        self.assertEqual(dict(moved, git_watch=saved["git_watch"]), saved)
         self.assertFalse(path.exists())
+        report = self.cli("drain-status", "--home", str(self.home))
+        self.assertEqual(report.returncode, 0, report.stderr)
 
         self.hook("UserPromptSubmit", session_id="next-other", prompt="Other")
         latest = json.loads(index_path.read_text())
@@ -7196,7 +7213,15 @@ module.hook(home, descriptor, json.loads(event))
         self.assertNotIn("RETENTION_", json.dumps(output))
         self.assertEqual(self.binding()["project"], str(target))
         self.assertNotIn("archiveWorkspace", self.binding())
-        self.assertEqual(json.loads(self.session_state(target_child).read_text()), saved)
+        self.assertEqual(json.loads(target_state.read_text()), moved)
+        self.transcript.write_text(
+            self.transcript.read_text() + '{"type":"user","uuid":"next-sibling-turn"}\n'
+        )
+        self.hook("UserPromptSubmit", cwd=str(target), prompt="Next")
+        new_state = json.loads(target_state.read_text())
+        self.assertNotEqual(new_state["turn"], saved["turn"])
+        self.assertEqual(new_state["commits"], {})
+        self.assertEqual(new_state["snapshots"], {})
 
     def test_retained_capture_refuses_unrelated_checkout(self):
         self.configure()
@@ -7431,6 +7456,7 @@ module.hook(home, descriptor, json.loads(event))
         home, profile = native.load_profile(self.home)
         targets = dict(
             binding=("atomic_write", lambda path, *a, **k: path.parent.name == "bindings"),
+            state=("atomic_write", lambda path, *a, **k: path.parent.name == "capture-state" and "staging" in k),
             cleanup=("clear_session_files", lambda *a, **k: True),
         )
         name, matches = targets[fail]
@@ -7438,6 +7464,9 @@ module.hook(home, descriptor, json.loads(event))
 
         def crash(*args, **kwargs):
             if matches(*args, **kwargs):
+                if staging := kwargs.get("staging"):
+                    staging.touch(mode=0o600)
+                    staging.write_bytes(args[1][:23])
                 raise OSError("simulated crash")
             return original(*args, **kwargs)
 
@@ -7457,13 +7486,27 @@ module.hook(home, descriptor, json.loads(event))
         worktree_child = self.home / "workspaces" / self.workspace_key(worktree)
         self.assertEqual(self.binding()["project"], str(self.project))
         self.assertTrue(self.session_state(worktree_child).exists())
+        staging = self.home / "bindings" / (".rebind-" + session)
+        self.assertTrue(staging.exists())
         output = self.hook("UserPromptSubmit", prompt="stay")
         self.assertNotIn("USER_CAPTURE_UNAVAILABLE", json.dumps(output))
         self.assertFalse((self.home / "rebind-journal" / (session + ".json")).exists())
         self.assertFalse(self.session_state(worktree_child).exists())
+        self.assertFalse(staging.exists())
         self.assertIsNone(self.gate_owner(worktree_child))
         self.assertTrue(self.session_state(original_child).exists())
         self.assertEqual(self.gate_owner(original_child), session)
+        self.drain()
+
+    def test_interrupted_rebind_during_state_write_clears_staging(self):
+        worktree, session = self.interrupted_rebind("state")
+        target_child = self.home / "workspaces" / self.workspace_key(worktree)
+        staging = target_child / "capture-state" / (".rebind-" + session)
+        self.assertTrue(staging.exists())
+        output = self.hook("UserPromptSubmit", cwd=str(worktree), prompt="Retry")
+        self.assertNotIn("USER_CAPTURE_UNAVAILABLE", json.dumps(output))
+        self.assertEqual(self.binding()["project"], str(worktree))
+        self.assertFalse(staging.exists())
         self.drain()
 
     def test_interrupted_rebind_after_binding_finishes_on_next_event(self):
