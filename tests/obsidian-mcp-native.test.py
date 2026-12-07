@@ -7202,6 +7202,7 @@ module.hook(home, descriptor, json.loads(event))
         self.assertFalse(path.exists())
         report = self.cli("drain-status", "--home", str(self.home))
         self.assertEqual(report.returncode, 0, report.stderr)
+        self.assertTrue(json.loads(report.stdout)["complete"])
 
         self.hook("UserPromptSubmit", session_id="next-other", prompt="Other")
         latest = json.loads(index_path.read_text())
@@ -7242,6 +7243,23 @@ module.hook(home, descriptor, json.loads(event))
         self.assertEqual(index_path.read_bytes(), frozen)
         self.assertFalse(
             (self.home / "workspaces" / self.workspace_key(unrelated)).exists()
+        )
+
+    def test_worktree_move_preserves_unreviewed_source_history(self):
+        self.configure()
+        self.hook("UserPromptSubmit", prompt="Work")
+        source_child = self.home / "workspaces" / self.workspace_key(self.project)
+        source_state = self.session_state(source_child)
+        frozen = source_state.read_bytes()
+        worktree = self.add_worktree()
+        self.git("commit", "--allow-empty", "-m", "Unreviewed source commit")
+
+        output = self.hook("SessionStart", cwd=str(worktree), source="resume")
+        self.assertIn("could not verify checkout history", json.dumps(output))
+        self.assertEqual(source_state.read_bytes(), frozen)
+        self.assertEqual(self.binding()["project"], str(self.project))
+        self.assertFalse(
+            (self.home / "workspaces" / self.workspace_key(worktree)).exists()
         )
 
     def test_restored_capture_moves_from_primary_to_registered_worktree(self):

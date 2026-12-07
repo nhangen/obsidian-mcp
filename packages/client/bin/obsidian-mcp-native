@@ -1689,15 +1689,12 @@ def rebind_workspace(home, profile, record, path, project, mode):
                         _, descriptor = bound_child(home, profile, record)
                         watch_git_history(
                             old_child, session, state, state_path, descriptor,
-                            commit_routes(descriptor), persist_cursor=False,
+                            commit_routes(descriptor), verify_only=True,
                         )
                 except WATCH_ERRORS:
                     raise NativeError(
                         "SESSION_WORKSPACE_CHANGED; could not verify checkout history"
                     ) from None
-                refusal = carried_evidence_refusal(state, (record["project"], project))
-                if refusal is not None:
-                    raise NativeError("SESSION_WORKSPACE_CHANGED; " + refusal)
                 state = dict(state, git_watch=target_position)
             new_child = provision_child(home, profile, project, mode)
             new_directory = checked_state_directory(new_child)
@@ -3544,7 +3541,7 @@ def accounted_commits(state):
     return commits
 
 
-def watch_git_history(home, session, state, path, profile, routes, *, persist_cursor=True):
+def watch_git_history(home, session, state, path, profile, routes, *, verify_only=False):
     """Capture project commits from HEAD reflog movement, however they ran.
 
     A static parser cannot see commits inside scripts, eval, or interpreters,
@@ -3561,8 +3558,8 @@ def watch_git_history(home, session, state, path, profile, routes, *, persist_cu
     if before == current:
         return None
     if before is None:
-        state["git_watch"] = current
-        if persist_cursor:
+        if not verify_only:
+            state["git_watch"] = current
             atomic_write(path, encode(state))
         return None
     entries = reflog_entries(root, before)
@@ -3576,16 +3573,21 @@ def watch_git_history(home, session, state, path, profile, routes, *, persist_cu
             if reason.startswith((b"commit: ", b"commit (")):
                 if HASH.fullmatch(commit) is None:
                     unproven = True
-                elif commit not in accounted and claim_commit(home, session, commit):
+                elif commit not in accounted and (
+                    verify_only or claim_commit(home, session, commit)
+                ):
                     fresh.append(commit)
             elif (reason.split(None, 1) or [b""])[0].rstrip(b":").lower() not in (
                 NON_COMMIT_REFLOG
             ):
                 unproven = True
+    if verify_only:
+        if unproven or fresh:
+            raise NativeError("SOURCE_HISTORY_UNRESOLVED")
+        return None
     state["git_watch"] = current
     if not unproven and not fresh:
-        if persist_cursor:
-            atomic_write(path, encode(state))
+        atomic_write(path, encode(state))
         return None
     failure = "COMMIT_AMBIGUOUS"
     if not unproven and fresh == [current["head"]]:
