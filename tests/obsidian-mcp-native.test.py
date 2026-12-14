@@ -9573,7 +9573,7 @@ class CaptureShellParserTest(NativeCaptureFixture):
         self.assertEqual(state["commits"], {})
         self.assertEqual(state["snapshots"], {})
 
-    def test_reflog_watch_retains_commits_it_cannot_prove(self):
+    def test_reflog_watch_journals_commits_it_cannot_prove(self):
         def two_commits():
             self.empty_commit("one")
             self.empty_commit("two")
@@ -9594,39 +9594,20 @@ class CaptureShellParserTest(NativeCaptureFixture):
                 self.configure()
                 self.empty_commit("base")
                 self.hook("UserPromptSubmit", prompt="work")
-                self.watched_bash("make release", change)
+                _, after = self.watched_bash("make release", change)
+                self.assertIn("COMMIT_AMBIGUOUS", json.dumps(after))
                 state = self.watched_state()
                 self.assertEqual(state["commits"], {})
-                [(snapshot, record)] = state["snapshots"].items()
-                self.assertEqual(record["capture_error"], "COMMIT_AMBIGUOUS")
-                denied = self.hook(
-                    "PreToolUse",
-                    tool_name="Bash",
-                    tool_use_id="next-call",
-                    tool_input={"command": "git commit -m next"},
-                )
-                self.assert_bash_advisory(denied)
-                allowed = self.hook(
-                    "PreToolUse",
-                    tool_name="Bash",
-                    tool_use_id="ordinary-call",
-                    tool_input={"command": "ls"},
-                )
-                self.assertEqual(allowed, {})
-                resolved = self.cli(
-                    "resolve-snapshot",
-                    "--home",
-                    str(self.home),
-                    "--session",
-                    self.session_key("session-1"),
-                    "--snapshot",
-                    snapshot,
-                    "--verification",
-                    "command-stopped-and-history-inspected",
-                )
-                self.assertEqual(resolved.returncode, 0, resolved.stderr)
-                self.watched_bash("ls")
-                self.assertEqual(self.watched_state()["snapshots"], {})
+                self.assertEqual(state["snapshots"], {})
+                self.assertFalse((self.home / "capture-state/active.json").exists())
+                [line] = (self.home / "watch-resolutions.jsonl").read_text().splitlines()
+                record = json.loads(line)
+                self.assertEqual(record["status"], "not_captured")
+                self.assertEqual(record["source"], "watcher")
+                self.assertEqual(record["before"]["capture_error"], "COMMIT_AMBIGUOUS")
+                [kept] = state["watch_misses"]
+                self.assertEqual(kept["snapshot"], record["snapshot"])
+                self.assertTrue(kept["journaled"])
 
     def test_reflog_watch_sees_a_commit_at_stop(self):
         self.configure()
@@ -9641,6 +9622,38 @@ class CaptureShellParserTest(NativeCaptureFixture):
         self.assertEqual(
             [p["event"]["commit"] for p in state["commits"].values()], [self.head()]
         )
+
+    def test_watcher_pending_write_failure_does_not_record_a_miss(self):
+        self.configure()
+        self.empty_commit("base")
+        self.hook("UserPromptSubmit", prompt="work")
+        state = self.watched_state()
+        state.update(disposition="skipped_by_policy", skip_reason="no_meaningful_work")
+        self.state_paths()[0].write_text(json.dumps(state))
+        self.hook("Stop", stop_hook_active=True)
+        self.assertTrue(self.watched_state()["stop_watched"])
+        self.empty_commit("proven commit")
+
+        native = self.load_native()
+        home, profile = native.load_profile(self.home)
+        real_write = native.atomic_write
+
+        def fail_pending_write(path, content):
+            if json.loads(content).get("commits"):
+                raise OSError("fixture write failure")
+            return real_write(path, content)
+
+        with mock.patch.object(native, "atomic_write", side_effect=fail_pending_write):
+            output = native.hook(home, profile, self.event("Stop", stop_hook_active=True))
+
+        self.assertIn("history check unavailable", output["systemMessage"])
+        self.assertEqual(self.watched_state()["commits"], {})
+        self.assertNotIn("stop_watched", self.watched_state())
+        self.assertFalse((self.home / "watch-resolutions.jsonl").exists())
+        self.next_turn()
+        [pending] = self.watched_state()["commits"].values()
+        self.assertEqual(pending["event"]["commit"], self.head())
+        self.assertTrue((self.home / "capture-state/active.json").exists())
 
     def test_reflog_watch_does_not_recapture_a_wrapped_commit(self):
         self.configure()
@@ -9684,7 +9697,7 @@ class CaptureShellParserTest(NativeCaptureFixture):
         self.watched_bash("ls")
         self.assertEqual(self.watched_state()["commits"], {})
 
-    def test_reflog_watch_retains_unknown_reflog_reasons(self):
+    def test_reflog_watch_journals_unknown_reflog_reasons(self):
         def custom_reason():
             subprocess.run(
                 ["git", "-C", str(self.project), "commit", "--allow-empty", "-m", "x"],
@@ -9713,10 +9726,11 @@ class CaptureShellParserTest(NativeCaptureFixture):
                 self.watched_bash("make release", change)
                 state = self.watched_state()
                 self.assertEqual(state["commits"], {})
-                [record] = state["snapshots"].values()
-                self.assertEqual(record["capture_error"], "COMMIT_AMBIGUOUS")
+                self.assertEqual(state["snapshots"], {})
+                [line] = (self.home / "watch-resolutions.jsonl").read_text().splitlines()
+                self.assertEqual(json.loads(line)["before"]["capture_error"], "COMMIT_AMBIGUOUS")
 
-    def test_reflog_watch_captures_a_commit_made_during_a_retained_snapshot(self):
+    def test_reflog_watch_captures_a_commit_after_a_miss(self):
         self.configure()
         self.empty_commit("base")
         self.hook("UserPromptSubmit", prompt="work")
@@ -9726,28 +9740,13 @@ class CaptureShellParserTest(NativeCaptureFixture):
             self.empty_commit("two")
 
         self.watched_bash("make release", two_commits)
-        path = next(iter(self.state_paths()))
-        snapshot = next(iter(self.watched_state()["snapshots"]))
         self.watched_bash("make more", lambda: self.empty_commit("three"))
-        resolved = self.cli(
-            "resolve-snapshot",
-            "--home",
-            str(self.home),
-            "--session",
-            path.stem,
-            "--snapshot",
-            snapshot,
-            "--verification",
-            "command-stopped-and-history-inspected",
-        )
-        self.assertEqual(resolved.returncode, 0, resolved.stderr)
-        self.watched_bash("ls")
         state = self.watched_state()
         self.assertEqual(
             [p["event"]["commit"] for p in state["commits"].values()], [self.head()]
         )
 
-    def test_resolved_watch_snapshot_does_not_block_the_next_turn(self):
+    def test_watcher_miss_does_not_block_the_next_turn(self):
         self.configure()
         self.empty_commit("base")
         self.hook("UserPromptSubmit", prompt="work")
@@ -9758,19 +9757,6 @@ class CaptureShellParserTest(NativeCaptureFixture):
 
         self.watched_bash("make release", two_commits)
         path = next(iter(self.state_paths()))
-        snapshot = next(iter(self.watched_state()["snapshots"]))
-        resolved = self.cli(
-            "resolve-snapshot",
-            "--home",
-            str(self.home),
-            "--session",
-            path.stem,
-            "--snapshot",
-            snapshot,
-            "--verification",
-            "command-stopped-and-history-inspected",
-        )
-        self.assertEqual(resolved.returncode, 0, resolved.stderr)
         state = self.watched_state()
         state["disposition"] = "saved"
         path.write_text(json.dumps(state))
@@ -9780,7 +9766,6 @@ class CaptureShellParserTest(NativeCaptureFixture):
         [record] = (
             (self.home / "watch-resolutions.jsonl").read_text().splitlines()
         )
-        self.assertEqual(json.loads(record)["snapshot"], snapshot)
         self.assertEqual(json.loads(record)["status"], "not_captured")
 
     def test_reflog_watch_gives_a_commit_one_owning_session(self):
@@ -9938,44 +9923,6 @@ class CaptureShellParserTest(NativeCaptureFixture):
         state = self.watched_state()
         self.assertEqual(state["turn"], "turn-2")
         self.assertEqual(state["commits"], {})
-
-    def test_stop_during_a_retained_snapshot_keeps_reconciliation_armed(self):
-        self.configure()
-        self.empty_commit("base")
-        self.hook("UserPromptSubmit", prompt="work")
-
-        def two_commits():
-            self.empty_commit("one")
-            self.empty_commit("two")
-
-        self.watched_bash("make release", two_commits)
-        path = next(iter(self.state_paths()))
-        state = self.watched_state()
-        snapshot = next(iter(state["snapshots"]))
-        state["disposition"] = "skipped_by_policy"
-        state["skip_reason"] = "no_meaningful_work"
-        path.write_text(json.dumps(state))
-        self.watched_bash("make more", lambda: self.empty_commit("hidden"))
-        self.hook("Stop", stop_hook_active=False)
-        self.assertNotIn("stop_watched", self.watched_state())
-        resolved = self.cli(
-            "resolve-snapshot",
-            "--home",
-            str(self.home),
-            "--session",
-            path.stem,
-            "--snapshot",
-            snapshot,
-            "--verification",
-            "command-stopped-and-history-inspected",
-        )
-        self.assertEqual(resolved.returncode, 0, resolved.stderr)
-        self.next_turn()
-        state = self.watched_state()
-        self.assertEqual(state["turn"], "turn-1")
-        self.assertEqual(
-            [p["event"]["commit"] for p in state["commits"].values()], [self.head()]
-        )
 
     def test_failed_turn_reconcile_is_reported_at_the_prompt(self):
         self.configure()
@@ -10361,37 +10308,26 @@ class CaptureShellParserTest(NativeCaptureFixture):
         self.assertTrue(self.watched_state().get("stop_watched"))
         self.hook("UserPromptSubmit", prompt="work")
         self.assertTrue(self.watched_state().get("stop_watched"))
-        # Two commits in one window retain a snapshot instead of capturing.
         self.empty_commit("one")
         self.empty_commit("two")
         return path
 
-    def stop_with_failing_writes(self, failures, **extra):
+    def stop_with_failing_journal(self, **extra):
         program = """
-import json, runpy, sys
-script, failures, *arguments = sys.argv[1:]
-remaining = int(failures)
+import runpy, sys
+script, *arguments = sys.argv[1:]
 namespace = runpy.run_path(script)
 globals_ = namespace['engine_hook'].__globals__
-original = globals_['atomic_write']
-def write(path, contents, *args, **kwargs):
-    global remaining
-    try:
-        state = json.loads(contents)
-    except ValueError:
-        state = {}
-    if remaining and state.get('snapshots'):
-        remaining -= 1
-        raise OSError('fixture state write failure')
-    return original(path, contents, *args, **kwargs)
-globals_['atomic_write'] = write
+def write(home, record):
+    raise OSError('fixture journal write failure')
+globals_['append_watch_resolution'] = write
 sys.argv = [script, *arguments]
 raise SystemExit(namespace['main']())
 """
         result = subprocess.run(
             [
                 sys.executable, "-B", "-c", program,
-                str(self.bundle / "bin/obsidian-mcp-native"), str(failures),
+                str(self.bundle / "bin/obsidian-mcp-native"),
                 "hook", "--home", str(self.home),
             ],
             input=json.dumps(self.event("Stop", **extra)),
@@ -10401,49 +10337,24 @@ raise SystemExit(namespace['main']())
             timeout=30,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("miss journal unavailable", result.stderr)
         return json.loads(result.stdout or "{}")
 
-    def test_stop_watch_write_failure_still_reports_unavailable(self):
+    def test_watcher_journal_failure_does_not_block_stop_or_retain_snapshot(self):
         self.stop_watched_then_two_commits()
-        result = self.stop_with_failing_writes(99, stop_hook_active=True)
-        self.assertIn("history check unavailable", result["systemMessage"])
-
-    def test_stop_watch_transient_write_failure_clears_stop_watched(self):
-        self.stop_watched_then_two_commits()
-        result = self.stop_with_failing_writes(1, stop_hook_active=True)
-        self.assertIn("history check unavailable", result["systemMessage"])
-        state = self.watched_state()
-        self.assertTrue(state["snapshots"])
-        self.assertNotIn("stop_watched", state)
-
-    def test_stale_stop_watched_cleared_when_snapshots_remain(self):
-        path = self.stop_watched_then_two_commits()
-        self.hook("Stop", stop_hook_active=False)
-        state_after_stop = self.watched_state()
-        self.assertTrue(bool(state_after_stop["snapshots"]))
-        self.assertNotIn("stop_watched", state_after_stop)
-
-        self.empty_commit("hidden")
-
-        snapshot = next(iter(state_after_stop["snapshots"]))
-        resolved = self.cli(
-            "resolve-snapshot",
-            "--home",
-            str(self.home),
-            "--session",
-            path.stem,
-            "--snapshot",
-            snapshot,
-            "--verification",
-            "command-stopped-and-history-inspected",
-        )
-        self.assertEqual(resolved.returncode, 0, resolved.stderr)
-
-        self.next_turn()
-        state_next = self.watched_state()
-        self.assertEqual(state_next["turn"], "turn-1")
+        result = self.stop_with_failing_journal(stop_hook_active=True)
         self.assertEqual(
-            [p["event"]["commit"] for p in state_next["commits"].values()],
+            result, {"systemMessage": "Obsidian commit capture missed: COMMIT_AMBIGUOUS"}
+        )
+        state = self.watched_state()
+        self.assertTrue(state["stop_watched"])
+        self.assertEqual(state["snapshots"], {})
+        [miss] = state["watch_misses"]
+        self.assertFalse(miss["journaled"])
+        self.assertEqual(miss["before"]["capture_error"], "COMMIT_AMBIGUOUS")
+        self.watched_bash("make more", lambda: self.empty_commit("three"))
+        self.assertEqual(
+            [entry["event"]["commit"] for entry in self.watched_state()["commits"].values()],
             [self.head()],
         )
 

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import hashlib
 import json
+import os
 from pathlib import Path
 import runpy
 import shlex
@@ -147,6 +148,238 @@ class CodexUserCaptureTest(NativeCaptureFixture):
             )
             self.assertIn("DRAIN_SESSION_LIMIT", prompt("capacity-full"))
             self.assertEqual(json.loads(legacy_path.read_bytes())["session_in_flight"], "writing")
+
+    def seed_legacy_watcher_miss(self):
+        old_state_path = self.start()
+        old_state = json.loads(old_state_path.read_bytes())
+        previous_position = old_state["git_watch"]
+        snapshot_key = "a" * 64
+        old_state["snapshots"][snapshot_key] = dict(
+            call="",
+            command="",
+            wrapped="",
+            head=previous_position["head"],
+            log=previous_position["log"],
+            execution_started=True,
+            exit_code=0,
+            capture_error="COMMIT_AMBIGUOUS",
+        )
+        old_state_path.write_text(json.dumps(old_state))
+        active = old_state_path.with_name("active.json")
+        active.write_text(
+            json.dumps(dict(schemaVersion=1, session=old_state_path.stem, reason="commit_capture", since=0))
+        )
+        active.chmod(0o600)
+        return old_state_path, active, snapshot_key
+
+    def test_legacy_watcher_miss_cannot_block_a_new_note_write(self):
+        old_state_path, active, snapshot_key = self.seed_legacy_watcher_miss()
+        native = self.load_native()
+        home, profile = native.load_profile(self.home)
+        new_session = "fresh"
+        with mock.patch.object(native, "MAX_DRAIN_SESSIONS", 1):
+            event = self.event("UserPromptSubmit", prompt="Save fresh work", session_id=new_session)
+            self.assertIn("obsidian_keeper_save", json.dumps(native.hook(home, profile, event)))
+
+        child = old_state_path.parent.parent
+        fresh_path = old_state_path.with_name(self.session_key(new_session) + ".json")
+        self.save(fresh_path, session_id=new_session)
+        self.assertEqual(json.loads(fresh_path.read_bytes())["disposition"], "saved")
+        self.assertFalse(active.exists())
+        [line] = (child / "watch-resolutions.jsonl").read_text().splitlines()
+        record = json.loads(line)
+        self.assertEqual(record["snapshot"], snapshot_key)
+        self.assertEqual(record["status"], "not_captured")
+        [kept] = json.loads(old_state_path.read_bytes())["watch_misses"]
+        self.assertEqual(kept["snapshot"], snapshot_key)
+        self.assertTrue(kept["journaled"])
+
+    def test_unavailable_miss_journal_cannot_block_keeper_write(self):
+        old_state_path, active, snapshot_key = self.seed_legacy_watcher_miss()
+        journal = old_state_path.parent.parent / "watch-resolutions.jsonl"
+        os.mkfifo(journal, mode=0o600)
+        self.save(old_state_path)
+        state = json.loads(old_state_path.read_bytes())
+        self.assertEqual(state["disposition"], "saved")
+        self.assertFalse(active.exists())
+        self.assertEqual(state["snapshots"], {})
+        [kept] = state["watch_misses"]
+        self.assertEqual(kept["snapshot"], snapshot_key)
+        self.assertFalse(kept["journaled"])
+        self.assertTrue(self.load_native().has_commit_or_snapshot_evidence(state))
+
+    def test_legacy_watcher_miss_cannot_block_keeper_write_after_worktree_switch(self):
+        self.git("commit", "--allow-empty", "-m", "base")
+        old_state_path, active, _ = self.seed_legacy_watcher_miss()
+        sibling = self.directory / "sibling"
+        self.git("worktree", "add", "--detach", str(sibling))
+        binding_path = self.home / "bindings" / old_state_path.name
+        binding = json.loads(binding_path.read_bytes())
+        binding["paused"] = True
+        binding_path.write_text(json.dumps(binding))
+
+        save_event = dict(
+            cwd=str(sibling),
+            tool_name="mcp__obsidian_write__obsidian_keeper_save",
+            tool_use_id="after-worktree-switch",
+            tool_input=self.session_arguments(old_state_path),
+        )
+        receipt = self.receipt(old_state_path)
+        self.assertEqual(self.hook("PreToolUse", **save_event), {})
+        self.hook("PostToolUse", **save_event, tool_response={"structuredContent": receipt})
+        [rebound] = self.state_paths()
+        self.assertNotEqual(rebound, old_state_path)
+        self.assertEqual(json.loads(rebound.read_bytes())["disposition"], "saved")
+        self.assertFalse(active.exists())
+        self.assertFalse(json.loads(binding_path.read_bytes())["paused"])
+
+    def test_watch_misses_keep_only_the_newest_entries(self):
+        native = self.load_native()
+        state = {"watch_misses": "corrupt"}
+        keys = [f"{index:064x}" for index in range(native.MAX_PENDING + 1)]
+        with mock.patch.object(native, "append_watch_resolution"):
+            for key in keys:
+                native.record_watch_miss(self.home, state, key, {}, None)
+        self.assertEqual([miss["snapshot"] for miss in state["watch_misses"]], keys[1:])
+        self.assertTrue(all(miss["journaled"] for miss in state["watch_misses"]))
+
+    def gates(self):
+        return {
+            path: json.loads(path.read_bytes())["session"]
+            for path in self.home.glob("workspaces/*/capture-state/active.json")
+        }
+
+    def hold_gate(self, state_path, session_key):
+        active = state_path.with_name("active.json")
+        active.write_text(
+            json.dumps(dict(schemaVersion=1, session=session_key, reason="commit_capture", since=0))
+        )
+        active.chmod(0o600)
+        return active
+
+    def move_to_sibling(self, session):
+        sibling = self.directory / "sibling"
+        self.git("worktree", "add", "--detach", str(sibling))
+        self.hook(
+            "PreToolUse",
+            session_id=session,
+            cwd=str(sibling),
+            tool_name="Bash",
+            tool_use_id="after-move",
+            tool_input={"command": "pwd"},
+        )
+
+    def test_worktree_move_releases_the_movers_idle_gate(self):
+        self.git("commit", "--allow-empty", "-m", "base")
+        path = self.start()
+        self.hold_gate(path, path.stem)
+        self.move_to_sibling("session-1")
+        [rebound] = self.state_paths()
+        self.assertNotEqual(rebound, path)
+        self.assertEqual(self.gates(), {})
+
+    def test_idle_session_move_cannot_release_another_sessions_gate(self):
+        self.configure()
+        self.hook("UserPromptSubmit", prompt="work")
+        owner_path, owner_state, _ = self.pending_commit()
+        self.assertTrue(self.load_native().has_pending_capture(owner_state))
+        active = self.hold_gate(owner_path, owner_path.stem)
+        self.hook("UserPromptSubmit", prompt="other work", session_id="idle")
+        self.move_to_sibling("idle")
+        self.assertEqual(self.gates(), {active: owner_path.stem})
+
+    def test_new_prompt_releases_another_sessions_idle_gate(self):
+        path = self.start()
+        self.save(path)
+        active = self.hold_gate(path, path.stem)
+        self.hook("UserPromptSubmit", prompt="other work", session_id="other")
+        self.assertFalse(active.exists())
+        self.assertTrue(path.exists())
+
+    def test_saved_session_with_watcher_miss_is_not_archived_by_admission(self):
+        path = self.start()
+        self.save(path)
+        state = json.loads(path.read_bytes())
+        snapshot_key = "a" * 64
+        state["snapshots"][snapshot_key] = dict(
+            call="",
+            command="",
+            wrapped="",
+            head=state["git_watch"]["head"],
+            log=state["git_watch"]["log"],
+            execution_started=True,
+            exit_code=0,
+            capture_error="COMMIT_AMBIGUOUS",
+        )
+        path.write_text(json.dumps(state))
+        self.assertEqual(self.gates(), {})
+        native = self.load_native()
+        home, profile = native.load_profile(self.home)
+        event = self.event("UserPromptSubmit", prompt="other work", session_id="other")
+        with mock.patch.object(native, "MAX_DRAIN_SESSIONS", 1):
+            self.assertIn("obsidian_keeper_save", json.dumps(native.hook(home, profile, event)))
+        self.assertIn(snapshot_key, json.loads(path.read_bytes())["snapshots"])
+        self.assertTrue((self.home / "bindings" / path.name).exists())
+
+    def test_gate_owner_with_malformed_commit_entry_still_counts_and_keeps_gate(self):
+        path = self.start()
+        state = json.loads(path.read_bytes())
+        state["commits"]["b" * 40] = {"status": "committed"}
+        path.write_text(json.dumps(state))
+        active = self.hold_gate(path, path.stem)
+        native = self.load_native()
+        home, profile = native.load_profile(self.home)
+        event = self.event("UserPromptSubmit", prompt="other work", session_id="other")
+        with mock.patch.object(native, "MAX_DRAIN_SESSIONS", 1):
+            self.assertIn("DRAIN_SESSION_LIMIT", json.dumps(native.hook(home, profile, event)))
+        with mock.patch.object(native, "MAX_DRAIN_SESSIONS", 2):
+            self.assertIn("obsidian_keeper_save", json.dumps(native.hook(home, profile, event)))
+        self.assertEqual(self.gates(), {active: path.stem})
+
+    def resolve_watcher_snapshot(self, path, snapshot_key):
+        return self.cli(
+            "resolve-snapshot",
+            "--home",
+            str(self.home),
+            "--session",
+            path.stem,
+            "--snapshot",
+            snapshot_key,
+            "--verification",
+            "command-stopped-and-history-inspected",
+        )
+
+    def test_resolving_watcher_snapshot_journals_the_miss(self):
+        path, _, snapshot_key = self.seed_legacy_watcher_miss()
+        resolved = self.resolve_watcher_snapshot(path, snapshot_key)
+        self.assertEqual(resolved.returncode, 0, resolved.stderr)
+        state = json.loads(path.read_bytes())
+        self.assertEqual(state["snapshots"], {})
+        [kept] = state["watch_resolutions"]
+        self.assertEqual(kept["snapshot"], snapshot_key)
+        [line] = (path.parent.parent / "watch-resolutions.jsonl").read_text().splitlines()
+        self.assertEqual(json.loads(line), kept)
+
+    def test_resolving_watcher_snapshot_refuses_an_unsafe_journal(self):
+        for variant in ("mode", "hardlink"):
+            with self.subTest(variant=variant):
+                if variant != "mode":
+                    self.tearDown()
+                    self.setUp()
+                path, _, snapshot_key = self.seed_legacy_watcher_miss()
+                journal = path.parent.parent / "watch-resolutions.jsonl"
+                journal.write_text("")
+                if variant == "mode":
+                    journal.chmod(0o644)
+                else:
+                    journal.chmod(0o600)
+                    os.link(journal, self.directory / "journal-alias")
+                before = path.read_bytes()
+                resolved = self.resolve_watcher_snapshot(path, snapshot_key)
+                self.assertNotEqual(resolved.returncode, 0)
+                self.assertIn("PRIVATE_FILE_INVALID", resolved.stdout + resolved.stderr)
+                self.assertEqual(path.read_bytes(), before)
+                self.assertEqual(journal.read_text(), "")
 
     def test_idle_codex_record_with_invalid_evidence_still_counts(self):
         path = self.start()
