@@ -4863,7 +4863,7 @@ def engine_hook(home, profile, event):
                     atomic_write(path, encode(state))
                 except WATCH_ERRORS:
                     watch_failed = True
-                    if state.get("snapshots"):
+                    if state.get("snapshots") or state.get("stop_watched"):
                         state.pop("stop_watched", None)
                         try:
                             atomic_write(path, encode(state))

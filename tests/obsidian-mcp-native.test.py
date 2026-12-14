@@ -9623,17 +9623,30 @@ class CaptureShellParserTest(NativeCaptureFixture):
         self.configure()
         self.empty_commit("base")
         self.hook("UserPromptSubmit", prompt="work")
+        state = self.watched_state()
+        state.update(disposition="skipped_by_policy", skip_reason="no_meaningful_work")
+        self.state_paths()[0].write_text(json.dumps(state))
+        self.hook("Stop", stop_hook_active=True)
+        self.assertTrue(self.watched_state()["stop_watched"])
         self.empty_commit("proven commit")
 
         native = self.load_native()
         home, profile = native.load_profile(self.home)
-        with mock.patch.object(native, "atomic_write", side_effect=OSError("fixture write failure")):
+        real_write = native.atomic_write
+
+        def fail_pending_write(path, content):
+            if json.loads(content).get("commits"):
+                raise OSError("fixture write failure")
+            return real_write(path, content)
+
+        with mock.patch.object(native, "atomic_write", side_effect=fail_pending_write):
             output = native.hook(home, profile, self.event("Stop", stop_hook_active=True))
 
         self.assertIn("history check unavailable", output["systemMessage"])
         self.assertEqual(self.watched_state()["commits"], {})
+        self.assertNotIn("stop_watched", self.watched_state())
         self.assertFalse((self.home / "watch-resolutions.jsonl").exists())
-        self.hook("Stop", stop_hook_active=True)
+        self.next_turn()
         [pending] = self.watched_state()["commits"].values()
         self.assertEqual(pending["event"]["commit"], self.head())
         self.assertTrue((self.home / "capture-state/active.json").exists())
