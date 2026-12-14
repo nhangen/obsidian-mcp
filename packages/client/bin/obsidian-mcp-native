@@ -1228,10 +1228,16 @@ def retire_terminal_sessions(home, profile):
             active += 1
             continue
         try:
-            with state_lock(child, entry.stem, wait=0) as (state, path):
-                if state is not None:
-                    retire_watcher_snapshots(child, entry.stem, state, path)
-                if (active_request(child) or {}).get("session") == entry.stem:
+            with state_lock(child, entry.stem, wait=0) as (state, _):
+                missed = watcher_snapshots(state)
+                if missed:
+                    snapshots = {
+                        key: snapshot for key, snapshot in state["snapshots"].items()
+                        if key not in missed
+                    }
+                    state = dict(state, snapshots=snapshots)
+                owns_gate = (active_request(child) or {}).get("session") == entry.stem
+                if owns_gate and not idle_commit_gate(state):
                     active += 1
                     continue
                 if state is not None and state.get("disposition") in ("open", "pending"):
@@ -1240,6 +1246,8 @@ def retire_terminal_sessions(home, profile):
                     continue
                 if state is not None and unresolved_reasons(state):
                     active += 1
+                    continue
+                if missed or owns_gate:
                     continue
                 if binding["enrolled"] and state is None:
                     raise NativeError("RETENTION_CONFLICT")
@@ -1681,10 +1689,14 @@ def rebind_workspace(home, profile, record, path, project, mode):
     rebound = None
     try:
         with state_lock(old_child, session, wait=0) as (state, state_path):
+            retired = state is not None and retire_watcher_snapshots(
+                old_child, session, state, state_path
+            )
             refusal = carried_evidence_refusal(state, (record["project"], project))
             if refusal is not None:
                 raise NativeError("SESSION_WORKSPACE_CHANGED; " + refusal)
             if state is not None:
+                release_idle_commit_gate(old_child, session, state)
                 try:
                     target_position = git_position(Path(project))
                     if state.get("git_watch") and not state.get("stop_watched"):
@@ -1749,6 +1761,8 @@ def rebind_workspace(home, profile, record, path, project, mode):
                 rebound = dict(
                     record, workspace=target, project=project, projectMode=mode
                 )
+                if retired and rebound["paused"] and not drain_reasons(state):
+                    rebound["paused"] = False
                 if "archiveGeneration" in rebound:
                     anchor = record.get("archiveWorkspace", record["workspace"])
                     if target == anchor:
@@ -2577,6 +2591,7 @@ def user_hook(home, profile, event):
                 bound_child(home, profile, record)
                 atomic_write(path, encode(record))
             child, descriptor = bound_child(home, profile, record)
+            retire_other_watcher_gate(child, session)
             with state_lock(child, session) as (child_state, child_state_path):
                 if child_state is not None:
                     retired = retire_watcher_snapshots(child, session, child_state, child_state_path)
@@ -3550,34 +3565,45 @@ def accounted_commits(state):
 def append_watch_resolution(home, record):
     descriptor = os.open(
         home / "watch-resolutions.jsonl",
-        os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW,
+        os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK,
         0o600,
     )
     with os.fdopen(descriptor, "ab") as stream:
+        item = os.fstat(stream.fileno())
+        if (
+            not stat.S_ISREG(item.st_mode)
+            or item.st_uid != os.getuid()
+            or item.st_nlink != 1
+            or stat.S_IMODE(item.st_mode) != 0o600
+        ):
+            raise NativeError("PRIVATE_FILE_INVALID")
         stream.write(encode(record) + b"\n")
         stream.flush()
         os.fsync(stream.fileno())
 
 
 def record_watch_miss(home, fingerprint, before, observed_head):
-    append_watch_resolution(
-        home,
-        dict(
-            snapshot=fingerprint,
-            before=before,
-            observed_head=observed_head,
-            verification="watcher-could-not-verify",
-            status="not_captured",
-        ),
-    )
+    try:
+        append_watch_resolution(
+            home,
+            dict(
+                snapshot=fingerprint,
+                before=before,
+                observed_head=observed_head,
+                verification="watcher-could-not-verify",
+                status="not_captured",
+            ),
+        )
+    except (NativeError, OSError):
+        print("Obsidian Git capture miss journal unavailable.", file=sys.stderr)
 
 
-def retire_watcher_snapshots(home, session, state, path):
-    snapshots = state.get("snapshots")
+def watcher_snapshots(state):
+    snapshots = (state or {}).get("snapshots")
     if not isinstance(snapshots, dict):
-        return False
-    missed = [
-        (key, snapshot)
+        return {}
+    return {
+        key: snapshot
         for key, snapshot in snapshots.items()
         if isinstance(snapshot, dict)
         and all(snapshot.get(field) == "" for field in ("call", "command", "wrapped"))
@@ -3585,17 +3611,59 @@ def retire_watcher_snapshots(home, session, state, path):
         and snapshot.get("exit_code") == 0
         and isinstance(snapshot.get("capture_error"), str)
         and snapshot["capture_error"]
-    ]
+    }
+
+
+def retire_watcher_snapshots(home, session, state, path):
+    missed = watcher_snapshots(state)
     if not missed:
         return False
     observed_head = (state.get("git_watch") or {}).get("head") or None
-    for key, snapshot in missed:
+    for key, snapshot in missed.items():
         record_watch_miss(home, key, snapshot, observed_head)
-        del snapshots[key]
-    if not has_pending_capture(state):
-        claim_gate(home, session, state)
+        del state["snapshots"][key]
     atomic_write(path, encode(state))
+    release_idle_commit_gate(home, session, state)
     return True
+
+
+def idle_commit_gate(state):
+    return (
+        state is not None
+        and isinstance(state.get("snapshots"), dict)
+        and isinstance(state.get("commits"), dict)
+        and all(commit_entry_valid(entry) for entry in state["commits"].values())
+        and not has_pending_capture(state)
+    )
+
+
+def release_idle_commit_gate(home, session, state):
+    if idle_commit_gate(state):
+        try:
+            with gate_lock(home, wait=0) as directory:
+                if (active_request(home) or {}).get("session") == session:
+                    release_gate(directory)
+        except (NativeError, OSError):
+            print("Obsidian idle Git capture gate could not be released.", file=sys.stderr)
+
+
+def retire_other_watcher_gate(home, session):
+    try:
+        owner = active_request(home)
+    except (NativeError, OSError):
+        return
+    if owner is None or owner["session"] == session:
+        return
+    try:
+        with state_lock(home, owner["session"], create=False, wait=0, allow_invalid=True) as (state, path):
+            if state is not None and not retire_watcher_snapshots(
+                home, owner["session"], state, path
+            ):
+                release_idle_commit_gate(home, owner["session"], state)
+    except (BlockingIOError, FileNotFoundError):
+        return
+    except (NativeError, OSError):
+        print("Obsidian legacy Git capture state could not be retired.", file=sys.stderr)
 
 
 def watch_git_history(home, session, state, path, profile, routes, *, verify_only=False):
@@ -3658,16 +3726,21 @@ def watch_git_history(home, session, state, path, profile, routes, *, verify_onl
         try:
             consumer = runpy.run_path(str(BUNDLE / "bin/obsidian-mcp-capture-commit"))
             metadata = consumer["run_producer"](BUNDLE, event, sys.executable)
-            state["commits"][digest(encode(event))] = dict(
+            capture_path = consumer["capture_target"](metadata, routes)
+        except Exception as error:
+            failure = type(error).__name__
+        else:
+            commits = dict(state["commits"])
+            commits[digest(encode(event))] = dict(
                 event=event,
                 metadata=metadata,
                 status="pending",
-                capture_path=consumer["capture_target"](metadata, routes),
+                capture_path=capture_path,
             )
-            state["git_watch"] = current
-            return record_watch_result(home, session, state, path)
-        except Exception as error:
-            failure = type(error).__name__
+            updated = dict(state, commits=commits, git_watch=current)
+            note = record_watch_result(home, session, updated, path)
+            state.update(updated)
+            return note
     fingerprint = digest(encode(["git-watch", before, current]))
     record_watch_miss(
         home,
@@ -4790,7 +4863,7 @@ def engine_hook(home, profile, event):
                     atomic_write(path, encode(state))
                 except WATCH_ERRORS:
                     watch_failed = True
-                    if state.get("snapshots") or state.get("stop_watched"):
+                    if state.get("snapshots"):
                         state.pop("stop_watched", None)
                         try:
                             atomic_write(path, encode(state))

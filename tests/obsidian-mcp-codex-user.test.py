@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import hashlib
 import json
+import os
 from pathlib import Path
 import runpy
 import shlex
@@ -148,7 +149,7 @@ class CodexUserCaptureTest(NativeCaptureFixture):
             self.assertIn("DRAIN_SESSION_LIMIT", prompt("capacity-full"))
             self.assertEqual(json.loads(legacy_path.read_bytes())["session_in_flight"], "writing")
 
-    def test_legacy_watcher_miss_cannot_block_a_new_note_write(self):
+    def seed_legacy_watcher_miss(self):
         old_state_path = self.start()
         old_state = json.loads(old_state_path.read_bytes())
         previous_position = old_state["git_watch"]
@@ -169,7 +170,10 @@ class CodexUserCaptureTest(NativeCaptureFixture):
             json.dumps(dict(schemaVersion=1, session=old_state_path.stem, reason="commit_capture", since=0))
         )
         active.chmod(0o600)
+        return old_state_path, active, snapshot_key
 
+    def test_legacy_watcher_miss_cannot_block_a_new_note_write(self):
+        old_state_path, active, snapshot_key = self.seed_legacy_watcher_miss()
         native = self.load_native()
         home, profile = native.load_profile(self.home)
         new_session = "fresh"
@@ -186,6 +190,38 @@ class CodexUserCaptureTest(NativeCaptureFixture):
         record = json.loads(line)
         self.assertEqual(record["snapshot"], snapshot_key)
         self.assertEqual(record["status"], "not_captured")
+
+    def test_unavailable_miss_journal_cannot_block_keeper_write(self):
+        old_state_path, active, _ = self.seed_legacy_watcher_miss()
+        journal = old_state_path.parent.parent / "watch-resolutions.jsonl"
+        os.mkfifo(journal, mode=0o600)
+        self.save(old_state_path)
+        self.assertEqual(json.loads(old_state_path.read_bytes())["disposition"], "saved")
+        self.assertFalse(active.exists())
+
+    def test_legacy_watcher_miss_cannot_block_keeper_write_after_worktree_switch(self):
+        self.git("commit", "--allow-empty", "-m", "base")
+        old_state_path, active, _ = self.seed_legacy_watcher_miss()
+        sibling = self.directory / "sibling"
+        self.git("worktree", "add", "--detach", str(sibling))
+        binding_path = self.home / "bindings" / old_state_path.name
+        binding = json.loads(binding_path.read_bytes())
+        binding["paused"] = True
+        binding_path.write_text(json.dumps(binding))
+
+        save_event = dict(
+            cwd=str(sibling),
+            tool_name="mcp__obsidian_write__obsidian_keeper_save",
+            tool_use_id="after-worktree-switch",
+            tool_input=self.session_arguments(old_state_path),
+        )
+        receipt = self.receipt(old_state_path)
+        self.assertEqual(self.hook("PreToolUse", **save_event), {})
+        self.hook("PostToolUse", **save_event, tool_response={"structuredContent": receipt})
+        [rebound] = self.state_paths()
+        self.assertNotEqual(rebound, old_state_path)
+        self.assertEqual(json.loads(rebound.read_bytes())["disposition"], "saved")
+        self.assertFalse(active.exists())
 
     def test_idle_codex_record_with_invalid_evidence_still_counts(self):
         path = self.start()

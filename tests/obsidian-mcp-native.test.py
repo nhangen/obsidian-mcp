@@ -9619,6 +9619,25 @@ class CaptureShellParserTest(NativeCaptureFixture):
             [p["event"]["commit"] for p in state["commits"].values()], [self.head()]
         )
 
+    def test_watcher_pending_write_failure_does_not_record_a_miss(self):
+        self.configure()
+        self.empty_commit("base")
+        self.hook("UserPromptSubmit", prompt="work")
+        self.empty_commit("proven commit")
+
+        native = self.load_native()
+        home, profile = native.load_profile(self.home)
+        with mock.patch.object(native, "atomic_write", side_effect=OSError("fixture write failure")):
+            output = native.hook(home, profile, self.event("Stop", stop_hook_active=True))
+
+        self.assertIn("history check unavailable", output["systemMessage"])
+        self.assertEqual(self.watched_state()["commits"], {})
+        self.assertFalse((self.home / "watch-resolutions.jsonl").exists())
+        self.hook("Stop", stop_hook_active=True)
+        [pending] = self.watched_state()["commits"].values()
+        self.assertEqual(pending["event"]["commit"], self.head())
+        self.assertTrue((self.home / "capture-state/active.json").exists())
+
     def test_reflog_watch_does_not_recapture_a_wrapped_commit(self):
         self.configure()
         self.empty_commit("base")
@@ -10309,20 +10328,18 @@ raise SystemExit(namespace['main']())
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout or "{}")
 
-    def test_stop_watch_write_failure_still_reports_unavailable(self):
+    def test_watcher_journal_failure_does_not_block_stop_or_retain_snapshot(self):
         self.stop_watched_then_two_commits()
         result = self.stop_with_failing_writes(99, stop_hook_active=True)
-        self.assertIn("history check unavailable", result["systemMessage"])
-
-    def test_stop_watch_transient_write_failure_clears_stop_watched(self):
-        self.stop_watched_then_two_commits()
-        result = self.stop_with_failing_writes(1, stop_hook_active=True)
-        self.assertIn("history check unavailable", result["systemMessage"])
-        self.assertNotIn("stop_watched", self.watched_state())
-        self.hook("Stop", stop_hook_active=False)
-        self.assertTrue(self.watched_state()["stop_watched"])
-        [line] = (self.home / "watch-resolutions.jsonl").read_text().splitlines()
-        self.assertEqual(json.loads(line)["status"], "not_captured")
+        self.assertEqual(result, {})
+        state = self.watched_state()
+        self.assertTrue(state["stop_watched"])
+        self.assertEqual(state["snapshots"], {})
+        self.watched_bash("make more", lambda: self.empty_commit("three"))
+        self.assertEqual(
+            [entry["event"]["commit"] for entry in self.watched_state()["commits"].values()],
+            [self.head()],
+        )
 
 
 class OutsideCommitTest(NativeCaptureFixture):

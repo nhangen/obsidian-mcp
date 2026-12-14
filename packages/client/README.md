@@ -802,8 +802,8 @@ Stop:
 - When Git history cannot identify a single new commit at HEAD, the watcher
   records `not_captured` in `watch-resolutions.jsonl` and continues from the
   new position. These misses leave subsequent capture and session enrollment
-  available. Existing watcher snapshots move to the same journal as the
-  client encounters them.
+  available. Existing watcher snapshots clear from the workspace as capture
+  resumes there. The journal is best effort.
 
 The watch has these limits:
 
