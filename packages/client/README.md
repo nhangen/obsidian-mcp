@@ -803,7 +803,11 @@ Stop:
   records `not_captured` in `watch-resolutions.jsonl` and continues from the
   new position. These misses leave subsequent capture and session enrollment
   available. Existing watcher snapshots clear from the workspace as capture
-  resumes there. The journal is best effort.
+  resumes there. The journal is best effort. The session state also keeps the
+  most recent 16 misses under `watch_misses`, marking each with whether the
+  journal write succeeded, so a miss survives a failed journal write and still
+  counts as commit evidence for backfill. A miss found when the turn stops
+  appears as a system message.
 
 The watch has these limits:
 

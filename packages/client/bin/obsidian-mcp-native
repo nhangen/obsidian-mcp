@@ -60,6 +60,7 @@ REFLOG_WINDOW = 65536
 WATCH_UNAVAILABLE = (
     "Obsidian commit history check unavailable; commits may be uncaptured."
 )
+WATCH_MISSED = "Obsidian commit capture missed: "
 NON_COMMIT_REFLOG = (
     b"am",
     b"bisect",
@@ -3582,20 +3583,29 @@ def append_watch_resolution(home, record):
         os.fsync(stream.fileno())
 
 
-def record_watch_miss(home, fingerprint, before, observed_head):
+def record_watch_miss(home, state, fingerprint, before, observed_head):
+    record = dict(
+        snapshot=fingerprint,
+        before=before,
+        observed_head=observed_head,
+        source="watcher",
+        status="not_captured",
+    )
     try:
-        append_watch_resolution(
-            home,
-            dict(
-                snapshot=fingerprint,
-                before=before,
-                observed_head=observed_head,
-                verification="watcher-could-not-verify",
-                status="not_captured",
-            ),
+        append_watch_resolution(home, record)
+        record["journaled"] = True
+    except (NativeError, OSError) as error:
+        record["journaled"] = False
+        print(
+            f"Obsidian commit capture miss journal unavailable ({fingerprint}): "
+            f"{type(error).__name__}",
+            file=sys.stderr,
         )
-    except (NativeError, OSError):
-        print("Obsidian Git capture miss journal unavailable.", file=sys.stderr)
+    misses = state.get("watch_misses")
+    if not isinstance(misses, list):
+        misses = state["watch_misses"] = []
+    misses.append(record)
+    del misses[:-MAX_PENDING]
 
 
 def watcher_snapshots(state):
@@ -3620,7 +3630,7 @@ def retire_watcher_snapshots(home, session, state, path):
         return False
     observed_head = (state.get("git_watch") or {}).get("head") or None
     for key, snapshot in missed.items():
-        record_watch_miss(home, key, snapshot, observed_head)
+        record_watch_miss(home, state, key, snapshot, observed_head)
         del state["snapshots"][key]
     atomic_write(path, encode(state))
     release_idle_commit_gate(home, session, state)
@@ -3643,14 +3653,22 @@ def release_idle_commit_gate(home, session, state):
             with gate_lock(home, wait=0) as directory:
                 if (active_request(home) or {}).get("session") == session:
                     release_gate(directory)
-        except (NativeError, OSError):
-            print("Obsidian idle Git capture gate could not be released.", file=sys.stderr)
+        except (NativeError, OSError) as error:
+            print(
+                f"Obsidian idle commit capture gate could not be released ({session}): "
+                f"{type(error).__name__}",
+                file=sys.stderr,
+            )
 
 
 def retire_other_watcher_gate(home, session):
     try:
         owner = active_request(home)
-    except (NativeError, OSError):
+    except (NativeError, OSError) as error:
+        print(
+            f"Obsidian commit capture gate could not be read: {type(error).__name__}",
+            file=sys.stderr,
+        )
         return
     if owner is None or owner["session"] == session:
         return
@@ -3662,8 +3680,12 @@ def retire_other_watcher_gate(home, session):
                 release_idle_commit_gate(home, owner["session"], state)
     except (BlockingIOError, FileNotFoundError):
         return
-    except (NativeError, OSError):
-        print("Obsidian legacy Git capture state could not be retired.", file=sys.stderr)
+    except (NativeError, OSError) as error:
+        print(
+            f"Obsidian legacy commit capture state could not be retired "
+            f"({owner['session']}): {type(error).__name__}",
+            file=sys.stderr,
+        )
 
 
 def watch_git_history(home, session, state, path, profile, routes, *, verify_only=False):
@@ -3744,6 +3766,7 @@ def watch_git_history(home, session, state, path, profile, routes, *, verify_onl
     fingerprint = digest(encode(["git-watch", before, current]))
     record_watch_miss(
         home,
+        state,
         fingerprint,
         dict(
             call="",
@@ -3759,7 +3782,7 @@ def watch_git_history(home, session, state, path, profile, routes, *, verify_onl
     )
     state["git_watch"] = current
     atomic_write(path, encode(state))
-    return "Obsidian commit capture missed: " + failure
+    return WATCH_MISSED + failure
 
 
 def session_plan(profile, session, turn, *, date=None):
@@ -4848,6 +4871,7 @@ def engine_hook(home, profile, event):
             raise NativeError("PROMPT_EVENT_REQUIRED")
         if name == "Stop":
             watch_failed = False
+            missed_note = None
             reconcile_in_flight_session(state, profile)
             if state.get("session_in_flight"):
                 state["session_in_flight"] = False
@@ -4855,7 +4879,9 @@ def engine_hook(home, profile, event):
                 atomic_write(path, encode(state))
             if mode == "git":
                 try:
-                    watch_git_history(home, session, state, path, profile, routes)
+                    watched = watch_git_history(home, session, state, path, profile, routes)
+                    if watched and watched.startswith(WATCH_MISSED):
+                        missed_note = watched
                     if not state["snapshots"]:
                         state["stop_watched"] = True
                     else:
@@ -4870,10 +4896,15 @@ def engine_hook(home, profile, event):
                         except WATCH_ERRORS:
                             pass
             guidance = capture_guidance(home, state, profile["host"], routes)
+            notices = [
+                note
+                for note in (WATCH_UNAVAILABLE if watch_failed else None, missed_note)
+                if note
+            ]
             if not guidance:
-                return dict(systemMessage=WATCH_UNAVAILABLE) if watch_failed else {}
-            if watch_failed:
-                guidance += "\n" + WATCH_UNAVAILABLE
+                return dict(systemMessage="\n".join(notices)) if notices else {}
+            if notices:
+                guidance += "\n" + "\n".join(notices)
             if event.get("stop_hook_active") is not False or state.get(
                 "continuation_requested"
             ):
@@ -5933,6 +5964,7 @@ def has_commit_or_snapshot_evidence(state):
             "outside_commits",
             "snapshots",
             "watch_resolutions",
+            "watch_misses",
             "snapshot_resolutions",
         )
     )

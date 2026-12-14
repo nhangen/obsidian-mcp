@@ -190,14 +190,23 @@ class CodexUserCaptureTest(NativeCaptureFixture):
         record = json.loads(line)
         self.assertEqual(record["snapshot"], snapshot_key)
         self.assertEqual(record["status"], "not_captured")
+        [kept] = json.loads(old_state_path.read_bytes())["watch_misses"]
+        self.assertEqual(kept["snapshot"], snapshot_key)
+        self.assertTrue(kept["journaled"])
 
     def test_unavailable_miss_journal_cannot_block_keeper_write(self):
-        old_state_path, active, _ = self.seed_legacy_watcher_miss()
+        old_state_path, active, snapshot_key = self.seed_legacy_watcher_miss()
         journal = old_state_path.parent.parent / "watch-resolutions.jsonl"
         os.mkfifo(journal, mode=0o600)
         self.save(old_state_path)
-        self.assertEqual(json.loads(old_state_path.read_bytes())["disposition"], "saved")
+        state = json.loads(old_state_path.read_bytes())
+        self.assertEqual(state["disposition"], "saved")
         self.assertFalse(active.exists())
+        self.assertEqual(state["snapshots"], {})
+        [kept] = state["watch_misses"]
+        self.assertEqual(kept["snapshot"], snapshot_key)
+        self.assertFalse(kept["journaled"])
+        self.assertTrue(self.load_native().has_commit_or_snapshot_evidence(state))
 
     def test_legacy_watcher_miss_cannot_block_keeper_write_after_worktree_switch(self):
         self.git("commit", "--allow-empty", "-m", "base")
