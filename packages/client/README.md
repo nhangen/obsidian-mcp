@@ -806,8 +806,8 @@ Stop:
   resumes there. The journal is best effort. The session state also keeps the
   most recent 16 misses under `watch_misses`, marking each with whether the
   journal write succeeded, so a miss survives a failed journal write and still
-  counts as commit evidence for backfill. A miss found when the turn stops
-  appears as a system message.
+  counts as commit evidence for backfill. A miss found after a tool call or
+  when the turn stops appears as a message.
 
 The watch has these limits:
 

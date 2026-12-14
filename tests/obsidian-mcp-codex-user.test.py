@@ -233,6 +233,16 @@ class CodexUserCaptureTest(NativeCaptureFixture):
         self.assertFalse(active.exists())
         self.assertFalse(json.loads(binding_path.read_bytes())["paused"])
 
+    def test_watch_misses_keep_only_the_newest_entries(self):
+        native = self.load_native()
+        state = {"watch_misses": "corrupt"}
+        keys = [f"{index:064x}" for index in range(native.MAX_PENDING + 1)]
+        with mock.patch.object(native, "append_watch_resolution"):
+            for key in keys:
+                native.record_watch_miss(self.home, state, key, {}, None)
+        self.assertEqual([miss["snapshot"] for miss in state["watch_misses"]], keys[1:])
+        self.assertTrue(all(miss["journaled"] for miss in state["watch_misses"]))
+
     def gates(self):
         return {
             path: json.loads(path.read_bytes())["session"]
