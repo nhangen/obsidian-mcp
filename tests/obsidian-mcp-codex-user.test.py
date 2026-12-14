@@ -148,6 +148,45 @@ class CodexUserCaptureTest(NativeCaptureFixture):
             self.assertIn("DRAIN_SESSION_LIMIT", prompt("capacity-full"))
             self.assertEqual(json.loads(legacy_path.read_bytes())["session_in_flight"], "writing")
 
+    def test_legacy_watcher_miss_cannot_block_a_new_note_write(self):
+        old_state_path = self.start()
+        old_state = json.loads(old_state_path.read_bytes())
+        previous_position = old_state["git_watch"]
+        snapshot_key = "a" * 64
+        old_state["snapshots"][snapshot_key] = dict(
+            call="",
+            command="",
+            wrapped="",
+            head=previous_position["head"],
+            log=previous_position["log"],
+            execution_started=True,
+            exit_code=0,
+            capture_error="COMMIT_AMBIGUOUS",
+        )
+        old_state_path.write_text(json.dumps(old_state))
+        active = old_state_path.with_name("active.json")
+        active.write_text(
+            json.dumps(dict(schemaVersion=1, session=old_state_path.stem, reason="commit_capture", since=0))
+        )
+        active.chmod(0o600)
+
+        native = self.load_native()
+        home, profile = native.load_profile(self.home)
+        new_session = "fresh"
+        with mock.patch.object(native, "MAX_DRAIN_SESSIONS", 1):
+            event = self.event("UserPromptSubmit", prompt="Save fresh work", session_id=new_session)
+            self.assertIn("obsidian_keeper_save", json.dumps(native.hook(home, profile, event)))
+
+        child = old_state_path.parent.parent
+        fresh_path = old_state_path.with_name(self.session_key(new_session) + ".json")
+        self.save(fresh_path, session_id=new_session)
+        self.assertEqual(json.loads(fresh_path.read_bytes())["disposition"], "saved")
+        self.assertFalse(active.exists())
+        [line] = (child / "watch-resolutions.jsonl").read_text().splitlines()
+        record = json.loads(line)
+        self.assertEqual(record["snapshot"], snapshot_key)
+        self.assertEqual(record["status"], "not_captured")
+
     def test_idle_codex_record_with_invalid_evidence_still_counts(self):
         path = self.start()
         state = json.loads(path.read_bytes())

@@ -1228,7 +1228,9 @@ def retire_terminal_sessions(home, profile):
             active += 1
             continue
         try:
-            with state_lock(child, entry.stem, wait=0) as (state, _):
+            with state_lock(child, entry.stem, wait=0) as (state, path):
+                if state is not None:
+                    retire_watcher_snapshots(child, entry.stem, state, path)
                 if (active_request(child) or {}).get("session") == entry.stem:
                     active += 1
                     continue
@@ -2576,12 +2578,16 @@ def user_hook(home, profile, event):
                 atomic_write(path, encode(record))
             child, descriptor = bound_child(home, profile, record)
             with state_lock(child, session) as (child_state, child_state_path):
-                if child_state is not None and child_state.get("session_in_flight"):
-                    if reconcile_in_flight_session(child_state, descriptor):
+                if child_state is not None:
+                    retired = retire_watcher_snapshots(child, session, child_state, child_state_path)
+                    reconciled = child_state.get("session_in_flight") and reconcile_in_flight_session(
+                        child_state, descriptor
+                    )
+                    if reconciled:
                         atomic_write(child_state_path, encode(child_state))
-                        if record["paused"] and not drain_reasons(child_state):
-                            record["paused"] = False
-                            atomic_write(path, encode(record))
+                    if (retired or reconciled) and record["paused"] and not drain_reasons(child_state):
+                        record["paused"] = False
+                        atomic_write(path, encode(record))
             if any(
                 p.name.startswith(".capture-")
                 for p in streamed_entries(checked_state_directory(child))
@@ -3541,13 +3547,64 @@ def accounted_commits(state):
     return commits
 
 
+def append_watch_resolution(home, record):
+    descriptor = os.open(
+        home / "watch-resolutions.jsonl",
+        os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW,
+        0o600,
+    )
+    with os.fdopen(descriptor, "ab") as stream:
+        stream.write(encode(record) + b"\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def record_watch_miss(home, fingerprint, before, observed_head):
+    append_watch_resolution(
+        home,
+        dict(
+            snapshot=fingerprint,
+            before=before,
+            observed_head=observed_head,
+            verification="watcher-could-not-verify",
+            status="not_captured",
+        ),
+    )
+
+
+def retire_watcher_snapshots(home, session, state, path):
+    snapshots = state.get("snapshots")
+    if not isinstance(snapshots, dict):
+        return False
+    missed = [
+        (key, snapshot)
+        for key, snapshot in snapshots.items()
+        if isinstance(snapshot, dict)
+        and all(snapshot.get(field) == "" for field in ("call", "command", "wrapped"))
+        and snapshot.get("execution_started") is True
+        and snapshot.get("exit_code") == 0
+        and isinstance(snapshot.get("capture_error"), str)
+        and snapshot["capture_error"]
+    ]
+    if not missed:
+        return False
+    observed_head = (state.get("git_watch") or {}).get("head") or None
+    for key, snapshot in missed:
+        record_watch_miss(home, key, snapshot, observed_head)
+        del snapshots[key]
+    if not has_pending_capture(state):
+        claim_gate(home, session, state)
+    atomic_write(path, encode(state))
+    return True
+
+
 def watch_git_history(home, session, state, path, profile, routes, *, verify_only=False):
     """Capture project commits from HEAD reflog movement, however they ran.
 
     A static parser cannot see commits inside scripts, eval, or interpreters,
     so the reflog is the evidence. One unaccounted commit at HEAD becomes a
-    pending capture. Commit movement that cannot be proven retains an
-    unresolved snapshot, which stops further commits until it is inspected.
+    pending capture. Commit movement that cannot be proven is recorded as
+    missed so it does not interfere with later capture.
     Returns a note when capture state changed, otherwise None.
     """
     if state["snapshots"]:
@@ -3585,8 +3642,8 @@ def watch_git_history(home, session, state, path, profile, routes, *, verify_onl
         if unproven or fresh:
             raise NativeError("SOURCE_HISTORY_UNRESOLVED")
         return None
-    state["git_watch"] = current
     if not unproven and not fresh:
+        state["git_watch"] = current
         atomic_write(path, encode(state))
         return None
     failure = "COMMIT_AMBIGUOUS"
@@ -3607,21 +3664,29 @@ def watch_git_history(home, session, state, path, profile, routes, *, verify_onl
                 status="pending",
                 capture_path=consumer["capture_target"](metadata, routes),
             )
+            state["git_watch"] = current
             return record_watch_result(home, session, state, path)
         except Exception as error:
             failure = type(error).__name__
     fingerprint = digest(encode(["git-watch", before, current]))
-    state["snapshots"][fingerprint] = dict(
-        call="",
-        command="",
-        wrapped="",
-        head=before["head"],
-        log=before["log"],
-        execution_started=True,
-        exit_code=0,
-        capture_error=failure,
+    record_watch_miss(
+        home,
+        fingerprint,
+        dict(
+            call="",
+            command="",
+            wrapped="",
+            head=before["head"],
+            log=before["log"],
+            execution_started=True,
+            exit_code=0,
+            capture_error=failure,
+        ),
+        current["head"] or None,
     )
-    return record_watch_result(home, session, state, path)
+    state["git_watch"] = current
+    atomic_write(path, encode(state))
+    return "Obsidian commit capture missed: " + failure
 
 
 def session_plan(profile, session, turn, *, date=None):
@@ -4588,6 +4653,7 @@ def engine_hook(home, profile, event):
         raise NativeError("PROJECT_MISMATCH")
     with state_lock(home, session) as (state, path):
         if state is not None:
+            retire_watcher_snapshots(home, session, state, path)
             if reconcile_in_flight_session(state, profile):
                 atomic_write(path, encode(state))
         if attached_profile(profile):
@@ -4724,7 +4790,7 @@ def engine_hook(home, profile, event):
                     atomic_write(path, encode(state))
                 except WATCH_ERRORS:
                     watch_failed = True
-                    if state.get("snapshots"):
+                    if state.get("snapshots") or state.get("stop_watched"):
                         state.pop("stop_watched", None)
                         try:
                             atomic_write(path, encode(state))
@@ -6769,13 +6835,7 @@ def dispatch_command(args, extra, locks):
                     )
                 )
                 if history is state.get("watch_resolutions"):
-                    descriptor = os.open(
-                        home / "watch-resolutions.jsonl",
-                        os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW,
-                        0o600,
-                    )
-                    with os.fdopen(descriptor, "wb") as stream:
-                        stream.write(encode(history[-1]) + b"\n")
+                    append_watch_resolution(home, history[-1])
                 atomic_write(path, encode(state))
                 note = settle_gate(home, args.session, state)
             result = {"status": "not_captured", "snapshot": args.snapshot}
