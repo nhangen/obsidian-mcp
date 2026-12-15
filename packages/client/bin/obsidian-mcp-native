@@ -2274,6 +2274,33 @@ def capture_identity_valid(profile, turn, transcript):
     return transcript is None
 
 
+def valid_transcript_rebind_history(value):
+    if not isinstance(value, list) or not 1 <= len(value) <= MAX_PENDING:
+        return False
+    for entry in value:
+        if (
+            not isinstance(entry, dict)
+            or set(entry) != {"from_digest", "to_digest", "source", "timestamp"}
+            or entry["source"] not in ("remote-control-auto", "cli-rebind")
+            or not isinstance(entry["to_digest"], str)
+            or not HEX.fullmatch(entry["to_digest"])
+        ):
+            return False
+        previous = entry["from_digest"]
+        if previous is None:
+            if entry["source"] != "cli-rebind":
+                return False
+        elif not isinstance(previous, str) or not HEX.fullmatch(previous):
+            return False
+        try:
+            timestamp = datetime.datetime.fromisoformat(entry["timestamp"])
+            if timestamp.utcoffset() != datetime.timedelta(0):
+                return False
+        except (TypeError, ValueError):
+            return False
+    return True
+
+
 def validate_initial_state(profile, session, state):
     if not isinstance(state, dict) or not isinstance(state.get("session_save"), dict):
         raise NativeError("ENROLLMENT_PUBLICATION_INVALID")
@@ -2294,6 +2321,11 @@ def validate_initial_state(profile, session, state):
             )
         ):
             raise NativeError("ENROLLMENT_PUBLICATION_INVALID")
+    if "transcript_rebinds" in state and (
+        profile["host"] != "claude-plugin"
+        or not valid_transcript_rebind_history(state["transcript_rebinds"])
+    ):
+        raise NativeError("ENROLLMENT_PUBLICATION_INVALID")
     if (
         not capture_identity_valid(profile, turn, transcript)
         or not isinstance(date, str)
@@ -2301,7 +2333,7 @@ def validate_initial_state(profile, session, state):
         or {
             key: value
             for key, value in state.items()
-            if key not in ("git_watch", "outside_commits")
+            if key not in ("git_watch", "outside_commits", "transcript_rebinds")
         }
         != initial_session_state(profile, session, turn, transcript, date=date)
     ):
@@ -4466,48 +4498,40 @@ def capture_guidance(
 
 
 def transcript_path(event):
-    """Extract and validate transcript path, returning the resolved Path."""
     value = event.get("transcript_path")
     if not isinstance(value, str) or not value or len(value.encode()) > 4096:
         raise NativeError("TRANSCRIPT_PATH_INVALID")
     path = Path(value).expanduser()
     if not path.is_absolute() or path.is_symlink():
         raise NativeError("TRANSCRIPT_PATH_INVALID")
-    return path.resolve()
+    return path
 
 
-def remote_control_counterpart(path):
-    """Compute the counterpart transcript path for remote-control moves.
-
-    Given a path like `.../session-id/remote-control/session-id.jsonl`,
-    returns `.../session-id/session-id.jsonl`.
-
-    Given a path like `.../session-id/session-id.jsonl`,
-    returns `.../session-id/remote-control/session-id.jsonl`.
-
-    Returns None if the path doesn't fit either pattern.
-    """
-    if path.suffix != ".jsonl":
+def remote_control_counterpart(path, session_id):
+    if path.suffix != ".jsonl" or path.stem != session_id:
         return None
     parent = path.parent
-    # Pattern 1: In remote-control directory
-    # e.g., /base/session-id/remote-control/session-id.jsonl
     if parent.name == "remote-control":
-        # The counterpart is the parent directory containing "remote-control"
-        return parent.parent / path.name
-    # Pattern 2: Not in remote-control directory
-    # e.g., /base/session-id/session-id.jsonl
-    # The counterpart would be /base/session-id/remote-control/session-id.jsonl
-    return parent / "remote-control" / path.name
+        if parent.parent.name != session_id:
+            return None
+        return parent.parent.parent / path.name
+    return parent / session_id / "remote-control" / path.name
+
+
+def record_transcript_rebind(state, identity, source):
+    entry = dict(
+        from_digest=state.get("claude_transcript"),
+        to_digest=identity,
+        source=source,
+        timestamp=datetime.datetime.now(datetime.UTC).isoformat(),
+    )
+    state["claude_transcript"] = identity
+    history = [*state.get("transcript_rebinds", ()), entry]
+    state["transcript_rebinds"] = history[-MAX_PENDING:]
 
 
 def claude_transcript(event, *, watermark=False):
-    value = event.get("transcript_path")
-    if not isinstance(value, str) or not value or len(value.encode()) > 4096:
-        raise NativeError("TRANSCRIPT_PATH_INVALID")
-    path = Path(value).expanduser()
-    if not path.is_absolute() or path.is_symlink():
-        raise NativeError("TRANSCRIPT_PATH_INVALID")
+    path = transcript_path(event)
     identity = digest(str(path.resolve()).encode())
     if not watermark:
         return identity
@@ -4544,40 +4568,21 @@ def normalize_claude(event, state):
         raise NativeError("SUBAGENT_CAPTURE_UNSUPPORTED")
     if state:
         drain_reasons(state)
-    identity = claude_transcript(event)
+    resolved_path = transcript_path(event).resolve()
+    identity = digest(str(resolved_path).encode())
     if state and state.get("claude_transcript") != identity:
-        # Check for remote-control counterpart rebind
-        resolved_path = transcript_path(event)
-        counterpart = remote_control_counterpart(resolved_path)
-        rebind_matched = False
-        if counterpart is not None:
-            counterpart_digest = digest(str(counterpart).encode())
-            if state.get("claude_transcript") == counterpart_digest:
-                # Valid remote-control rebind: update state with audit trail
-                previous = state.get("claude_transcript")
-                state["claude_transcript"] = identity
-                audit = state.setdefault("transcript_rebinds", [])
-                audit.append(
-                    dict(
-                        from_digest=previous,
-                        to_digest=identity,
-                        source="remote-control-auto",
-                        timestamp=datetime.datetime.now(datetime.UTC).isoformat() + "Z",
-                    )
-                )
-                # Cap at MAX_PENDING, drop oldest
-                if len(audit) > MAX_PENDING:
-                    state["transcript_rebinds"] = audit[-MAX_PENDING:]
-                rebind_matched = True
-        # If no remote-control rebind matched, check for outage resolution or raise
-        if not rebind_matched:
-            if not (has_outage_resolution(state) and state.get("claude_transcript") is None):
-                raise NativeError(
-                    "TRANSCRIPT_IDENTITY_CHANGED: transcript path changed without a valid remote-control counterpart match. "
-                    "If this is an expected move, inspect the new transcript and run: "
-                    "rebind-transcript --home <profile> --session <session-id> --path <new-transcript-path> --verification transcript-move-inspected"
-                )
+        previous = state.get("claude_transcript")
+        counterpart = remote_control_counterpart(resolved_path, event["session_id"])
+        if counterpart is not None and previous == digest(str(counterpart).encode()):
+            record_transcript_rebind(state, identity, "remote-control-auto")
+        elif previous is None and has_outage_resolution(state):
             state["claude_transcript"] = identity
+        else:
+            raise NativeError(
+                "TRANSCRIPT_IDENTITY_CHANGED: transcript path changed without a valid remote-control counterpart match. "
+                "If this is an expected move, inspect the new transcript and run: "
+                "rebind-transcript --home <profile> --session <session-id> --path <new-transcript-path> --verification transcript-move-inspected"
+            )
     normalized = dict(event)
     if name == "UserPromptSubmit":
         prompt = event.get("prompt")
@@ -4825,10 +4830,13 @@ def engine_hook(home, profile, event):
                     name,
                     "Obsidian capture awaits UserPromptSubmit; no turn inferred on startup or resume.",
                 )
+            previous_history = state.get("transcript_rebinds") if state else None
             event = normalize_host_event(profile, event, state)
             name = event["hook_event_name"]
-            # Persist state if rebind occurred
-            if state is not None and "transcript_rebinds" in state:
+            if (
+                state is not None
+                and state.get("transcript_rebinds") is not previous_history
+            ):
                 atomic_write(path, encode(state))
             if name == "StopFailure":
                 return {}
@@ -4897,6 +4905,7 @@ def engine_hook(home, profile, event):
                     for key, entry in outside_entries(state or {}).items()
                     if outside_open(entry)
                 }
+                transcript_rebinds = state.get("transcript_rebinds") if state else None
                 state = initial_session_state(
                     profile,
                     session,
@@ -4909,6 +4918,8 @@ def engine_hook(home, profile, event):
                 )
                 if carried:
                     state["outside_commits"] = carried
+                if transcript_rebinds:
+                    state["transcript_rebinds"] = transcript_rebinds
                 if mode == "git":
                     try:
                         state["git_watch"] = git_position(Path(profile["project"]))

@@ -233,15 +233,14 @@ default until the live canary and writer-ownership migration complete.
 
 ### Remote-control transcript rebind
 
-When a container restarts and the session transcript path changes from a main
-location to `remote-control/` (or vice versa), the native capture hook
-automatically detects and rebinds to the counterpart path if it matches the
-existing transcript identity digest. This preserves capture state across the move
-without requiring operator intervention.
+After a container restart, the native capture hook automatically accepts a move
+between `<project>/<session>.jsonl` and
+`<project>/<session>/remote-control/<session>.jsonl` when the previous path
+matches the stored transcript identity for that session.
 
-The automatic rebind records an audit trail under `transcript_rebinds` in session
-state, capped at 16 entries. Each entry includes the source path, target path,
-from-digest, and UTC timestamp.
+Session state retains the last 16 entries in `transcript_rebinds` across turns.
+Each entry records the previous and new identity digests, the rebind source, and
+a UTC timestamp.
 
 If automatic rebind does not apply, use the CLI recovery command:
 
