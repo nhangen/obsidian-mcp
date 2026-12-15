@@ -4539,19 +4539,22 @@ def claude_transcript(event, *, watermark=False):
         descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
         return dict(identity=identity, offset=0, tail=digest(b""))
-    with os.fdopen(descriptor, "rb") as stream:
-        before = os.fstat(stream.fileno())
+    try:
+        before = os.fstat(descriptor)
         if (
             not stat.S_ISREG(before.st_mode)
             or before.st_uid != os.getuid()
             or before.st_nlink != 1
         ):
             raise NativeError("TRANSCRIPT_FILE_INVALID")
-        stream.seek(max(0, before.st_size - 65536))
-        tail = stream.read(65536)
-        after = os.fstat(stream.fileno())
+        with os.fdopen(descriptor, "rb", closefd=False) as stream:
+            stream.seek(max(0, before.st_size - 65536))
+            tail = stream.read(65536)
+        after = os.fstat(descriptor)
         if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
             raise NativeError("TRANSCRIPT_CHANGED_DURING_READ")
+    finally:
+        os.close(descriptor)
     return dict(
         identity=identity,
         file=digest(encode([before.st_dev, before.st_ino])),
@@ -4578,10 +4581,18 @@ def normalize_claude(event, state):
         elif previous is None and has_outage_resolution(state):
             state["claude_transcript"] = identity
         else:
+            command = shlex.join(
+                [
+                    state["python"],
+                    str(BUNDLE / "bin/obsidian-mcp-native"),
+                    "rebind-transcript",
+                ]
+            )
             raise NativeError(
-                "TRANSCRIPT_IDENTITY_CHANGED: transcript path changed without a valid remote-control counterpart match. "
-                "If this is an expected move, inspect the new transcript and run: "
-                "rebind-transcript --home <profile> --session <session-id> --path <new-transcript-path> --verification transcript-move-inspected"
+                "TRANSCRIPT_IDENTITY_CHANGED. To recover an expected move, inspect the "
+                f"new transcript and run {command} --home <profile-home> "
+                f"--session {state['session']} --path <new-transcript-path> "
+                "--verification transcript-move-inspected"
             )
     normalized = dict(event)
     if name == "UserPromptSubmit":
@@ -6971,38 +6982,25 @@ def dispatch_command(args, extra, locks):
                 else review_retry(home, profile, args)
             )
         elif args.operation == "rebind-transcript":
-            # Validate required arguments
             if not args.session or not args.path:
                 raise NativeError("REBIND_TRANSCRIPT_ARGUMENTS_REQUIRED")
             if args.verification != "transcript-move-inspected":
                 raise NativeError("REBIND_TRANSCRIPT_VERIFICATION_REQUIRED")
-            # Guard on claude-plugin host only
             if profile["host"] != "claude-plugin":
                 raise NativeError("REBIND_TRANSCRIPT_HOST_UNSUPPORTED")
-            # Validate the path via claude_transcript
-            event = {"transcript_path": args.path}
-            new_identity = claude_transcript(event)
-            # Update state with rebind
             with state_lock(home, args.session) as (state, path):
                 if state is None:
                     raise NativeError("SESSION_STATE_MISSING")
+                transcript = claude_transcript(
+                    {"transcript_path": args.path}, watermark=True
+                )
+                if "file" not in transcript:
+                    raise NativeError("TRANSCRIPT_FILE_INVALID")
+                new_identity = transcript["identity"]
                 previous = state.get("claude_transcript")
                 if previous == new_identity:
                     raise NativeError("REBIND_TRANSCRIPT_NO_CHANGE")
-                state["claude_transcript"] = new_identity
-                # Add audit entry
-                audit = state.setdefault("transcript_rebinds", [])
-                audit.append(
-                    dict(
-                        from_digest=previous,
-                        to_digest=new_identity,
-                        source="cli-rebind",
-                        timestamp=datetime.datetime.now(datetime.UTC).isoformat() + "Z",
-                    )
-                )
-                # Cap at MAX_PENDING, drop oldest
-                if len(audit) > MAX_PENDING:
-                    state["transcript_rebinds"] = audit[-MAX_PENDING:]
+                record_transcript_rebind(state, new_identity, "cli-rebind")
                 atomic_write(path, encode(state))
                 result = dict(
                     status="rebound",

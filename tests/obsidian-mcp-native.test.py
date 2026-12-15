@@ -4534,35 +4534,40 @@ print(json.dumps([module.hook(home, descriptor, e) for e in json.loads(events)])
         )
 
     def test_rebind_transcript_cli_success(self):
-        """Test successful rebind-transcript CLI command."""
         path = self.start()
-        self.hook("UserPromptSubmit", prompt="Initial work")
+        before = json.loads(path.read_bytes())
+        new_transcript = self.transcript.rename(self.directory / "new-transcript.jsonl")
+        advisory = self.hook(
+            "SessionStart", source="resume", transcript_path=str(new_transcript)
+        )
+        guidance = advisory["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("TRANSCRIPT_IDENTITY_CHANGED", guidance)
+        self.assertIn("rebind-transcript", guidance)
+        self.assertIn("--session " + path.stem, guidance)
 
-        # Create new transcript path
-        new_transcript = self.directory / "new-transcript.jsonl"
-        new_transcript.write_text('{"type":"user","uuid":"new"}\n')
-
-        # Get session key from state file name (hex digest)
-        session_key = path.stem
-
-        # Run rebind-transcript CLI
         result = self.cli(
             "rebind-transcript",
             "--home", str(self.home),
-            "--session", session_key,
+            "--session", path.stem,
             "--path", str(new_transcript),
-            "--verification", "transcript-move-inspected"
+            "--verification", "transcript-move-inspected",
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        output = json.loads(result.stdout)
-        self.assertEqual(output["status"], "rebound")
-        self.assertIn("previous_digest", output)
-        self.assertIn("new_digest", output)
-
-        # Verify state was updated
-        state_after = json.loads(path.read_text())
-        self.assertIn("transcript_rebinds", state_after)
-        self.assertEqual(state_after["transcript_rebinds"][0]["source"], "cli-rebind")
+        after = json.loads(path.read_bytes())
+        self.assertEqual(
+            json.loads(result.stdout),
+            dict(
+                status="rebound",
+                previous_digest=before["claude_transcript"],
+                new_digest=after["claude_transcript"],
+            ),
+        )
+        (entry,) = after["transcript_rebinds"]
+        self.assertEqual(entry["source"], "cli-rebind")
+        self.assertEqual(after["session_save"], before["session_save"])
+        self.transcript = new_transcript
+        self.save(path, bare=True)
+        self.assertEqual(json.loads(path.read_bytes())["disposition"], "saved")
 
     def test_rebind_transcript_cli_missing_verification(self):
         """Test rebind-transcript CLI rejects missing verification."""
@@ -4627,22 +4632,24 @@ print(json.dumps([module.hook(home, descriptor, e) for e in json.loads(events)])
         self.assertIn("SESSION_STATE_MISSING", result.stderr)
 
     def test_rebind_transcript_cli_invalid_path(self):
-        """Test rebind-transcript CLI rejects invalid transcript path."""
         path = self.start()
-        self.hook("UserPromptSubmit", prompt="Initial work")
-
-        session_key = path.stem
-
-        # Try with relative path (should be rejected)
-        result = self.cli(
-            "rebind-transcript",
-            "--home", str(self.home),
-            "--session", session_key,
-            "--path", "relative/path.jsonl",
-            "--verification", "transcript-move-inspected"
-        )
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("TRANSCRIPT_PATH_INVALID", result.stderr)
+        before = path.read_bytes()
+        for target, code in (
+            ("relative/path.jsonl", "TRANSCRIPT_PATH_INVALID"),
+            (self.directory / "missing.jsonl", "TRANSCRIPT_FILE_INVALID"),
+            (self.directory, "TRANSCRIPT_FILE_INVALID"),
+        ):
+            with self.subTest(target=target):
+                result = self.cli(
+                    "rebind-transcript",
+                    "--home", str(self.home),
+                    "--session", path.stem,
+                    "--path", str(target),
+                    "--verification", "transcript-move-inspected",
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(code, result.stderr)
+                self.assertEqual(path.read_bytes(), before)
 
     def test_rebind_transcript_cli_no_change(self):
         """Test rebind-transcript CLI rejects rebind to same transcript."""

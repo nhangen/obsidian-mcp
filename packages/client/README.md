@@ -247,16 +247,16 @@ If automatic rebind does not apply, use the CLI recovery command:
 ```sh
 <bundle>/bin/obsidian-mcp-native rebind-transcript \
   --home /absolute/profile-home \
-  --session <session-id> \
+  --session <capture-session-key> \
   --path /absolute/new/transcript/path.jsonl \
   --verification transcript-move-inspected
 ```
 
-The command requires `--verification transcript-move-inspected` to confirm the
-operator has manually inspected the transcript move. It validates that the new
-path exists, the session state exists, and the path differs from the current
-transcript. The state is updated with the new transcript identity and an audit
-entry is recorded. The operation is atomic and requires no host restart.
+Copy the capture session key from the hook advisory. After inspecting the move,
+pass `--verification transcript-move-inspected` and the absolute path of the
+new transcript. The command requires an existing user-owned regular file that
+differs in path from the current transcript. It updates the identity and audit
+in one state write. Capture can resume without a host restart.
 
 ## Native capture in an isolated Codex profile
 
