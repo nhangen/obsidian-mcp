@@ -231,6 +231,33 @@ for this migration. The default pin is `mcp-v0.2.5`, but
 `legacyHashInteroperability` remains `unproven` and capture remains disabled by
 default until the live canary and writer-ownership migration complete.
 
+### Remote-control transcript rebind
+
+After a container restart, the native capture hook automatically accepts a move
+between `<project>/<session>.jsonl` and
+`<project>/<session>/remote-control/<session>.jsonl` when the previous path
+matches the stored transcript identity for that session.
+
+Session state retains the last 16 entries in `transcript_rebinds` across turns.
+Each entry records the previous and new identity digests, the rebind source, and
+a UTC timestamp.
+
+If automatic rebind does not apply, use the CLI recovery command:
+
+```sh
+<bundle>/bin/obsidian-mcp-native rebind-transcript \
+  --home /absolute/profile-home \
+  --session <capture-session-key> \
+  --path /absolute/new/transcript/path.jsonl \
+  --verification transcript-move-inspected
+```
+
+Copy the capture session key from the hook advisory. After inspecting the move,
+pass `--verification transcript-move-inspected` and the absolute path of the
+new transcript. The command requires an existing user-owned regular file that
+differs in path from the current transcript. It updates the identity and audit
+in one state write. Capture can resume without a host restart.
+
 ## Native capture in an isolated Codex profile
 
 The bundle includes a first-host integration for Codex native hooks. It requires

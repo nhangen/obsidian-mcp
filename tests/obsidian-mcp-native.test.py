@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 from contextlib import contextmanager
 import fcntl
+import datetime
 import hashlib
 import io
 import json
@@ -4447,6 +4448,226 @@ print(json.dumps([module.hook(home, descriptor, e) for e in json.loads(events)])
         elapsed = time.monotonic() - start
         self.assertLess(elapsed, 1.0)
 
+    def remote_control_transcripts(self):
+        main = self.directory / "session-1.jsonl"
+        remote = self.directory / "session-1" / "remote-control" / main.name
+        remote.parent.mkdir(parents=True)
+        return main, remote
+
+    def resume_transcript(self, transcript):
+        self.transcript.rename(transcript)
+        self.transcript = transcript
+        output = self.hook("SessionStart", source="resume")
+        self.assertIn(
+            "persisted capture state retained",
+            output["hookSpecificOutput"]["additionalContext"],
+        )
+
+    def test_remote_control_forward_rebind(self):
+        main, remote = self.remote_control_transcripts()
+        self.transcript.rename(main)
+        self.transcript = main
+        path = self.start()
+        before = json.loads(path.read_bytes())
+
+        self.resume_transcript(remote)
+        after = json.loads(path.read_bytes())
+        self.assertEqual(after["session_save"], before["session_save"])
+        self.assertNotEqual(after["claude_transcript"], before["claude_transcript"])
+        (entry,) = after["transcript_rebinds"]
+        self.assertEqual(entry["source"], "remote-control-auto")
+        self.assertEqual(entry["from_digest"], before["claude_transcript"])
+        self.assertEqual(entry["to_digest"], after["claude_transcript"])
+        timestamp = datetime.datetime.fromisoformat(entry["timestamp"])
+        self.assertEqual(timestamp.utcoffset(), datetime.timedelta(0))
+
+        inode = path.stat().st_ino
+        self.hook("SessionStart", source="resume")
+        self.assertEqual(path.stat().st_ino, inode)
+        self.save(path, bare=True)
+        self.assertEqual(json.loads(path.read_bytes())["disposition"], "saved")
+        self.assertEqual(self.hook("Stop", stop_hook_active=False), {})
+
+    def test_remote_control_reverse_rebind(self):
+        main, remote = self.remote_control_transcripts()
+        self.transcript.rename(remote)
+        self.transcript = remote
+        path = self.start()
+        before = json.loads(path.read_bytes())
+
+        self.resume_transcript(main)
+        after = json.loads(path.read_bytes())
+        self.assertNotEqual(after["claude_transcript"], before["claude_transcript"])
+        (entry,) = after["transcript_rebinds"]
+        self.assertEqual(entry["from_digest"], before["claude_transcript"])
+        self.assertEqual(entry["to_digest"], after["claude_transcript"])
+
+    def test_remote_control_rebind_requires_the_hook_session_stem(self):
+        self.transcript = self.transcript.rename(self.directory / "other-session.jsonl")
+        path = self.start()
+        before = path.read_bytes()
+        remote = self.directory / "other-session" / "remote-control" / self.transcript.name
+        remote.parent.mkdir(parents=True)
+        self.transcript.rename(remote)
+
+        output = self.hook("SessionStart", source="resume", transcript_path=str(remote))
+        self.assertIn("TRANSCRIPT_IDENTITY_CHANGED", json.dumps(output))
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_remote_control_rebind_audit_cap(self):
+        main, remote = self.remote_control_transcripts()
+        self.transcript.rename(main)
+        self.transcript = main
+        path = self.start()
+        expected = []
+        for target in (remote, main) * 9:
+            previous = json.loads(path.read_bytes())["claude_transcript"]
+            self.resume_transcript(target)
+            current = json.loads(path.read_bytes())["claude_transcript"]
+            self.assertNotEqual(current, previous)
+            expected.append((previous, current))
+
+        entries = json.loads(path.read_bytes())["transcript_rebinds"]
+        self.assertEqual(
+            [(entry["from_digest"], entry["to_digest"]) for entry in entries],
+            expected[-16:],
+        )
+
+    def test_rebind_transcript_cli_success(self):
+        path = self.start()
+        before = json.loads(path.read_bytes())
+        new_transcript = self.transcript.rename(self.directory / "new-transcript.jsonl")
+        advisory = self.hook(
+            "SessionStart", source="resume", transcript_path=str(new_transcript)
+        )
+        guidance = advisory["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("TRANSCRIPT_IDENTITY_CHANGED", guidance)
+        self.assertIn("rebind-transcript", guidance)
+        self.assertIn("--session " + path.stem, guidance)
+
+        result = self.cli(
+            "rebind-transcript",
+            "--home", str(self.home),
+            "--session", path.stem,
+            "--path", str(new_transcript),
+            "--verification", "transcript-move-inspected",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        after = json.loads(path.read_bytes())
+        self.assertEqual(
+            json.loads(result.stdout),
+            dict(
+                status="rebound",
+                previous_digest=before["claude_transcript"],
+                new_digest=after["claude_transcript"],
+            ),
+        )
+        (entry,) = after["transcript_rebinds"]
+        self.assertEqual(entry["source"], "cli-rebind")
+        self.assertEqual(after["session_save"], before["session_save"])
+        self.transcript = new_transcript
+        self.save(path, bare=True)
+        self.assertEqual(json.loads(path.read_bytes())["disposition"], "saved")
+
+    def test_rebind_transcript_cli_missing_verification(self):
+        """Test rebind-transcript CLI rejects missing verification."""
+        path = self.start()
+        self.hook("UserPromptSubmit", prompt="Initial work")
+
+        new_transcript = self.directory / "new-transcript.jsonl"
+        new_transcript.write_text('{"type":"user","uuid":"new"}\n')
+
+        session_key = path.stem
+
+        # Run without verification
+        result = self.cli(
+            "rebind-transcript",
+            "--home", str(self.home),
+            "--session", session_key,
+            "--path", str(new_transcript),
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("REBIND_TRANSCRIPT_VERIFICATION_REQUIRED", result.stderr)
+
+    def test_rebind_transcript_cli_wrong_verification(self):
+        """Test rebind-transcript CLI rejects wrong verification type."""
+        path = self.start()
+        self.hook("UserPromptSubmit", prompt="Initial work")
+
+        new_transcript = self.directory / "new-transcript.jsonl"
+        new_transcript.write_text('{"type":"user","uuid":"new"}\n')
+
+        session_key = path.stem
+
+        # Run with wrong verification
+        result = self.cli(
+            "rebind-transcript",
+            "--home", str(self.home),
+            "--session", session_key,
+            "--path", str(new_transcript),
+            "--verification", "authoritative-path-inspected"
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("REBIND_TRANSCRIPT_VERIFICATION_REQUIRED", result.stderr)
+
+    def test_rebind_transcript_cli_missing_session_state(self):
+        """Test rebind-transcript CLI with non-existent session."""
+        self.start()
+
+        new_transcript = self.directory / "new-transcript.jsonl"
+        new_transcript.write_text('{"type":"user","uuid":"new"}\n')
+
+        # Use a valid hex key that doesn't exist
+        nonexistent = hashlib.sha256(b"nonexistent-session").hexdigest()
+
+        # Try to rebind non-existent session
+        result = self.cli(
+            "rebind-transcript",
+            "--home", str(self.home),
+            "--session", nonexistent,
+            "--path", str(new_transcript),
+            "--verification", "transcript-move-inspected"
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("SESSION_STATE_MISSING", result.stderr)
+
+    def test_rebind_transcript_cli_invalid_path(self):
+        path = self.start()
+        before = path.read_bytes()
+        for target, code in (
+            ("relative/path.jsonl", "TRANSCRIPT_PATH_INVALID"),
+            (self.directory / "missing.jsonl", "TRANSCRIPT_FILE_INVALID"),
+            (self.directory, "TRANSCRIPT_FILE_INVALID"),
+        ):
+            with self.subTest(target=target):
+                result = self.cli(
+                    "rebind-transcript",
+                    "--home", str(self.home),
+                    "--session", path.stem,
+                    "--path", str(target),
+                    "--verification", "transcript-move-inspected",
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(code, result.stderr)
+                self.assertEqual(path.read_bytes(), before)
+
+    def test_rebind_transcript_cli_no_change(self):
+        """Test rebind-transcript CLI rejects rebind to same transcript."""
+        path = self.start()
+        self.hook("UserPromptSubmit", prompt="Initial work")
+
+        session_key = path.stem
+
+        # Try to rebind to the same transcript
+        result = self.cli(
+            "rebind-transcript",
+            "--home", str(self.home),
+            "--session", session_key,
+            "--path", str(self.transcript),
+            "--verification", "transcript-move-inspected"
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("REBIND_TRANSCRIPT_NO_CHANGE", result.stderr)
 
 class DirectoryCaptureTest(NativeCaptureFixture):
     initialize_git = False
@@ -4856,6 +5077,36 @@ class UserCaptureTest(NativeCaptureFixture):
     event = ClaudePluginCaptureTest.event
     session_arguments = ClaudePluginCaptureTest.session_arguments
     save = ClaudePluginCaptureTest.save
+
+    def test_remote_control_rebind_audit_survives_paused_turn_rollover(self):
+        self.transcript = self.transcript.rename(self.directory / "session-1.jsonl")
+        self.configure()
+        self.hook("UserPromptSubmit", prompt="Original work")
+        (path,) = self.state_paths()
+        self.save(path, bare=True)
+        before = json.loads(path.read_bytes())
+        output = self.hook(
+            "UserPromptSubmit",
+            prompt="Changed path",
+            transcript_path=str(self.directory / "unexpected.jsonl"),
+        )
+        self.assertIn("TRANSCRIPT_IDENTITY_CHANGED", json.dumps(output))
+        binding = self.home / "bindings" / (path.stem + ".json")
+        self.assertTrue(json.loads(binding.read_bytes())["paused"])
+
+        remote = self.directory / "session-1" / "remote-control" / self.transcript.name
+        remote.parent.mkdir(parents=True)
+        self.transcript = self.transcript.rename(remote)
+        output = self.hook("UserPromptSubmit", prompt="Work after the move")
+        self.assertNotIn("ENROLLMENT_PUBLICATION_INVALID", json.dumps(output))
+        self.assertFalse(json.loads(binding.read_bytes())["paused"])
+        after = json.loads(path.read_bytes())
+        self.assertNotEqual(after["turn"], before["turn"])
+        (entry,) = after["transcript_rebinds"]
+        self.assertEqual(entry["from_digest"], before["claude_transcript"])
+        self.assertEqual(entry["to_digest"], after["claude_transcript"])
+        self.save(path, bare=True, call="new-turn-save")
+        self.assertEqual(json.loads(path.read_bytes())["disposition"], "saved")
 
     def continuation_fixture(self, *, commits=False):
         self.configure()
@@ -6244,6 +6495,7 @@ module.hook(profile_home, descriptor, json.loads(event))
         self.assertEqual(list((self.home / "workspaces").iterdir()), [])
 
     def test_near_limit_saved_payload_archives_and_restores_without_truncation(self):
+        self.transcript = self.transcript.rename(self.directory / "session-1.jsonl")
         self.configure()
         self.hook("UserPromptSubmit", prompt="Work")
         path = self.state_paths()[0]
@@ -6266,6 +6518,36 @@ module.hook(profile_home, descriptor, json.loads(event))
         self.assertEqual(original["disposition"], "saved")
         self.assertGreater(len(native.encode(original)), native.LIMIT - 256)
         self.assertLessEqual(len(path.read_bytes()), native.LIMIT)
+
+        remote = self.directory / "session-1" / "remote-control" / self.transcript.name
+        remote.parent.mkdir(parents=True)
+        self.transcript = self.transcript.rename(remote)
+        output = self.hook("SessionStart", source="resume")
+        self.assertIn("persisted capture state retained", json.dumps(output))
+        rebound = json.loads(path.read_bytes())
+        self.assertGreater(len(path.read_bytes()), native.LIMIT)
+        self.assertNotEqual(rebound["claude_transcript"], original["claude_transcript"])
+
+        self.transcript = self.transcript.rename(self.directory / "inspected.jsonl")
+        result = self.cli(
+            "rebind-transcript",
+            "--home", str(self.home),
+            "--session", path.stem,
+            "--path", str(self.transcript),
+            "--verification", "transcript-move-inspected",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        expected = json.loads(path.read_bytes())
+        self.assertEqual(len(expected["transcript_rebinds"]), 2)
+        self.assertEqual(
+            expected,
+            dict(
+                original,
+                claude_transcript=expected["claude_transcript"],
+                transcript_rebinds=expected["transcript_rebinds"],
+            ),
+        )
+
         fresh = self.directory / "independent"
         fresh.mkdir()
         admitted = self.hook(
@@ -6280,7 +6562,29 @@ module.hook(profile_home, descriptor, json.loads(event))
         self.assertEqual(state.returncode, 0, state.stderr)
         self.assertEqual(json.loads(state.stdout)["disposition"], "saved")
         self.hook("SessionStart", source="resume")
-        self.assertEqual(json.loads(path.read_text()), original)
+        self.assertEqual(json.loads(path.read_text()), expected)
+
+        quarantine = path.with_suffix(".json.invalid")
+        prior = None
+        for corrupted in (
+            native.encode(dict(expected, session="1" * 64)),
+            b"!" + native.encode(expected)[1:],
+        ):
+            self.assertGreater(len(corrupted), native.LIMIT)
+            path.write_bytes(corrupted)
+            inspected = self.cli(
+                "profile-status", "--home", str(self.home), "--session", path.stem
+            )
+            self.assertEqual(inspected.returncode, 0, inspected.stderr)
+            self.assertTrue(json.loads(inspected.stdout)["state_invalid"])
+            repaired = self.repair(path.stem)
+            self.assertEqual(repaired.returncode, 0, repaired.stderr)
+            self.assertEqual(json.loads(repaired.stdout)["status"], "repaired")
+            self.assertEqual(quarantine.read_bytes(), corrupted)
+            if prior is not None:
+                (retained,) = set(path.parent.glob("*.json.invalid")) - {quarantine}
+                self.assertEqual(retained.read_bytes(), prior)
+            prior = corrupted
 
     def test_retention_bound_covers_two_accepted_unicode_components_but_not_unbounded_data(
         self,
