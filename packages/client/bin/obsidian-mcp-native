@@ -34,6 +34,9 @@ except ImportError:
 BUNDLE = Path(__file__).resolve().parent.parent
 HEX = re.compile(r"[0-9a-f]{64}\Z")
 HASH = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
+CAPTURE_STATE_PAYLOAD = re.compile(
+    r"[0-9a-f]{64}(?:\.json|(?:\.[0-9a-f]{64})?\.json\.invalid)\Z"
+)
 LIMIT = 262144
 HOOK_LOCK_WAIT = 2.0
 HOOK_LOCK_WAIT_MAX = 60.0
@@ -156,7 +159,7 @@ def identifier(value):
 def private_payload_ceiling(path, limit):
     if limit == LIMIT and path.parent.name == "capture-state" and (
         path.name.startswith((".capture-", ".rebind-"))
-        or (path.suffix == ".json" and HEX.fullmatch(path.stem))
+        or CAPTURE_STATE_PAYLOAD.fullmatch(path.name)
     ):
         return limit + TRANSCRIPT_AUDIT_ALLOWANCE
     return limit

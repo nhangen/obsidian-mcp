@@ -6564,6 +6564,21 @@ module.hook(profile_home, descriptor, json.loads(event))
         self.hook("SessionStart", source="resume")
         self.assertEqual(json.loads(path.read_text()), expected)
 
+        quarantine = path.with_suffix(".json.invalid")
+        prior = None
+        for invalid_session in ("1" * 64, "2" * 64):
+            corrupted = native.encode(dict(expected, session=invalid_session))
+            self.assertGreater(len(corrupted), native.LIMIT)
+            path.write_bytes(corrupted)
+            repaired = self.repair(path.stem)
+            self.assertEqual(repaired.returncode, 0, repaired.stderr)
+            self.assertEqual(json.loads(repaired.stdout)["status"], "repaired")
+            self.assertEqual(quarantine.read_bytes(), corrupted)
+            if prior is not None:
+                (retained,) = set(path.parent.glob("*.json.invalid")) - {quarantine}
+                self.assertEqual(retained.read_bytes(), prior)
+            prior = corrupted
+
     def test_retention_bound_covers_two_accepted_unicode_components_but_not_unbounded_data(
         self,
     ):
