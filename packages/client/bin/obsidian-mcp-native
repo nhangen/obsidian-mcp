@@ -4465,6 +4465,42 @@ def capture_guidance(
     return "\n".join(commands)
 
 
+def transcript_path(event):
+    """Extract and validate transcript path, returning the resolved Path."""
+    value = event.get("transcript_path")
+    if not isinstance(value, str) or not value or len(value.encode()) > 4096:
+        raise NativeError("TRANSCRIPT_PATH_INVALID")
+    path = Path(value).expanduser()
+    if not path.is_absolute() or path.is_symlink():
+        raise NativeError("TRANSCRIPT_PATH_INVALID")
+    return path.resolve()
+
+
+def remote_control_counterpart(path):
+    """Compute the counterpart transcript path for remote-control moves.
+
+    Given a path like `.../session-id/remote-control/session-id.jsonl`,
+    returns `.../session-id/session-id.jsonl`.
+
+    Given a path like `.../session-id/session-id.jsonl`,
+    returns `.../session-id/remote-control/session-id.jsonl`.
+
+    Returns None if the path doesn't fit either pattern.
+    """
+    if path.suffix != ".jsonl":
+        return None
+    parent = path.parent
+    # Pattern 1: In remote-control directory
+    # e.g., /base/session-id/remote-control/session-id.jsonl
+    if parent.name == "remote-control":
+        # The counterpart is the parent directory containing "remote-control"
+        return parent.parent / path.name
+    # Pattern 2: Not in remote-control directory
+    # e.g., /base/session-id/session-id.jsonl
+    # The counterpart would be /base/session-id/remote-control/session-id.jsonl
+    return parent / "remote-control" / path.name
+
+
 def claude_transcript(event, *, watermark=False):
     value = event.get("transcript_path")
     if not isinstance(value, str) or not value or len(value.encode()) > 4096:
@@ -4510,9 +4546,38 @@ def normalize_claude(event, state):
         drain_reasons(state)
     identity = claude_transcript(event)
     if state and state.get("claude_transcript") != identity:
-        if not (has_outage_resolution(state) and state.get("claude_transcript") is None):
-            raise NativeError("TRANSCRIPT_IDENTITY_CHANGED")
-        state["claude_transcript"] = identity
+        # Check for remote-control counterpart rebind
+        resolved_path = transcript_path(event)
+        counterpart = remote_control_counterpart(resolved_path)
+        rebind_matched = False
+        if counterpart is not None:
+            counterpart_digest = digest(str(counterpart).encode())
+            if state.get("claude_transcript") == counterpart_digest:
+                # Valid remote-control rebind: update state with audit trail
+                previous = state.get("claude_transcript")
+                state["claude_transcript"] = identity
+                audit = state.setdefault("transcript_rebinds", [])
+                audit.append(
+                    dict(
+                        from_digest=previous,
+                        to_digest=identity,
+                        source="remote-control-auto",
+                        timestamp=datetime.datetime.now(datetime.UTC).isoformat() + "Z",
+                    )
+                )
+                # Cap at MAX_PENDING, drop oldest
+                if len(audit) > MAX_PENDING:
+                    state["transcript_rebinds"] = audit[-MAX_PENDING:]
+                rebind_matched = True
+        # If no remote-control rebind matched, check for outage resolution or raise
+        if not rebind_matched:
+            if not (has_outage_resolution(state) and state.get("claude_transcript") is None):
+                raise NativeError(
+                    "TRANSCRIPT_IDENTITY_CHANGED: transcript path changed without a valid remote-control counterpart match. "
+                    "If this is an expected move, inspect the new transcript and run: "
+                    "rebind-transcript --home <profile> --session <session-id> --path <new-transcript-path> --verification transcript-move-inspected"
+                )
+            state["claude_transcript"] = identity
     normalized = dict(event)
     if name == "UserPromptSubmit":
         prompt = event.get("prompt")
@@ -4762,6 +4827,9 @@ def engine_hook(home, profile, event):
                 )
             event = normalize_host_event(profile, event, state)
             name = event["hook_event_name"]
+            # Persist state if rebind occurred
+            if state is not None and "transcript_rebinds" in state:
+                atomic_write(path, encode(state))
             if name == "StopFailure":
                 return {}
             if name == "SessionStart":
@@ -6645,6 +6713,7 @@ def main():
             "execute-commit",
             "hook",
             "prepare",
+            "rebind-transcript",
             "retry",
             "request",
             "resolve-snapshot",
@@ -6676,6 +6745,7 @@ def main():
         choices=(
             "authoritative-path-inspected",
             "command-stopped-and-history-inspected",
+            "transcript-move-inspected",
         ),
     )
     parser.add_argument(
@@ -6889,6 +6959,45 @@ def dispatch_command(args, extra, locks):
                 if args.operation == "prepare"
                 else review_retry(home, profile, args)
             )
+        elif args.operation == "rebind-transcript":
+            # Validate required arguments
+            if not args.session or not args.path:
+                raise NativeError("REBIND_TRANSCRIPT_ARGUMENTS_REQUIRED")
+            if args.verification != "transcript-move-inspected":
+                raise NativeError("REBIND_TRANSCRIPT_VERIFICATION_REQUIRED")
+            # Guard on claude-plugin host only
+            if profile["host"] != "claude-plugin":
+                raise NativeError("REBIND_TRANSCRIPT_HOST_UNSUPPORTED")
+            # Validate the path via claude_transcript
+            event = {"transcript_path": args.path}
+            new_identity = claude_transcript(event)
+            # Update state with rebind
+            with state_lock(home, args.session) as (state, path):
+                if state is None:
+                    raise NativeError("SESSION_STATE_MISSING")
+                previous = state.get("claude_transcript")
+                if previous == new_identity:
+                    raise NativeError("REBIND_TRANSCRIPT_NO_CHANGE")
+                state["claude_transcript"] = new_identity
+                # Add audit entry
+                audit = state.setdefault("transcript_rebinds", [])
+                audit.append(
+                    dict(
+                        from_digest=previous,
+                        to_digest=new_identity,
+                        source="cli-rebind",
+                        timestamp=datetime.datetime.now(datetime.UTC).isoformat() + "Z",
+                    )
+                )
+                # Cap at MAX_PENDING, drop oldest
+                if len(audit) > MAX_PENDING:
+                    state["transcript_rebinds"] = audit[-MAX_PENDING:]
+                atomic_write(path, encode(state))
+                result = dict(
+                    status="rebound",
+                    previous_digest=previous,
+                    new_digest=new_identity,
+                )
         elif args.operation == "skip" and args.commit is not None:
             result = skip_outside(home, args)
         elif args.operation == "skip":

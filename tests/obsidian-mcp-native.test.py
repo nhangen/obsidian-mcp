@@ -4447,6 +4447,322 @@ print(json.dumps([module.hook(home, descriptor, e) for e in json.loads(events)])
         elapsed = time.monotonic() - start
         self.assertLess(elapsed, 1.0)
 
+    def test_remote_control_forward_rebind(self):
+        """Test automatic rebind when moving from main to remote-control transcript."""
+        import json
+
+        # Use a session-directory structure matching the real remote-control layout:
+        #   main: <dir>/conversation/conversation.jsonl
+        #   rc:   <dir>/conversation/remote-control/conversation.jsonl
+        session_dir = self.directory / "conversation"
+        session_dir.mkdir(parents=True)
+        main_transcript = session_dir / "conversation.jsonl"
+        main_transcript.write_text('{"type":"system","uuid":"start"}\n')
+
+        rc_base = session_dir / "remote-control"
+        rc_base.mkdir(parents=True)
+        rc_transcript = rc_base / "conversation.jsonl"
+        rc_transcript.write_text('{"type":"user","uuid":"rc-1"}\n')
+
+        # Configure the profile
+        self.configure()
+
+        # Submit first prompt on main transcript to initialize state
+        cli_result = self.cli(
+            "hook",
+            "--home",
+            str(self.home),
+            payload=self.event(
+                "UserPromptSubmit", prompt="Initial work", transcript_path=str(main_transcript)
+            ),
+        )
+        result = json.loads(cli_result.stdout or "{}")
+        self.assertIn("hookSpecificOutput", result)
+
+        # Get the state path
+        paths = self.state_paths()
+        self.assertGreater(len(paths), 0, "No state paths found")
+        path = paths[0]
+
+        # Read state after first prompt
+        state_after_first = json.loads(path.read_text())
+        self.assertIn("claude_transcript", state_after_first)
+        original_digest = state_after_first["claude_transcript"]
+
+        # Now submit SessionStart with remote-control transcript (should auto-rebind)
+        cli_result = self.cli(
+            "hook",
+            "--home",
+            str(self.home),
+            payload=self.event(
+                "SessionStart", source="resume", transcript_path=str(rc_transcript)
+            ),
+        )
+        result = json.loads(cli_result.stdout or "{}")
+
+        # Check if there was an error
+        if "additionalContext" in result.get("hookSpecificOutput", {}):
+            context = result["hookSpecificOutput"]["additionalContext"]
+            if "unresolved" in context or "TRANSCRIPT_IDENTITY_CHANGED" in context:
+                self.fail(f"Hook failed: {context}")
+
+        # Verify state was updated
+        state_after = json.loads(path.read_text())
+        self.assertNotEqual(state_after["claude_transcript"], original_digest)
+        self.assertIn("transcript_rebinds", state_after)
+        self.assertEqual(len(state_after["transcript_rebinds"]), 1)
+        self.assertEqual(state_after["transcript_rebinds"][0]["source"], "remote-control-auto")
+        self.assertEqual(state_after["transcript_rebinds"][0]["from_digest"], original_digest)
+
+    def test_remote_control_reverse_rebind(self):
+        """Test automatic rebind when moving from remote-control back to main transcript."""
+        # Use a session-ID-based structure: directory/conversation/conversation.jsonl
+        # The counterpart would be directory/conversation/remote-control/conversation.jsonl
+        session_dir = self.directory / "conversation"
+        session_dir.mkdir(parents=True)
+
+        # Main transcript path
+        main_transcript = session_dir / "conversation.jsonl"
+        main_transcript.write_text('{"type":"system","uuid":"start"}\n')
+
+        # Remote-control transcript path
+        rc_dir = session_dir / "remote-control"
+        rc_dir.mkdir(parents=True)
+        rc_transcript = rc_dir / "conversation.jsonl"
+        rc_transcript.write_text('{"type":"user","uuid":"rc-1"}\n')
+
+        # Configure and start with remote-control transcript
+        self.configure()
+
+        # Initialize state with remote-control transcript
+        cli_result = self.cli(
+            "hook",
+            "--home",
+            str(self.home),
+            payload=self.event("UserPromptSubmit", prompt="Initial work", transcript_path=str(rc_transcript)),
+        )
+        result = json.loads(cli_result.stdout or "{}")
+        self.assertIn("hookSpecificOutput", result)
+
+        # Get state and verify initial digest
+        paths = self.state_paths()
+        self.assertGreater(len(paths), 0, "No state paths found")
+        path = paths[0]
+
+        state_before = json.loads(path.read_text())
+        self.assertIn("claude_transcript", state_before)
+        rc_digest = state_before["claude_transcript"]
+
+        # Submit SessionStart on main transcript (should auto-rebind)
+        cli_result = self.cli(
+            "hook",
+            "--home",
+            str(self.home),
+            payload=self.event("SessionStart", source="resume", transcript_path=str(main_transcript)),
+        )
+        result = json.loads(cli_result.stdout or "{}")
+
+        # Check for errors
+        if "additionalContext" in result.get("hookSpecificOutput", {}):
+            context = result["hookSpecificOutput"]["additionalContext"]
+            if "unresolved" in context or "TRANSCRIPT_IDENTITY_CHANGED" in context:
+                self.fail(f"Hook failed: {context}")
+
+        # Verify state was updated
+        state_after = json.loads(path.read_text())
+        self.assertNotEqual(state_after["claude_transcript"], rc_digest)
+        self.assertIn("transcript_rebinds", state_after)
+        self.assertEqual(len(state_after["transcript_rebinds"]), 1)
+        self.assertEqual(state_after["transcript_rebinds"][0]["source"], "remote-control-auto")
+        self.assertEqual(state_after["transcript_rebinds"][0]["from_digest"], rc_digest)
+
+    def test_remote_control_rebind_audit_cap(self):
+        """Test that transcript_rebinds audit list is capped at MAX_PENDING."""
+        # Use a session-ID-based structure
+        session_dir = self.directory / "conversation"
+        session_dir.mkdir(parents=True)
+
+        # Main transcript
+        main_transcript = session_dir / "conversation.jsonl"
+        main_transcript.write_text('{"type":"system","uuid":"start"}\n')
+
+        # Remote-control transcript
+        rc_dir = session_dir / "remote-control"
+        rc_dir.mkdir(parents=True)
+        rc_transcript = rc_dir / "conversation.jsonl"
+        rc_transcript.write_text('{"type":"user","uuid":"rc-1"}\n')
+
+        # Configure and start
+        self.configure()
+
+        # Initialize with main transcript
+        cli_result = self.cli(
+            "hook",
+            "--home",
+            str(self.home),
+            payload=self.event("UserPromptSubmit", prompt="Initial", transcript_path=str(main_transcript)),
+        )
+        result = json.loads(cli_result.stdout or "{}")
+        self.assertIn("hookSpecificOutput", result)
+
+        # Get state path
+        paths = self.state_paths()
+        self.assertGreater(len(paths), 0)
+        path = paths[0]
+
+        # Perform multiple rebinds (forward, back, forward, etc.)
+        # Use SessionStart events to avoid PREVIOUS_CAPTURE_UNRESOLVED
+        for i in range(20):
+            if i % 2 == 0:
+                # To RC
+                self.cli(
+                    "hook",
+                    "--home",
+                    str(self.home),
+                    payload=self.event("SessionStart", source="resume", transcript_path=str(rc_transcript)),
+                )
+            else:
+                # To main
+                self.cli(
+                    "hook",
+                    "--home",
+                    str(self.home),
+                    payload=self.event("SessionStart", source="resume", transcript_path=str(main_transcript)),
+                )
+
+        # Verify audit list is capped
+        state = json.loads(path.read_text())
+        self.assertIn("transcript_rebinds", state)
+        self.assertLessEqual(len(state["transcript_rebinds"]), 16)  # MAX_PENDING
+
+    def test_rebind_transcript_cli_success(self):
+        """Test successful rebind-transcript CLI command."""
+        path = self.start()
+        self.hook("UserPromptSubmit", prompt="Initial work")
+
+        # Create new transcript path
+        new_transcript = self.directory / "new-transcript.jsonl"
+        new_transcript.write_text('{"type":"user","uuid":"new"}\n')
+
+        # Get session key from state file name (hex digest)
+        session_key = path.stem
+
+        # Run rebind-transcript CLI
+        result = self.cli(
+            "rebind-transcript",
+            "--home", str(self.home),
+            "--session", session_key,
+            "--path", str(new_transcript),
+            "--verification", "transcript-move-inspected"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        output = json.loads(result.stdout)
+        self.assertEqual(output["status"], "rebound")
+        self.assertIn("previous_digest", output)
+        self.assertIn("new_digest", output)
+
+        # Verify state was updated
+        state_after = json.loads(path.read_text())
+        self.assertIn("transcript_rebinds", state_after)
+        self.assertEqual(state_after["transcript_rebinds"][0]["source"], "cli-rebind")
+
+    def test_rebind_transcript_cli_missing_verification(self):
+        """Test rebind-transcript CLI rejects missing verification."""
+        path = self.start()
+        self.hook("UserPromptSubmit", prompt="Initial work")
+
+        new_transcript = self.directory / "new-transcript.jsonl"
+        new_transcript.write_text('{"type":"user","uuid":"new"}\n')
+
+        session_key = path.stem
+
+        # Run without verification
+        result = self.cli(
+            "rebind-transcript",
+            "--home", str(self.home),
+            "--session", session_key,
+            "--path", str(new_transcript),
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("REBIND_TRANSCRIPT_VERIFICATION_REQUIRED", result.stderr)
+
+    def test_rebind_transcript_cli_wrong_verification(self):
+        """Test rebind-transcript CLI rejects wrong verification type."""
+        path = self.start()
+        self.hook("UserPromptSubmit", prompt="Initial work")
+
+        new_transcript = self.directory / "new-transcript.jsonl"
+        new_transcript.write_text('{"type":"user","uuid":"new"}\n')
+
+        session_key = path.stem
+
+        # Run with wrong verification
+        result = self.cli(
+            "rebind-transcript",
+            "--home", str(self.home),
+            "--session", session_key,
+            "--path", str(new_transcript),
+            "--verification", "authoritative-path-inspected"
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("REBIND_TRANSCRIPT_VERIFICATION_REQUIRED", result.stderr)
+
+    def test_rebind_transcript_cli_missing_session_state(self):
+        """Test rebind-transcript CLI with non-existent session."""
+        self.start()
+
+        new_transcript = self.directory / "new-transcript.jsonl"
+        new_transcript.write_text('{"type":"user","uuid":"new"}\n')
+
+        # Use a valid hex key that doesn't exist
+        nonexistent = hashlib.sha256(b"nonexistent-session").hexdigest()
+
+        # Try to rebind non-existent session
+        result = self.cli(
+            "rebind-transcript",
+            "--home", str(self.home),
+            "--session", nonexistent,
+            "--path", str(new_transcript),
+            "--verification", "transcript-move-inspected"
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("SESSION_STATE_MISSING", result.stderr)
+
+    def test_rebind_transcript_cli_invalid_path(self):
+        """Test rebind-transcript CLI rejects invalid transcript path."""
+        path = self.start()
+        self.hook("UserPromptSubmit", prompt="Initial work")
+
+        session_key = path.stem
+
+        # Try with relative path (should be rejected)
+        result = self.cli(
+            "rebind-transcript",
+            "--home", str(self.home),
+            "--session", session_key,
+            "--path", "relative/path.jsonl",
+            "--verification", "transcript-move-inspected"
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("TRANSCRIPT_PATH_INVALID", result.stderr)
+
+    def test_rebind_transcript_cli_no_change(self):
+        """Test rebind-transcript CLI rejects rebind to same transcript."""
+        path = self.start()
+        self.hook("UserPromptSubmit", prompt="Initial work")
+
+        session_key = path.stem
+
+        # Try to rebind to the same transcript
+        result = self.cli(
+            "rebind-transcript",
+            "--home", str(self.home),
+            "--session", session_key,
+            "--path", str(self.transcript),
+            "--verification", "transcript-move-inspected"
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("REBIND_TRANSCRIPT_NO_CHANGE", result.stderr)
 
 class DirectoryCaptureTest(NativeCaptureFixture):
     initialize_git = False
