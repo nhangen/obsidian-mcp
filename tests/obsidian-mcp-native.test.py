@@ -6566,10 +6566,17 @@ module.hook(profile_home, descriptor, json.loads(event))
 
         quarantine = path.with_suffix(".json.invalid")
         prior = None
-        for invalid_session in ("1" * 64, "2" * 64):
-            corrupted = native.encode(dict(expected, session=invalid_session))
+        for corrupted in (
+            native.encode(dict(expected, session="1" * 64)),
+            b"!" + native.encode(expected)[1:],
+        ):
             self.assertGreater(len(corrupted), native.LIMIT)
             path.write_bytes(corrupted)
+            inspected = self.cli(
+                "profile-status", "--home", str(self.home), "--session", path.stem
+            )
+            self.assertEqual(inspected.returncode, 0, inspected.stderr)
+            self.assertTrue(json.loads(inspected.stdout)["state_invalid"])
             repaired = self.repair(path.stem)
             self.assertEqual(repaired.returncode, 0, repaired.stderr)
             self.assertEqual(json.loads(repaired.stdout)["status"], "repaired")

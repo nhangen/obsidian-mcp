@@ -197,6 +197,10 @@ def private_read(path, *, limit=LIMIT):
     return value
 
 
+def read_capture_state_bytes(path):
+    return private_read(path, limit=private_payload_ceiling(path, LIMIT))
+
+
 def atomic_write(path, value, *, limit=LIMIT, staging=None):
     check_private_payload_size(value, limit, private_payload_ceiling(path, limit))
     if staging is None:
@@ -1312,7 +1316,7 @@ def bound_child(home, profile, record, *, inspect=False):
                 raise NativeError("RETENTION_CONFLICT")
         else:
             try:
-                private_read(child / "capture-state" / (record["session"] + ".json"))
+                read_capture_state_bytes(session_state_path(child, record["session"]))
             except FileNotFoundError:
                 raise NativeError("ENROLLED_STATE_MISSING") from None
     return child, descriptor
@@ -1335,7 +1339,7 @@ def read_state_lenient(home, key):
         raise NativeError("SESSION_KEY_INVALID")
     path = session_state_path(home, key)
     try:
-        text = private_read(path)
+        text = read_capture_state_bytes(path)
     except FileNotFoundError:
         return None, True
     try:
@@ -1348,6 +1352,7 @@ def read_state_lenient(home, key):
         or state.get("session") != key
     ):
         return None, False
+    check_private_payload_size(text, LIMIT, private_payload_ceiling(path, LIMIT))
     return state, True
 
 
@@ -1498,7 +1503,7 @@ def record_repair_outage(
     home, profile, session, state_path, quarantined, staging, verification
 ):
     project = profile["project"]
-    payload = private_read(state_path)
+    payload = read_capture_state_bytes(state_path)
     item = state_path.stat()
     # The original state remains in place until the rebuilt state is published.
     identity = [session, project, item.st_dev, item.st_ino, item.st_mtime_ns]
@@ -1523,7 +1528,7 @@ def record_repair_outage(
     prior = None
     retained = None
     if quarantined.exists() or quarantined.is_symlink():
-        prior = private_read(quarantined)
+        prior = read_capture_state_bytes(quarantined)
         if prior == payload and record is not None:
             sync_directory(quarantined.parent)
             return record
@@ -1531,7 +1536,7 @@ def record_repair_outage(
             retained = quarantined.parent / f"{session}.{outage}.json.invalid"
             if (
                 (retained.exists() or retained.is_symlink())
-                and private_read(retained) != prior
+                and read_capture_state_bytes(retained) != prior
             ):
                 raise NativeError("REPAIR_QUARANTINE_AMBIGUOUS")
     if record is None:
@@ -1549,8 +1554,18 @@ def record_repair_outage(
         )
         atomic_write(entry, encode(record), staging=journal_home / (".repair-" + outage))
     if retained is not None:
-        atomic_write(retained, prior, staging=staging)
-    atomic_write(quarantined, payload, staging=staging)
+        atomic_write(
+            retained,
+            prior,
+            limit=private_payload_ceiling(retained, LIMIT),
+            staging=staging,
+        )
+    atomic_write(
+        quarantined,
+        payload,
+        limit=private_payload_ceiling(quarantined, LIMIT),
+        staging=staging,
+    )
     return record
 
 
@@ -3080,12 +3095,10 @@ def state_lock(home, key, *, create=True, wait=None, allow_invalid=False):
     try:
         exclusive_flock(fd, wait)
         path = directory / (key + ".json")
+        read = read_capture_state_bytes if allow_invalid else private_read
         try:
-            state = (
-                json.loads(private_read(path))
-                if path.exists() or path.is_symlink()
-                else None
-            )
+            payload = read(path) if path.exists() or path.is_symlink() else None
+            state = json.loads(payload) if payload is not None else None
         except ValueError:
             if not allow_invalid:
                 raise NativeError("STATE_INVALID") from None
@@ -3098,6 +3111,8 @@ def state_lock(home, key, *, create=True, wait=None, allow_invalid=False):
             if not allow_invalid:
                 raise NativeError("STATE_INVALID")
             state = None
+        if allow_invalid and state is not None:
+            check_private_payload_size(payload, LIMIT, private_payload_ceiling(path, LIMIT))
         yield state, path
     finally:
         os.close(fd)
