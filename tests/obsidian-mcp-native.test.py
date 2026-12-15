@@ -6495,6 +6495,7 @@ module.hook(profile_home, descriptor, json.loads(event))
         self.assertEqual(list((self.home / "workspaces").iterdir()), [])
 
     def test_near_limit_saved_payload_archives_and_restores_without_truncation(self):
+        self.transcript = self.transcript.rename(self.directory / "session-1.jsonl")
         self.configure()
         self.hook("UserPromptSubmit", prompt="Work")
         path = self.state_paths()[0]
@@ -6517,6 +6518,36 @@ module.hook(profile_home, descriptor, json.loads(event))
         self.assertEqual(original["disposition"], "saved")
         self.assertGreater(len(native.encode(original)), native.LIMIT - 256)
         self.assertLessEqual(len(path.read_bytes()), native.LIMIT)
+
+        remote = self.directory / "session-1" / "remote-control" / self.transcript.name
+        remote.parent.mkdir(parents=True)
+        self.transcript = self.transcript.rename(remote)
+        output = self.hook("SessionStart", source="resume")
+        self.assertIn("persisted capture state retained", json.dumps(output))
+        rebound = json.loads(path.read_bytes())
+        self.assertGreater(len(path.read_bytes()), native.LIMIT)
+        self.assertNotEqual(rebound["claude_transcript"], original["claude_transcript"])
+
+        self.transcript = self.transcript.rename(self.directory / "inspected.jsonl")
+        result = self.cli(
+            "rebind-transcript",
+            "--home", str(self.home),
+            "--session", path.stem,
+            "--path", str(self.transcript),
+            "--verification", "transcript-move-inspected",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        expected = json.loads(path.read_bytes())
+        self.assertEqual(len(expected["transcript_rebinds"]), 2)
+        self.assertEqual(
+            expected,
+            dict(
+                original,
+                claude_transcript=expected["claude_transcript"],
+                transcript_rebinds=expected["transcript_rebinds"],
+            ),
+        )
+
         fresh = self.directory / "independent"
         fresh.mkdir()
         admitted = self.hook(
@@ -6531,7 +6562,7 @@ module.hook(profile_home, descriptor, json.loads(event))
         self.assertEqual(state.returncode, 0, state.stderr)
         self.assertEqual(json.loads(state.stdout)["disposition"], "saved")
         self.hook("SessionStart", source="resume")
-        self.assertEqual(json.loads(path.read_text()), original)
+        self.assertEqual(json.loads(path.read_text()), expected)
 
     def test_retention_bound_covers_two_accepted_unicode_components_but_not_unbounded_data(
         self,

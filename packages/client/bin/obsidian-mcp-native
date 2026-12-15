@@ -56,6 +56,7 @@ def hook_lock_wait():
 # Two accepted JSON components may expand when Unicode is canonicalized.
 RETENTION_LIMIT = 12 * LIMIT + 16384
 MAX_PENDING = 16
+TRANSCRIPT_AUDIT_ALLOWANCE = 256 * MAX_PENDING + 32
 REFLOG_WINDOW = 65536
 WATCH_UNAVAILABLE = (
     "Obsidian commit history check unavailable; commits may be uncaptured."
@@ -152,7 +153,32 @@ def identifier(value):
     return value
 
 
+def private_payload_ceiling(path, limit):
+    if limit == LIMIT and path.parent.name == "capture-state" and (
+        path.name.startswith((".capture-", ".rebind-"))
+        or (path.suffix == ".json" and HEX.fullmatch(path.stem))
+    ):
+        return limit + TRANSCRIPT_AUDIT_ALLOWANCE
+    return limit
+
+
+def check_private_payload_size(value, limit, ceiling):
+    if len(value) <= limit:
+        return
+    if len(value) <= ceiling:
+        try:
+            data = json.loads(value)
+            if isinstance(data, dict) and data.get("schemaVersion") == 1:
+                audit = data.pop("transcript_rebinds", None)
+                if valid_transcript_rebind_history(audit) and len(encode(data)) <= limit:
+                    return
+        except (ValueError, RecursionError):
+            pass
+    raise NativeError("STATE_TOO_LARGE")
+
+
 def private_read(path, *, limit=LIMIT):
+    ceiling = private_payload_ceiling(path, limit)
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as stream:
         item = os.fstat(stream.fileno())
@@ -163,15 +189,13 @@ def private_read(path, *, limit=LIMIT):
             or stat.S_IMODE(item.st_mode) != 0o600
         ):
             raise NativeError("PRIVATE_FILE_INVALID")
-        value = stream.read(limit + 1)
-    if len(value) > limit:
-        raise NativeError("STATE_TOO_LARGE")
+        value = stream.read(ceiling + 1)
+    check_private_payload_size(value, limit, ceiling)
     return value
 
 
 def atomic_write(path, value, *, limit=LIMIT, staging=None):
-    if len(value) > limit:
-        raise NativeError("STATE_TOO_LARGE")
+    check_private_payload_size(value, limit, private_payload_ceiling(path, limit))
     if staging is None:
         fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=".capture-")
     else:
