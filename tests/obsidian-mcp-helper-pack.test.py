@@ -379,7 +379,19 @@ class PackerHelperValidationTest(unittest.TestCase):
                 "contractVersion": 1,
                 "commit": "abc",
             },
-            "release": {"tag": "v1", "sourceCommit": "abc"},
+            "release": {
+                "tag": "mcp-v1.0.0",
+                "url": "https://github.com/nhangen/obsidian-mcp/releases/tag/mcp-v1.0.0",
+                "sourceCommit": "abc",
+                "asset": {
+                    "name": "nhangen-obsidian-mcp-1.0.0.tgz",
+                    "url": "https://github.com/nhangen/obsidian-mcp/releases/download/mcp-v1.0.0/nhangen-obsidian-mcp-1.0.0.tgz",
+                },
+                "metadata": {
+                    "name": "nhangen-obsidian-mcp-1.0.0.release.json",
+                    "url": "https://github.com/nhangen/obsidian-mcp/releases/download/mcp-v1.0.0/nhangen-obsidian-mcp-1.0.0.release.json",
+                },
+            },
         }
 
     def test_server_reference_rejects_nested_non_mapping_shapes(self):
@@ -387,7 +399,7 @@ class PackerHelperValidationTest(unittest.TestCase):
         contract = b'{"contractVersion": 1}'
         valid = self.server_reference_inputs(contract)
         self.assertEqual(
-            packer.server_reference(valid, contract)["release"], "v1"
+            packer.server_reference(valid, contract)["release"], "mcp-v1.0.0"
         )
         for key, value in (
             ("contract", []),

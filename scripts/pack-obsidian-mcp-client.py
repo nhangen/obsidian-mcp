@@ -164,10 +164,47 @@ def server_reference(catalog: dict, contract_bytes: bytes) -> dict[str, str]:
         fail("catalog contract version does not match contract")
     if release.get("sourceCommit") != contract_pin.get("commit"):
         fail("catalog release source commit does not match contract pin")
-    if not isinstance(release.get("tag"), str) or not release["tag"]:
+    tag = release.get("tag")
+    if not isinstance(tag, str) or not tag:
         fail("catalog release tag is missing")
+    if not tag.startswith("mcp-v"):
+        fail(f"catalog release.tag must start with 'mcp-v': {tag!r}")
+    version = tag.removeprefix("mcp-v")
+    if not version:
+        fail(f"catalog release.tag is missing a version suffix: {tag!r}")
+    release_url = release.get("url")
+    if (
+        not isinstance(release_url, str)
+        or tag not in release_url
+        or not release_url.endswith(f"/releases/tag/{tag}")
+    ):
+        fail(
+            f"catalog release.url does not match release.tag {tag!r}: "
+            f"{release_url!r}"
+        )
+    for field in ("asset", "metadata"):
+        entry = release.get(field)
+        if not isinstance(entry, dict):
+            fail(f"catalog release.{field} must be a JSON object")
+        name = entry.get("name")
+        if not isinstance(name, str) or not name or version not in name:
+            fail(
+                f"catalog release.{field}.name does not contain version "
+                f"{version!r} from release.tag {tag!r}: {name!r}"
+            )
+        url = entry.get("url")
+        if (
+            not isinstance(url, str)
+            or not url
+            or tag not in url
+            or not url.endswith(f"/releases/download/{tag}/{name}")
+        ):
+            fail(
+                f"catalog release.{field}.url does not match release.tag "
+                f"{tag!r} and {field}.name {name!r}: {url!r}"
+            )
     return {
-        "release": release["tag"],
+        "release": tag,
         "contractVersion": contract_pin["contractVersion"],
         "contractSha256": actual_sha256,
         "sourceCommit": contract_pin["commit"],
