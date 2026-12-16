@@ -788,13 +788,13 @@ test("POST tool call in flight across session TTL boundary completes and revives
   const { directory, config } = await fixture();
   const bin = join(directory, "bin");
   await mkdir(bin);
-  // Delay commit metadata by 350ms so requests remain in flight across the 200ms session TTL boundary.
-  await writeFile(join(bin, "bash"), '#!/bin/sh\ncase "$1" in */commit-meta.sh) node -e \'setTimeout(()=>{}, 350)\' ;; esac\nexec /bin/bash "$@"\n');
+  // Delay commit metadata by 900ms so requests remain in flight across the 600ms session TTL boundary.
+  await writeFile(join(bin, "bash"), '#!/bin/sh\ncase "$1" in */commit-meta.sh) node -e \'setTimeout(()=>{}, 900)\' ;; esac\nexec /bin/bash "$@"\n');
   await chmod(join(bin, "bash"), 0o755);
   const server = startServer(config, {
     PATH: `${bin}:${process.env.PATH}`,
-    MCP_HTTP_REQUEST_TIMEOUT_MS: "3000",
-    MCP_HTTP_SESSION_TTL_MS: "200",
+    MCP_HTTP_REQUEST_TIMEOUT_MS: "5000",
+    MCP_HTTP_SESSION_TTL_MS: "600",
     MCP_REPOSITORY_ROOTS: directory,
   });
   t.after(async () => { await server.stop(); await rm(directory, { recursive: true, force: true }); });
@@ -828,7 +828,7 @@ test("POST tool call in flight across session TTL boundary completes and revives
   });
   assert.equal(followUp.status, 200);
 
-  await waitForStderr(server, /mcp-http-session .*"action":"closed".*"reason":"ttl-expired"/, 2000);
+  await waitForStderr(server, /mcp-http-session .*"action":"closed".*"reason":"ttl-expired"/, 3000);
   const afterClose = await fetch(`${url}/mcp`, {
     method: "POST",
     headers: sessionHeaders,
@@ -841,12 +841,12 @@ test("revived session re-arms idle TTL without a follow-up request (#221)", asyn
   const { directory, config } = await fixture();
   const bin = join(directory, "bin");
   await mkdir(bin);
-  await writeFile(join(bin, "bash"), '#!/bin/sh\ncase "$1" in */commit-meta.sh) node -e \'setTimeout(()=>{}, 350)\' ;; esac\nexec /bin/bash "$@"\n');
+  await writeFile(join(bin, "bash"), '#!/bin/sh\ncase "$1" in */commit-meta.sh) node -e \'setTimeout(()=>{}, 900)\' ;; esac\nexec /bin/bash "$@"\n');
   await chmod(join(bin, "bash"), 0o755);
   const server = startServer(config, {
     PATH: `${bin}:${process.env.PATH}`,
-    MCP_HTTP_REQUEST_TIMEOUT_MS: "3000",
-    MCP_HTTP_SESSION_TTL_MS: "200",
+    MCP_HTTP_REQUEST_TIMEOUT_MS: "5000",
+    MCP_HTTP_SESSION_TTL_MS: "600",
     MCP_REPOSITORY_ROOTS: directory,
   });
   t.after(async () => { await server.stop(); await rm(directory, { recursive: true, force: true }); });
@@ -869,7 +869,7 @@ test("revived session re-arms idle TTL without a follow-up request (#221)", asyn
   assert.equal(res.status, 200);
   await res.text();
 
-  await waitForStderr(server, /mcp-http-session .*"action":"closed".*"reason":"ttl-expired"/, 2000);
+  await waitForStderr(server, /mcp-http-session .*"action":"closed".*"reason":"ttl-expired"/, 3000);
 });
 
 test("rejected POST in flight across session TTL boundary does not revive session (#221)", async (t) => {
