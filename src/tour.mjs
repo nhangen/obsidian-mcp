@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { constants, existsSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { copyFile, mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { copyFile, lstat, mkdir, readdir, readFile, readlink, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import * as readline from "node:readline/promises";
@@ -176,15 +176,44 @@ export function resolveServerLauncher(currentFile = fileURLToPath(import.meta.ur
   return npx;
 }
 
-export async function upsertJsonMcpServerConfig(requestedPath, serverEntry, options = {}) {
+const MAX_SYMLINK_HOPS = 40;
+
+async function resolveWritableConfigPath(requestedPath) {
   // rename() would replace a symlink (e.g. into a dotfiles repo) with a plain
-  // file, so write to the file the link points at.
-  let configPath = requestedPath;
+  // file, so follow any symlink chain even when the final target doesn't exist yet.
   try {
-    configPath = await realpath(requestedPath);
-  } catch {
-    // Config may not exist yet; use the requested path.
+    return await realpath(requestedPath);
+  } catch (err) {
+    if (err?.code !== "ENOENT") {
+      throw err;
+    }
   }
+
+  let current = requestedPath;
+  for (let hop = 0; hop < MAX_SYMLINK_HOPS; hop += 1) {
+    let st;
+    try {
+      st = await lstat(current);
+    } catch (err) {
+      if (err?.code === "ENOENT") {
+        return current;
+      }
+      throw err;
+    }
+
+    if (!st.isSymbolicLink()) {
+      return current;
+    }
+
+    const linkTarget = await readlink(current);
+    current = resolve(dirname(current), linkTarget);
+  }
+
+  throw Object.assign(new Error(`Too many levels of symbolic links: ${requestedPath}`), { code: "ELOOP" });
+}
+
+export async function upsertJsonMcpServerConfig(requestedPath, serverEntry, options = {}) {
+  const configPath = await resolveWritableConfigPath(requestedPath);
   let config = {};
   let content;
   let originalMode = 0o600;
