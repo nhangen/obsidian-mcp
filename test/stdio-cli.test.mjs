@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
 import { EX_USAGE, parseCliArgs, shouldLaunchTour } from "../src/stdio.mjs";
+import { stopChild } from "./helpers/child.mjs";
 
 const packageRoot = resolve(dirname(new URL(import.meta.url).pathname), "..");
 const entrypoint = join(packageRoot, "src", "stdio.mjs");
@@ -232,11 +233,7 @@ test("server starts up and serves tools when started with --vault <scratch-vault
 
   const server = startCliServer(["--vault", vault]);
   t.after(async () => {
-    if (!server.child.killed) server.child.stdin.end();
-    await Promise.race([
-      once(server.child, "close").catch(() => {}),
-      new Promise((resolveWait) => setTimeout(resolveWait, 200)),
-    ]);
+    await stopChild(server.child);
     await rm(vault, { recursive: true, force: true });
   });
 
@@ -297,11 +294,7 @@ test("server starts up with -v alias", async (t) => {
 
   const server = startCliServer(["-v", vault]);
   t.after(async () => {
-    if (!server.child.killed) server.child.stdin.end();
-    await Promise.race([
-      once(server.child, "close").catch(() => {}),
-      new Promise((resolveWait) => setTimeout(resolveWait, 200)),
-    ]);
+    await stopChild(server.child);
     await rm(vault, { recursive: true, force: true });
   });
 
@@ -352,11 +345,7 @@ test("explicit CLI --vault overrides ambient configuration", async (t) => {
 
   const server = startCliServer(["--vault", cliVault], { OBSIDIAN_LOCAL_MD: ambientConfig });
   t.after(async () => {
-    if (!server.child.killed) server.child.stdin.end();
-    await Promise.race([
-      once(server.child, "close").catch(() => {}),
-      new Promise((resolveWait) => setTimeout(resolveWait, 200)),
-    ]);
+    await stopChild(server.child);
     await rm(ambientFixture, { recursive: true, force: true });
     await rm(cliVault, { recursive: true, force: true });
   });
@@ -405,11 +394,7 @@ test("keeper save and daily append work against a vault configured purely via --
 
   const server = startCliServer(["--vault", vault], { MCP_STDIO_PROFILE: "write" });
   t.after(async () => {
-    if (!server.child.killed) server.child.stdin.end();
-    await Promise.race([
-      once(server.child, "close").catch(() => {}),
-      new Promise((resolveWait) => setTimeout(resolveWait, 200)),
-    ]);
+    await stopChild(server.child);
     await rm(vault, { recursive: true, force: true });
   });
 
@@ -489,11 +474,7 @@ test("daily append works with custom --daily-path configured via CLI", async (t)
 
   const server = startCliServer(["--vault", vault, "--daily-path", "Journal/"], { MCP_STDIO_PROFILE: "write" });
   t.after(async () => {
-    if (!server.child.killed) server.child.stdin.end();
-    await Promise.race([
-      once(server.child, "close").catch(() => {}),
-      new Promise((resolveWait) => setTimeout(resolveWait, 200)),
-    ]);
+    await stopChild(server.child);
     await rm(vault, { recursive: true, force: true });
   });
 
@@ -539,11 +520,7 @@ test("supports repeatable and platform-delimited --repo-root", async (t) => {
 
   const server = startCliServer(["--vault", vault, "--repo-root", `${repo1}:${repo2}`]);
   t.after(async () => {
-    if (!server.child.killed) server.child.stdin.end();
-    await Promise.race([
-      once(server.child, "close").catch(() => {}),
-      new Promise((resolveWait) => setTimeout(resolveWait, 200)),
-    ]);
+    await stopChild(server.child);
     await rm(vault, { recursive: true, force: true });
     await rm(repo1, { recursive: true, force: true });
     await rm(repo2, { recursive: true, force: true });
@@ -663,11 +640,7 @@ test("server starts up and serves tools when started with --serve", async (t) =>
 
   const server = startCliServer(["--serve", "--vault", vault]);
   t.after(async () => {
-    if (!server.child.killed) server.child.stdin.end();
-    await Promise.race([
-      once(server.child, "close").catch(() => {}),
-      new Promise((resolveWait) => setTimeout(resolveWait, 200)),
-    ]);
+    await stopChild(server.child);
     await rm(vault, { recursive: true, force: true });
   });
 
@@ -744,8 +717,7 @@ for (const [label, args, profile, writable] of [
     const vault = await mkdtemp(join(tmpdir(), "mcp-cli-write-"));
     const server = startCliServer(["--vault", vault, ...args], { MCP_STDIO_PROFILE: profile, HOME: vault });
     t.after(async () => {
-      server.child.stdin.end();
-      await once(server.child, "close").catch(() => {});
+      await stopChild(server.child);
       await rm(vault, { recursive: true, force: true });
     });
     await server.request({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "test", version: "1.0" } } }, 1);
@@ -767,8 +739,7 @@ test("the built dist entry enables writing with --write", async (t) => {
     cwd: tmpdir(), env: { PATH: process.env.PATH, HOME: vault }, stdio: ["pipe", "pipe", "pipe"],
   });
   t.after(async () => {
-    child.stdin.end();
-    await once(child, "close").catch(() => {});
+    await stopChild(child);
     await rm(vault, { recursive: true, force: true });
   });
   const messages = [
