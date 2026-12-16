@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import {
   createReleaseMetadata,
   expectedReleaseTag,
+  releaseMetadataFilename,
   releaseTagForRevision,
   serializeReleaseMetadata,
   validateExactRevision,
@@ -66,12 +67,12 @@ if [ "$1" = audit ]; then exit 42; fi
 test("release metadata is derived from packed files and serializes deterministically", async (t) => {
   const fixture = await mkdtemp(join(tmpdir(), "mcp-release-metadata-"));
   const extractedPackageRoot = join(fixture, "package");
-  const artifactPath = join(fixture, "claude-obsidian-mcp-server-0.1.0.tgz");
+  const artifactPath = join(fixture, "nhangen-obsidian-mcp-0.1.0.tgz");
   const contract = "{\"contract_version\":\"1.0.0\"}\n";
   const artifact = Buffer.from("packed artifact bytes");
   await mkdir(extractedPackageRoot);
   await writeFile(join(extractedPackageRoot, "package.json"), JSON.stringify({
-    name: "@claude-obsidian/mcp-server",
+    name: "@nhangen/obsidian-mcp",
     version: "0.1.0",
   }));
   await writeFile(join(extractedPackageRoot, "contract.json"), contract);
@@ -90,12 +91,12 @@ test("release metadata is derived from packed files and serializes deterministic
     schema_version: 1,
     source_commit: "b".repeat(40),
     package: {
-      name: "@claude-obsidian/mcp-server",
+      name: "@nhangen/obsidian-mcp",
       version: "0.1.0",
     },
     contract_sha256: sha256(contract),
     artifact: {
-      filename: "claude-obsidian-mcp-server-0.1.0.tgz",
+      filename: "nhangen-obsidian-mcp-0.1.0.tgz",
       sha256: sha256(artifact),
     },
     tools: {
@@ -105,15 +106,17 @@ test("release metadata is derived from packed files and serializes deterministic
   };
   assert.deepEqual(metadata, expected);
   assert.equal(serializeReleaseMetadata(metadata), `${JSON.stringify(expected, null, 2)}\n`);
+  assert.equal(releaseMetadataFilename(metadata.artifact.filename), "nhangen-obsidian-mcp-0.1.0.release.json");
+  assert.throws(() => releaseMetadataFilename("nhangen-obsidian-mcp-0.1.0.zip"), /release artifact filename must end with \.tgz/);
 });
 
 test("release metadata records an exact release tag", async (t) => {
   const fixture = await mkdtemp(join(tmpdir(), "mcp-release-tag-metadata-"));
   const extractedPackageRoot = join(fixture, "package");
-  const artifactPath = join(fixture, "claude-obsidian-mcp-server-0.1.0.tgz");
+  const artifactPath = join(fixture, "nhangen-obsidian-mcp-0.1.0.tgz");
   await mkdir(extractedPackageRoot);
   await writeFile(join(extractedPackageRoot, "package.json"), JSON.stringify({
-    name: "@claude-obsidian/mcp-server",
+    name: "@nhangen/obsidian-mcp",
     version: "0.1.0",
   }));
   await writeFile(join(extractedPackageRoot, "contract.json"), "{}\n");
@@ -221,4 +224,5 @@ test("release runner rechecks the worktree and rebuilds immediately before packi
   assert.ok(buildIndex > secondCleanIndex);
   assert.ok(packIndex > buildIndex);
   assert.match(releaseScript, /releaseTag: releaseTagForRevision\(revision, sourceManifest\.version\)/);
+  assert.match(releaseScript, /releaseMetadataFilename\(packItems\[0\]\.filename\)/);
 });
