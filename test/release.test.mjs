@@ -144,15 +144,24 @@ test("release metadata records an exact release tag", async (t) => {
 });
 
 test("release workflow builds immutable revisions and only publishes pushed tags", async () => {
-  const workflowPath = existsSync(join(packageRoot, ".github/workflows/mcp-release.yml"))
-    ? join(packageRoot, ".github/workflows/mcp-release.yml")
-    : join(repositoryRoot, ".github/workflows/mcp-release.yml");
-  const workflow = await readFile(workflowPath, "utf8");
-  const [qualityJob, afterQuality] = workflow.slice(workflow.indexOf("\n  quality:")).split("\n  bundle:");
-  const [bundleJob, afterBundle] = afterQuality.split("\n  publish:");
-  const [publishJob, npmJob] = afterBundle.split("\n  publish-npm:");
+  const workflowDirectory = ".github/workflows";
+  const workflowRoot = existsSync(join(packageRoot, workflowDirectory)) ? packageRoot : repositoryRoot;
+  const [serverCi, release] = await Promise.all(
+    ["mcp-server-ci.yml", "mcp-release.yml"].map((file) => readFile(join(workflowRoot, workflowDirectory, file), "utf8")),
+  );
+  const [, serverJobs] = serverCi.split("\njobs:\n");
+  const [qualityJob, bundleJob] = serverJobs.split("\n  bundle:");
+  const [, publishJob, npmJob] = release.split(/\n  publish(?:-npm)?:/);
 
-  assert.match(workflow, /pull_request:/);
+  assert.match(serverCi, /^  pull_request:$/m);
+  assert.match(serverCi, /^  workflow_call:\n    inputs:\n      revision:/m);
+  assert.match(serverCi, /source_commit:\n\s+description: [^\n]+\n\s+value: \$\{\{ jobs\.bundle\.outputs\.source_commit \}\}/);
+  assert.doesNotMatch(serverCi, /^  publish(?:-npm)?:/m);
+  assert.doesNotMatch(release, /^  pull_request\s*:/m);
+  assert.match(release, /^on:\n  push:\n    tags:\n      - "mcp-v\*"\n  workflow_dispatch:/m);
+  assert.match(release, /^  verify-and-bundle:\n    uses: \.\/\.github\/workflows\/mcp-server-ci\.yml\n    with:\n      revision: \$\{\{ github\.event_name == 'workflow_dispatch' && inputs\.revision \|\| '' \}\}/m);
+  assert.match(qualityJob, /name: Server gate \(\$\{\{ matrix\.os \}\}, Node \$\{\{ matrix\.node \}\}\)/);
+  assert.match(qualityJob, /os: \[ubuntu-latest, macos-latest\]\n\s+node: \[22\.22\.3, 24\.9\.0\]/);
   assert.match(qualityJob, /name: Lint\n\s+run: npm run lint/);
   assert.match(qualityJob, /run: npm run test:coverage/);
   assert.match(bundleJob, /needs: quality/);
@@ -175,22 +184,29 @@ test("release workflow builds immutable revisions and only publishes pushed tags
   for (const runtimeFile of ["package.json", "dist/stdio.mjs", "dist/http.mjs", "dist/runtime-lock.json", ...bundledHelpers]) {
     assert.ok(requiredFiles.includes(runtimeFile), `release tarball check requires ${runtimeFile}`);
   }
-  assert.match(workflow, /inputs\.revision \|\| github\.sha/);
-  assert.match(workflow, /inputs\.revision \|\| github\.event_name == 'push' && github\.ref_name \|\| github\.sha/);
-  assert.match(workflow, /git merge-base --is-ancestor "\$GITHUB_SHA" origin\/master/);
+  for (const job of [qualityJob, bundleJob]) {
+    assert.match(job, /ref: \$\{\{ inputs\.revision \|\| github\.sha \}\}/);
+  }
+  const pushedReleaseTag = "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/mcp-v')";
+  assert.ok(bundleJob.includes(`Verify release source lineage\n        if: ${pushedReleaseTag}\n`));
+  assert.ok(bundleJob.includes(`RELEASE_REVISION: \${{ inputs.revision || ${pushedReleaseTag} && github.ref_name || github.sha }}`));
+  assert.match(bundleJob, /git merge-base --is-ancestor "\$GITHUB_SHA" origin\/master/);
+  assert.match(bundleJob, /source_commit: \$\{\{ steps\.source\.outputs\.commit \}\}/);
   assert.match(publishJob, /if: github\.event_name == 'push' && startsWith\(github\.ref, 'refs\/tags\/mcp-v'\)/);
-  assert.match(publishJob, /name: mcp-server-\$\{\{ needs\.bundle\.outputs\.source_commit \}\}/);
+  assert.match(publishJob, /needs: verify-and-bundle/);
   assert.match(publishJob, /GitHub Release \$RELEASE_TAG already exists/);
   assert.doesNotMatch(publishJob, /gh release upload|--clobber/);
   assert.match(publishJob, /name: Note skipped npm publish\n\s+if: vars\.MCP_NPM_PUBLISH_ENABLED != 'true'\n\s+run: echo "::notice::/);
   assert.match(npmJob, /if: github\.event_name == 'push' && startsWith\(github\.ref, 'refs\/tags\/mcp-v'\) && vars\.MCP_NPM_PUBLISH_ENABLED == 'true'/);
-  assert.match(npmJob, /needs: \[bundle, publish\]/);
+  assert.match(npmJob, /needs: \[verify-and-bundle, publish\]/);
   assert.match(npmJob, /environment: npm-release/);
   assert.match(npmJob, /id-token: write/);
-  assert.match(npmJob, /name: mcp-server-\$\{\{ needs\.bundle\.outputs\.source_commit \}\}/);
+  for (const job of [publishJob, npmJob]) {
+    assert.match(job, /name: mcp-server-\$\{\{ needs\.verify-and-bundle\.outputs\.source_commit \}\}/);
+    assert.match(job, /uses: actions\/download-artifact@\w+ # v8\.0\.1/);
+  }
   assert.match(npmJob, /npm publish --dry-run --ignore-scripts --access public "\$1"/);
   assert.match(npmJob, /npm publish --ignore-scripts --access public "\$1"/);
-  assert.match(workflow, /# v8\.0\.1/);
 });
 
 test("release runner rechecks the worktree and rebuilds immediately before packing", async () => {
