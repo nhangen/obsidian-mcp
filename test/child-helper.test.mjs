@@ -70,10 +70,19 @@ function readFirstLine(stream, timeoutMs = 5_000) {
   });
 }
 
+function childEnvWithoutCoverage() {
+  const env = { ...process.env };
+  delete env.NODE_V8_COVERAGE;
+  return env;
+}
+
 function spawnChildWithStderrGrandchild(grandchildCode) {
   const childScript = `
     const { spawn } = require("node:child_process");
+    const env = { ...process.env };
+    delete env.NODE_V8_COVERAGE;
     const grand = spawn(process.execPath, ["-e", ${JSON.stringify(grandchildCode)}], {
+      env,
       stdio: ["ignore", "pipe", "inherit"],
     });
     let buf = "";
@@ -86,6 +95,7 @@ function spawnChildWithStderrGrandchild(grandchildCode) {
     setInterval(() => {}, 10_000);
   `;
   return spawn(process.execPath, ["-e", childScript], {
+    env: childEnvWithoutCoverage(),
     stdio: ["pipe", "pipe", "pipe"],
   });
 }
@@ -94,7 +104,7 @@ test("stopChild escalates to SIGKILL and writes a forced-kill notice to stderr w
   const child = spawn(
     process.execPath,
     ["-e", "process.stdout.write('ready\\n'); setInterval(() => {}, 10_000);"],
-    { stdio: ["pipe", "pipe", "pipe"] },
+    { env: childEnvWithoutCoverage(), stdio: ["pipe", "pipe", "pipe"] },
   );
   t.after(() => {
     try {
@@ -197,6 +207,7 @@ test("stopChild rejects when a grandchild keeps stderr open past killWaitMs", as
 
 test("stopChild and closeWithin return immediately when the child has already exited", async () => {
   const exitedChild = spawn(process.execPath, ["-e", "process.exit(7)"], {
+    env: childEnvWithoutCoverage(),
     stdio: ["ignore", "ignore", "ignore"],
   });
   await once(exitedChild, "close");
@@ -213,7 +224,7 @@ test("stopChild and closeWithin return immediately when the child has already ex
   const signaledChild = spawn(
     process.execPath,
     ["-e", "process.stdout.write('ready\\n'); setInterval(() => {}, 10_000);"],
-    { stdio: ["pipe", "pipe", "pipe"] },
+    { env: childEnvWithoutCoverage(), stdio: ["pipe", "pipe", "pipe"] },
   );
   assert.equal(await readFirstLine(signaledChild.stdout), "ready");
   const closed = once(signaledChild, "close");
@@ -234,7 +245,7 @@ test("closeWithin rejects with a descriptive error and kills a child that stays 
   const child = spawn(
     process.execPath,
     ["-e", "process.stdout.write('ready\\n'); setInterval(() => {}, 10_000);"],
-    { stdio: ["pipe", "pipe", "pipe"] },
+    { env: childEnvWithoutCoverage(), stdio: ["pipe", "pipe", "pipe"] },
   );
   t.after(() => stopChild(child, { graceful: (c) => c.kill("SIGKILL"), waitMs: 500 }));
 
