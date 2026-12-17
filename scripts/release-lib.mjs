@@ -75,3 +75,10 @@ export async function createReleaseMetadata({
 export function serializeReleaseMetadata(metadata) {
   return `${JSON.stringify(metadata, null, 2)}\n`;
 }
+
+export function releaseMetadataFilename(artifactFilename) {
+  if (typeof artifactFilename !== "string" || !artifactFilename.endsWith(".tgz")) {
+    throw new Error("release artifact filename must end with .tgz");
+  }
+  return artifactFilename.replace(/\.tgz$/, ".release.json");
+}

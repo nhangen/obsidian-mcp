@@ -819,7 +819,7 @@ location /mcp {
 ### Upgrades, Compatibility, and Safe Rollback
 
 1. **Verification before cutover:**
-   - Download the target release tarball and `<version>.release.json` metadata asset.
+   - Download the target release tarball and `nhangen-obsidian-mcp-<version>.release.json` metadata asset.
    - Verify the tarball checksum against the release metadata `artifact.sha256`.
    - Extract into a versioned release directory: `/opt/obsidian-mcp/releases/<version>`.
    - Verify the extracted `contract.json` matches `contract_sha256`.

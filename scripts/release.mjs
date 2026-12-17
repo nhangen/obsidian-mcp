@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 
 import {
   createReleaseMetadata,
+  releaseMetadataFilename,
   releaseTagForRevision,
   serializeReleaseMetadata,
   validateExactRevision,
@@ -97,7 +98,7 @@ try {
     sourceCommit,
     releaseTag: releaseTagForRevision(revision, sourceManifest.version),
   });
-  const metadataName = packItems[0].filename.replace(/\.tgz$/, ".release.json");
+  const metadataName = releaseMetadataFilename(packItems[0].filename);
   await writeFile(join(outputRoot, metadataName), serializeReleaseMetadata(metadata));
 
   const files = (await readdir(outputRoot)).sort();

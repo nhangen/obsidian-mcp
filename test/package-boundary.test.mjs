@@ -1061,8 +1061,11 @@ test("extracted package builds, tests, and runs without sibling plugin or repo",
   });
 
   const releaseEntries = await readdir(join(extractedRoot, "release"));
-  assert.ok(releaseEntries.some((f) => f.endsWith(".tgz")), "release directory must contain a tarball");
-  assert.ok(releaseEntries.some((f) => f.endsWith(".release.json")), "release directory must contain release metadata");
+  const { version } = JSON.parse(await readFile(join(packageRoot, "package.json"), "utf8"));
+  assert.deepEqual(releaseEntries.sort(), [
+    `nhangen-obsidian-mcp-${version}.release.json`,
+    `nhangen-obsidian-mcp-${version}.tgz`,
+  ]);
 
   await writeFile(config, `---\nvault_path: ${vault}\n---\n`);
   const child = spawn(process.execPath, [join(extractedRoot, "dist", "stdio.mjs")], {
