@@ -3,8 +3,8 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { execFileSync, spawn } from "node:child_process";
-import { once } from "node:events";
 import { test } from "node:test";
+import { stopChild } from "./helpers/child.mjs";
 
 const packageRoot = resolve(dirname(new URL(import.meta.url).pathname), "..");
 const entrypoint = join(packageRoot, "src", "stdio.mjs");
@@ -169,8 +169,7 @@ for (const protocolVersion of promptFixtures.protocols.stdio) {
     const server = startStdioServer(configPath);
 
     t.after(async () => {
-      if (!server.child.killed) server.child.stdin.end();
-      await once(server.child, "close").catch(() => {});
+      await stopChild(server.child);
       await rm(root, { recursive: true, force: true });
     });
 
@@ -202,8 +201,7 @@ test("stdio server lists prompts via prompts/list", async (t) => {
   const server = startStdioServer(configPath);
 
   t.after(async () => {
-    if (!server.child.killed) server.child.stdin.end();
-    await once(server.child, "close").catch(() => {});
+    await stopChild(server.child);
     await rm(root, { recursive: true, force: true });
   });
 
@@ -233,8 +231,7 @@ test("stdio server returns prompt content via prompts/get for ask_vault_libraria
   const server = startStdioServer(configPath);
 
   t.after(async () => {
-    if (!server.child.killed) server.child.stdin.end();
-    await once(server.child, "close").catch(() => {});
+    await stopChild(server.child);
     await rm(root, { recursive: true, force: true });
   });
 
@@ -266,8 +263,7 @@ test("stdio server preserves the session summary provider contract via prompts/g
   const server = startStdioServer(configPath);
 
   t.after(async () => {
-    if (!server.child.killed) server.child.stdin.end();
-    await once(server.child, "close").catch(() => {});
+    await stopChild(server.child);
     await rm(root, { recursive: true, force: true });
   });
 
@@ -304,8 +300,7 @@ test("stdio server refuses the admin-only reorganize_vault prompt", async (t) =>
   const server = startStdioServer(configPath);
 
   t.after(async () => {
-    if (!server.child.killed) server.child.stdin.end();
-    await once(server.child, "close").catch(() => {});
+    await stopChild(server.child);
     await rm(root, { recursive: true, force: true });
   });
 

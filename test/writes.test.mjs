@@ -233,8 +233,7 @@ test("stdio server executes obsidian_keeper_save tool call", async (t) => {
   const server = startStdioServer(configPath);
 
   t.after(async () => {
-    if (!server.child.killed) server.child.stdin.end();
-    await once(server.child, "close").catch(() => {});
+    await stopChild(server.child);
     await rm(root, { recursive: true, force: true });
   });
 
@@ -309,8 +308,7 @@ test("stdio keeper save enforces resolved target semantics and input limits", as
   const server = startStdioServer(configPath);
 
   t.after(async () => {
-    if (!server.child.killed) server.child.stdin.end();
-    await once(server.child, "close").catch(() => {});
+    await stopChild(server.child);
     await rm(root, { recursive: true, force: true });
   });
 
@@ -374,8 +372,7 @@ test("stdio keeper save preserves committed status while surfacing lock release 
   const server = startStdioServer(configPath, { KEEPER_TEST_LOCK_RELEASE_FAIL: "1" });
 
   t.after(async () => {
-    if (!server.child.killed) server.child.stdin.end();
-    await once(server.child, "close").catch(() => {});
+    await stopChild(server.child);
     await rm(root, { recursive: true, force: true });
   });
 
@@ -401,8 +398,7 @@ test("stdio keeper save does not require daily_path", async (t) => {
   const server = startStdioServer(configPath);
 
   t.after(async () => {
-    if (!server.child.killed) server.child.stdin.end();
-    await once(server.child, "close").catch(() => {});
+    await stopChild(server.child);
     await rm(root, { recursive: true, force: true });
   });
 
@@ -441,8 +437,7 @@ test("stdio server executes obsidian_daily_append with skip_if_hash idempotency"
   const server = startStdioServer(configPath);
 
   t.after(async () => {
-    if (!server.child.killed) server.child.stdin.end();
-    await once(server.child, "close").catch(() => {});
+    await stopChild(server.child);
     await rm(root, { recursive: true, force: true });
   });
 
@@ -496,8 +491,7 @@ test("stdio daily append rejects abbreviation relations without writing or claim
   const { root, vaultPath, configPath } = await createFixtureVault();
   const server = startStdioServer(configPath);
   t.after(async () => {
-    if (!server.child.killed) server.child.stdin.end();
-    await once(server.child, "close").catch(() => {});
+    await stopChild(server.child);
     await rm(root, { recursive: true, force: true });
   });
 
@@ -547,10 +541,7 @@ test("stdio prefix conflict preserves existing pending recovery evidence", async
   let recoveryServer;
   t.after(async () => {
     for (const server of [faultServer, recoveryServer]) {
-      if (server?.child.exitCode === null) {
-        server.child.stdin.end();
-        await once(server.child, "close").catch(() => {});
-      }
+      if (server) await stopChild(server.child);
     }
     await rm(root, { recursive: true, force: true });
   });
@@ -577,7 +568,7 @@ test("stdio prefix conflict preserves existing pending recovery evidence", async
   assert.equal(first.result.isError, true);
   assert.equal(first.result.structuredContent.status, "partial");
   faultServer.child.stdin.end();
-  await once(faultServer.child, "close");
+  assert.deepEqual(await closeWithin(faultServer.child, 5_000, "fault server after EOF"), [0, null]);
 
   const idempotencyDirectory = join(vaultPath, ".obsidian", "keeper-idempotency");
   const records = await readdir(idempotencyDirectory);
@@ -613,8 +604,7 @@ test("stdio write validation rejects unsafe replay guards and calendar dates bef
   const { root, vaultPath, configPath } = await createFixtureVault();
   const server = startStdioServer(configPath);
   t.after(async () => {
-    if (!server.child.killed) server.child.stdin.end();
-    await once(server.child, "close").catch(() => {});
+    await stopChild(server.child);
     await rm(root, { recursive: true, force: true });
   });
   await server.request({
@@ -721,8 +711,7 @@ test("stdio daily append refuses target paths through a symlinked vault componen
   await symlink(outside, join(vaultPath, "Linked"), "dir");
   const server = startStdioServer(configPath);
   t.after(async () => {
-    if (!server.child.killed) server.child.stdin.end();
-    await once(server.child, "close").catch(() => {});
+    await stopChild(server.child);
     await rm(root, { recursive: true, force: true });
   });
   await server.request({
@@ -743,8 +732,7 @@ test("stdio daily append warns only when an explicit target parent was absent be
   const { root, vaultPath, configPath } = await createFixtureVault();
   const server = startStdioServer(configPath);
   t.after(async () => {
-    if (!server.child.killed) server.child.stdin.end();
-    await once(server.child, "close").catch(() => {});
+    await stopChild(server.child);
     await rm(root, { recursive: true, force: true });
   });
   await mkdir(join(vaultPath, "Projects", "Existing"));
@@ -773,8 +761,7 @@ test("stdio daily append uses configured daily_path and reports the written path
   const { root, vaultPath, configPath } = await createFixtureVault("Journal/Days");
   const server = startStdioServer(configPath);
   t.after(async () => {
-    if (!server.child.killed) server.child.stdin.end();
-    await once(server.child, "close").catch(() => {});
+    await stopChild(server.child);
     await rm(root, { recursive: true, force: true });
   });
 
@@ -797,8 +784,7 @@ test("stdio daily append takes an exact target_path with a hash gate, and keeper
   const { root, vaultPath, configPath } = await createFixtureVault();
   const server = startStdioServer(configPath);
   t.after(async () => {
-    if (!server.child.killed) server.child.stdin.end();
-    await once(server.child, "close").catch(() => {});
+    await stopChild(server.child);
     await rm(root, { recursive: true, force: true });
   });
   await server.request({
@@ -852,8 +838,7 @@ test("daily append init_content seeds an absent note, leaves an existing one alo
   await mkdir(stagingRoot);
   const server = startStdioServer(configPath, { TMPDIR: stagingRoot });
   t.after(async () => {
-    if (!server.child.killed) server.child.stdin.end();
-    await once(server.child, "close").catch(() => {});
+    await stopChild(server.child);
     await rm(root, { recursive: true, force: true });
   });
   await server.request({
@@ -907,8 +892,7 @@ test("target_path ignores a bad daily_path but session_link_date requires a vali
   await writeFile(configPath, (await readFile(configPath, "utf8")).replace(/^daily_path:.*$/m, "daily_path: ../escape/"), "utf8");
   const server = startStdioServer(configPath);
   t.after(async () => {
-    if (!server.child.killed) server.child.stdin.end();
-    await once(server.child, "close").catch(() => {});
+    await stopChild(server.child);
     await rm(root, { recursive: true, force: true });
   });
   await server.request({
@@ -933,8 +917,7 @@ test("find_notes matches every term of a multi-word query, not the whole phrase 
   const { root, vaultPath, configPath } = await createFixtureVault();
   const server = startStdioServer(configPath);
   t.after(async () => {
-    if (!server.child.killed) server.child.stdin.end();
-    await once(server.child, "close").catch(() => {});
+    await stopChild(server.child);
     await rm(root, { recursive: true, force: true });
   });
   await writeFile(join(vaultPath, "Projects", "TypeSafe outage.md"), "The obsidian mcp skill was down.\n", "utf8");
@@ -967,8 +950,7 @@ test("find_notes ignores hidden and build directories and non-markdown entries (
   const { root, vaultPath, configPath } = await createFixtureVault();
   const server = startStdioServer(configPath);
   t.after(async () => {
-    if (!server.child.killed) server.child.stdin.end();
-    await once(server.child, "close").catch(() => {});
+    await stopChild(server.child);
     await rm(root, { recursive: true, force: true });
   });
 
@@ -1010,8 +992,7 @@ test("find_notes scans notes successfully when non-markdown asset count exceeds 
   const { root, vaultPath, configPath } = await createFixtureVault();
   const server = startStdioServer(configPath);
   t.after(async () => {
-    if (!server.child.killed) server.child.stdin.end();
-    await once(server.child, "close").catch(() => {});
+    await stopChild(server.child);
     await rm(root, { recursive: true, force: true });
   });
 
@@ -1043,8 +1024,7 @@ test("find_notes reports SCAN_LIMIT when vault markdown size exceeds maxScanByte
   const { root, vaultPath, configPath } = await createFixtureVault();
   const server = startStdioServer(configPath);
   t.after(async () => {
-    if (!server.child.killed) server.child.stdin.end();
-    await once(server.child, "close").catch(() => {});
+    await stopChild(server.child);
     await rm(root, { recursive: true, force: true });
   });
 
@@ -1108,8 +1088,7 @@ test("stdio writes fail with a structured configuration error when daily_path is
         assert.deepEqual(outcome.affected_paths, []);
         await assert.rejects(readFile(join(vaultPath, "Daily", "2026-09-26.md"), "utf8"));
       } finally {
-        if (!server.child.killed) server.child.stdin.end();
-        await once(server.child, "close").catch(() => {});
+        await stopChild(server.child);
         await rm(root, { recursive: true, force: true });
       }
     });
@@ -1121,8 +1100,7 @@ test("stdio server rejects path traversal escape attempts", async (t) => {
   const server = startStdioServer(configPath);
 
   t.after(async () => {
-    if (!server.child.killed) server.child.stdin.end();
-    await once(server.child, "close").catch(() => {});
+    await stopChild(server.child);
     await rm(root, { recursive: true, force: true });
   });
 
@@ -1176,8 +1154,7 @@ test("stdio keeper save exposes the folder field in its advertised surface and a
   const server = startStdioServer(configPath);
 
   t.after(async () => {
-    if (!server.child.killed) server.child.stdin.end();
-    await once(server.child, "close").catch(() => {});
+    await stopChild(server.child);
     await rm(root, { recursive: true, force: true });
   });
 
@@ -1229,8 +1206,7 @@ test("stdio preserves recoverable partial keeper outcomes", async (t) => {
   await mkdir(join(vaultPath, "Blocked", "INDEX.md"), { recursive: true });
   const server = startStdioServer(configPath);
   t.after(async () => {
-    if (!server.child.killed) server.child.stdin.end();
-    await once(server.child, "close").catch(() => {});
+    await stopChild(server.child);
     await rm(root, { recursive: true, force: true });
   });
 
@@ -1262,11 +1238,7 @@ test("stdio recovers an insert when the keeper dies after writing the note", asy
   let recoveryServer;
   t.after(async () => {
     for (const server of [crashServer, recoveryServer]) {
-      if (!server) continue;
-      if (server.child.exitCode === null) {
-        server.child.stdin.end();
-        await once(server.child, "close").catch(() => {});
-      }
+      if (server) await stopChild(server.child);
     }
     await rm(root, { recursive: true, force: true });
   });
@@ -1295,7 +1267,7 @@ test("stdio recovers an insert when the keeper dies after writing the note", asy
   assert.match(await readFile(join(vaultPath, "Inbox", "Crash Recovery.md"), "utf8"), /Written before keeper death/);
 
   crashServer.child.stdin.end();
-  await once(crashServer.child, "close");
+  assert.deepEqual(await closeWithin(crashServer.child, 5_000, "crashed-keeper server after EOF"), [0, null]);
   recoveryServer = startStdioServer(configPath);
   await recoveryServer.request({
     jsonrpc: "2.0", id: 3, method: "initialize",
@@ -1320,11 +1292,7 @@ test("stdio recovers an append when the keeper dies after writing the section", 
   let recoveryServer;
   t.after(async () => {
     for (const server of [crashServer, recoveryServer]) {
-      if (!server) continue;
-      if (server.child.exitCode === null) {
-        server.child.stdin.end();
-        await once(server.child, "close").catch(() => {});
-      }
+      if (server) await stopChild(server.child);
     }
     await rm(root, { recursive: true, force: true });
   });
@@ -1349,7 +1317,7 @@ test("stdio recovers an append when the keeper dies after writing the section", 
   assert.equal(crashedOutcome.retryable, true);
 
   crashServer.child.stdin.end();
-  await once(crashServer.child, "close");
+  assert.deepEqual(await closeWithin(crashServer.child, 5_000, "crashed-keeper server after EOF"), [0, null]);
   recoveryServer = startStdioServer(configPath);
   await recoveryServer.request({
     jsonrpc: "2.0", id: 3, method: "initialize",
@@ -1376,11 +1344,7 @@ test("stdio does not skip a pending append that matches content from another key
   let recoveryServer;
   t.after(async () => {
     for (const server of [firstServer, crashServer, recoveryServer]) {
-      if (!server) continue;
-      if (server.child.exitCode === null) {
-        server.child.stdin.end();
-        await once(server.child, "close").catch(() => {});
-      }
+      if (server) await stopChild(server.child);
     }
     await rm(root, { recursive: true, force: true });
   });
@@ -1400,7 +1364,7 @@ test("stdio does not skip a pending append that matches content from another key
   assert.equal(first.result.isError, false);
   assert.equal(first.result.structuredContent.status, "committed");
   firstServer.child.stdin.end();
-  await once(firstServer.child, "close");
+  assert.deepEqual(await closeWithin(firstServer.child, 5_000, "first server after EOF"), [0, null]);
 
   crashServer = startStdioServer(configPath, { KEEPER_FAULT_INJECT: "before_append", KEEPER_FAULT_MODE: "crash" });
   await crashServer.request({
@@ -1418,7 +1382,7 @@ test("stdio does not skip a pending append that matches content from another key
   assert.equal(crashed.result.isError, true);
   assert.equal(JSON.parse(crashed.result.content[0].text).status, "partial");
   crashServer.child.stdin.end();
-  await once(crashServer.child, "close");
+  assert.deepEqual(await closeWithin(crashServer.child, 5_000, "crashed-keeper server after EOF"), [0, null]);
 
   recoveryServer = startStdioServer(configPath);
   await recoveryServer.request({
@@ -1445,7 +1409,7 @@ test("stdio timeout and cancellation never report false write success and keep s
   const retryServer = startStdioServer(configPath, { MCP_KEEPER_SAVE_TIMEOUT_MS: "5000" });
   let holder;
   t.after(async () => {
-    if (holder?.child.exitCode === null) holder.child.kill("SIGKILL");
+    if (holder) await stopChild(holder.child, { graceful: (c) => c.kill("SIGKILL"), waitMs: 500 });
     await Promise.all([stopChild(server.child), stopChild(retryServer.child)]);
     await rm(root, { recursive: true, force: true });
   });
@@ -1766,7 +1730,7 @@ test("MCP_DAILY_APPEND_TIMEOUT_MS caps daily appends independently of the other 
   const server = startStdioServer(configPath, { MCP_DAILY_APPEND_TIMEOUT_MS: "500", MCP_KEEPER_SAVE_TIMEOUT_MS: "60000", MCP_COMMIT_META_TIMEOUT_MS: "60000" });
   let holder;
   t.after(async () => {
-    if (holder?.child.exitCode === null) holder.child.kill("SIGKILL");
+    if (holder) await stopChild(holder.child, { graceful: (c) => c.kill("SIGKILL"), waitMs: 500 });
     await stopChild(server.child);
     await rm(root, { recursive: true, force: true });
   });
@@ -1838,8 +1802,7 @@ test("Streamable HTTP transport enforces scope gating on write tools", async (t)
   const url = await server.ready;
 
   t.after(async () => {
-    if (!server.child.killed) server.child.kill("SIGTERM");
-    await once(server.child, "close").catch(() => {});
+    await stopChild(server.child, { graceful: (c) => c.kill("SIGTERM") });
     await rm(root, { recursive: true, force: true });
   });
 
@@ -1958,8 +1921,7 @@ for (const [zone, offsetHours] of [["Etc/GMT+12", -12], ["Pacific/Kiritimati", 1
     ];
     t.after(async () => {
       for (const server of servers) {
-        if (!server.child.killed) server.child.stdin.end();
-        await once(server.child, "close").catch(() => {});
+        await stopChild(server.child);
       }
       await rm(root, { recursive: true, force: true });
     });

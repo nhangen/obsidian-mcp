@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { chmod, copyFile, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { spawn } from "node:child_process";
-import { once } from "node:events";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
 import { writeOutput } from "../src/stdio.mjs";
+import { stopChild } from "./helpers/child.mjs";
 
 const packageRoot = resolve(dirname(new URL(import.meta.url).pathname), "..");
 
@@ -92,8 +92,7 @@ exit 9
   });
   const next = collect(child);
   t.after(async () => {
-    if (child.exitCode === null) child.stdin.end();
-    await once(child, "close").catch(() => {});
+    await stopChild(child);
     await rm(fixture, { recursive: true, force: true });
   });
 
@@ -243,13 +242,7 @@ exit 9
   });
   const next = collect(child);
   t.after(async () => {
-    if (child.exitCode === null && child.signalCode === null) {
-      const closed = once(child, "close").catch(() => {});
-      child.stdin.end();
-      const timer = setTimeout(() => child.kill("SIGKILL"), 5_000);
-      await closed;
-      clearTimeout(timer);
-    }
+    await stopChild(child);
     await rm(fixture, { recursive: true, force: true });
   });
   child.stdin.write(`${JSON.stringify({
