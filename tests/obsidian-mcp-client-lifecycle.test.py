@@ -1117,6 +1117,58 @@ class ClientLifecycleTest(unittest.TestCase):
         self.assertIn("Permission denied", result.stderr)
         self.assertIn(str(parent), result.stderr)
 
+    def test_unsearchable_releases_directory_fails_dry_run_and_live_install(
+        self,
+    ) -> None:
+        if os.geteuid() == 0:
+            raise unittest.SkipTest("root ignores directory permissions")
+        self.install(self.bundle_a)
+        releases = self.prefix / "releases"
+        digest_b = sha256(self.bundle_b / "release.json")
+        releases.chmod(0o000)
+        try:
+            for mode in (("--dry-run",), ()):
+                with self.subTest(mode=mode):
+                    result = self.run_installer(
+                        self.bundle_b,
+                        "--bundle",
+                        str(self.bundle_b),
+                        *mode,
+                        expected=digest_b,
+                        check=False,
+                    )
+                    self.assertEqual(result.returncode, 64, result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
+                    self.assertTrue(result.stderr.startswith("obsidian-mcp-client: "))
+                    self.assertIn("Permission denied", result.stderr)
+                    self.assertIn(str(releases), result.stderr)
+        finally:
+            releases.chmod(0o755)
+
+    def test_unsearchable_prefix_parent_fails_dry_run(self) -> None:
+        if os.geteuid() == 0:
+            raise unittest.SkipTest("root ignores directory permissions")
+        parent = self.home / "unsearchable"
+        parent.mkdir()
+        self.prefix = parent / "client"
+        parent.chmod(0o000)
+        try:
+            result = self.run_installer(
+                self.bundle_a,
+                "--bundle",
+                str(self.bundle_a),
+                "--dry-run",
+                expected=sha256(self.bundle_a / "release.json"),
+                check=False,
+            )
+        finally:
+            parent.chmod(0o755)
+        self.assertEqual(result.returncode, 64, result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertTrue(result.stderr.startswith("obsidian-mcp-client: "))
+        self.assertIn("Permission denied", result.stderr)
+        self.assertIn(str(parent), result.stderr)
+
     def test_release_capture_defaults_must_be_literal_false(self) -> None:
         for name, value in (("zero", 0), ("null", None), ("omitted", "omitted")):
             with self.subTest(name=name):

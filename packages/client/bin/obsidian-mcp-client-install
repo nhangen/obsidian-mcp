@@ -402,6 +402,15 @@ def verify_contract(bundle: Path, metadata: dict) -> None:
         fail("release capture defaults are unsafe")
 
 
+def path_exists(path: Path) -> bool:
+    """Return True if path exists (including broken symlinks), False only if absent."""
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    return True
+
+
 def lexical_absolute(path: Path) -> Path:
     expanded = path.expanduser()
     if expanded.is_absolute():
@@ -413,10 +422,10 @@ def validate_path_ancestors(path: Path, label: str) -> None:
     current = Path(path.anchor)
     for part in path.parts[1:-1]:
         current /= part
-        if not current.exists() and not current.is_symlink():
-            continue
         try:
             item = current.lstat()
+        except FileNotFoundError:
+            continue
         except OSError as error:
             fail(f"cannot inspect {label}: {error.strerror}")
         if stat.S_ISLNK(item.st_mode):
@@ -458,7 +467,7 @@ def validate_prefix(prefix: Path, home: Path) -> Path:
         or prefix == normalized_home
         or prefix in normalized_home.parents
         or len(prefix.parts) <= 2
-        or (prefix.exists() and os.path.ismount(prefix))
+        or (path_exists(prefix) and os.path.ismount(prefix))
     ):
         fail("managed prefix is too broad")
     validate_path_ancestors(prefix, "managed prefix")
@@ -471,7 +480,7 @@ def validate_prefix(prefix: Path, home: Path) -> Path:
         parts = prefix.parts[1:]
     for part in parts:
         current /= part
-        if current.exists() or current.is_symlink():
+        if path_exists(current):
             item = current.lstat()
             if (
                 stat.S_ISLNK(item.st_mode)
@@ -498,7 +507,7 @@ def validate_managed_directory(path: Path, label: str) -> None:
 def validate_managed_parents(prefix: Path) -> None:
     validate_managed_directory(prefix, "managed prefix")
     releases = prefix / "releases"
-    if os.path.lexists(releases):
+    if path_exists(releases):
         if releases.is_symlink() or not releases.is_dir():
             fail("managed releases directory is unsafe")
         validate_managed_directory(releases, "managed releases directory")
@@ -600,7 +609,7 @@ def slot_map(
     result: dict[str, str | None] = {}
     for name in SLOTS:
         path = root / name
-        if not path.exists() and not path.is_symlink():
+        if not path_exists(path):
             result[name] = None
             continue
         if not path.is_symlink():
@@ -630,7 +639,7 @@ def replace_slot(root: Path, name: str, release_id: str | None) -> None:
         if destination.is_symlink():
             destination.unlink()
             fsync_dir(root)
-        elif destination.exists():
+        elif path_exists(destination):
             fail(f"managed slot is unsafe: {name}")
         return
     temporary.symlink_to(f"releases/{release_id}")
@@ -724,7 +733,7 @@ def validate_map(
 
 def recover(root: Path) -> None:
     path = root / JOURNAL
-    if not path.exists() and not path.is_symlink():
+    if not path_exists(path):
         return
     if (
         path.is_symlink()
@@ -819,7 +828,7 @@ def persist_release(
 ) -> None:
     release_id = metadata["releaseId"]
     destination = root / "releases" / release_id
-    if destination.exists() or destination.is_symlink():
+    if path_exists(destination):
         verify_installed_release(root, release_id, external_digest)
         return
     staging = root / f".release-{release_id}-{uuid.uuid4().hex}"
@@ -934,16 +943,18 @@ def lifecycle(args: argparse.Namespace) -> str:
     elif args.release_sha256 is not None:
         fail("--release-sha256 is only valid with --bundle")
     if args.dry_run:
-        if (prefix / JOURNAL).exists() or (prefix / JOURNAL).is_symlink():
+        if path_exists(prefix / JOURNAL):
             fail("dry run cannot proceed while recovery is required")
-        if os.path.lexists(prefix):
+        if path_exists(prefix):
             validate_managed_parents(prefix)
-        before = slot_map(prefix) if prefix.exists() else {name: None for name in SLOTS}
+        before = (
+            slot_map(prefix) if path_exists(prefix) else {name: None for name in SLOTS}
+        )
         release_id = metadata["releaseId"] if metadata else None
         after, _ = desired_state(operation, before, release_id)
         if operation == "install":
             destination = prefix / "releases" / release_id
-            if after == before or destination.exists() or destination.is_symlink():
+            if after == before or path_exists(destination):
                 verify_installed_release(prefix, release_id, args.release_sha256)
         return json.dumps(
             {
@@ -959,9 +970,8 @@ def lifecycle(args: argparse.Namespace) -> str:
     journal_path = prefix / JOURNAL
     if (
         operation != "install"
-        and not journal_path.exists()
-        and not journal_path.is_symlink()
-        and not any(os.path.lexists(prefix / name) for name in SLOTS)
+        and not path_exists(journal_path)
+        and not any(path_exists(prefix / name) for name in SLOTS)
     ):
         desired_state(operation, {name: None for name in SLOTS}, None)
 
