@@ -872,6 +872,42 @@ test("revived session re-arms idle TTL without a follow-up request (#221)", asyn
   await waitForStderr(server, /mcp-http-session .*"action":"closed".*"reason":"ttl-expired"/, 3000);
 });
 
+test("POST that completes before the TTL fires restarts the full idle TTL (#151)", async (t) => {
+  const { directory, config } = await fixture();
+  const bin = join(directory, "bin");
+  await mkdir(bin);
+  await writeFile(join(bin, "bash"), '#!/bin/sh\ncase "$1" in */commit-meta.sh) node -e \'setTimeout(()=>{}, 800)\' ;; esac\nexec /bin/bash "$@"\n');
+  await chmod(join(bin, "bash"), 0o755);
+  const server = startServer(config, {
+    PATH: `${bin}:${process.env.PATH}`,
+    MCP_HTTP_REQUEST_TIMEOUT_MS: "5000",
+    MCP_HTTP_SESSION_TTL_MS: "1500",
+    MCP_REPOSITORY_ROOTS: directory,
+  });
+  t.after(async () => { await server.stop(); await rm(directory, { recursive: true, force: true }); });
+  const url = await server.ready;
+  const bearer = token();
+  const initialized = await fetch(`${url}/mcp`, { method: "POST", headers: headers(url, bearer), body: JSON.stringify(initialize()) });
+  assert.equal(initialized.status, 200);
+  await initialized.text();
+  const sessionId = initialized.headers.get("mcp-session-id");
+  assert.ok(sessionId);
+
+  const callStartedAt = Date.now();
+  const res = await fetch(`${url}/mcp`, {
+    method: "POST",
+    headers: headers(url, bearer, { "Mcp-Session-Id": sessionId, "MCP-Protocol-Version": "2025-11-25" }),
+    body: JSON.stringify({ jsonrpc: "2.0", id: 10, method: "tools/call", params: { name: "obsidian_commit_meta", arguments: { repository: directory } } }),
+  });
+  assert.equal(res.status, 200);
+  await res.text();
+
+  await waitForStderr(server, /mcp-http-session .*"action":"closed".*"reason":"ttl-expired"/, 5000);
+  // Restarted on completion: at least 2300ms (800 + 1500). Timed from request start: about 1500ms.
+  // Measuring from before the call means runner delays only lengthen this.
+  assert.ok(Date.now() - callStartedAt > 2000);
+});
+
 test("rejected POST in flight across session TTL boundary does not revive session (#221)", async (t) => {
   const { directory, config } = await fixture();
   const server = startServer(config, {
