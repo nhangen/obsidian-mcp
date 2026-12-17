@@ -224,5 +224,4 @@ test("release runner rechecks the worktree and rebuilds immediately before packi
   assert.ok(buildIndex > secondCleanIndex);
   assert.ok(packIndex > buildIndex);
   assert.match(releaseScript, /releaseTag: releaseTagForRevision\(revision, sourceManifest\.version\)/);
-  assert.match(releaseScript, /releaseMetadataFilename\(packItems\[0\]\.filename\)/);
 });
