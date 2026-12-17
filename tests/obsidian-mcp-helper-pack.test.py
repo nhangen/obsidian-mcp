@@ -379,15 +379,37 @@ class PackerHelperValidationTest(unittest.TestCase):
                 "contractVersion": 1,
                 "commit": "abc",
             },
-            "release": {"tag": "v1", "sourceCommit": "abc"},
+            "release": {
+                "tag": "mcp-v1.0.0",
+                "url": "https://github.com/nhangen/obsidian-mcp/releases/tag/mcp-v1.0.0",
+                "sourceCommit": "abc",
+                "asset": {
+                    "name": "nhangen-obsidian-mcp-1.0.0.tgz",
+                    "url": "https://github.com/nhangen/obsidian-mcp/releases/download/mcp-v1.0.0/nhangen-obsidian-mcp-1.0.0.tgz",
+                },
+                "metadata": {
+                    "name": "nhangen-obsidian-mcp-1.0.0.release.json",
+                    "url": "https://github.com/nhangen/obsidian-mcp/releases/download/mcp-v1.0.0/nhangen-obsidian-mcp-1.0.0.release.json",
+                },
+            },
         }
+
+    def test_server_reference_accepts_the_live_catalog(self):
+        # CI downloads the release by these names before the client suite runs.
+        packer = self.load_packer()
+        catalog = json.loads(packer.CATALOG.read_text())
+        contract = (ROOT / "contract.json").read_bytes()
+        self.assertEqual(
+            packer.server_reference(catalog, contract)["release"],
+            catalog["release"]["tag"],
+        )
 
     def test_server_reference_rejects_nested_non_mapping_shapes(self):
         packer = self.load_packer()
         contract = b'{"contractVersion": 1}'
         valid = self.server_reference_inputs(contract)
         self.assertEqual(
-            packer.server_reference(valid, contract)["release"], "v1"
+            packer.server_reference(valid, contract)["release"], "mcp-v1.0.0"
         )
         for key, value in (
             ("contract", []),
@@ -400,6 +422,56 @@ class PackerHelperValidationTest(unittest.TestCase):
                 catalog[key] = value
                 with self.assertRaises(ValueError):
                     packer.server_reference(catalog, contract)
+
+    def test_server_reference_names_missing_tag_and_urls(self):
+        packer = self.load_packer()
+        contract = b'{"contractVersion": 1}'
+        for path, message in (
+            (("tag",), "release tag is missing"),
+            (("url",), "release.url does not match"),
+            (("asset", "url"), "release.asset.url does not match"),
+            (("metadata", "url"), "release.metadata.url does not match"),
+        ):
+            with self.subTest(path=path):
+                catalog = self.server_reference_inputs(contract)
+                parent = catalog["release"]
+                for key in path[:-1]:
+                    parent = parent[key]
+                del parent[path[-1]]
+                with self.assertRaisesRegex(ValueError, message):
+                    packer.server_reference(catalog, contract)
+
+    def test_server_reference_requires_exact_release_names(self):
+        packer = self.load_packer()
+        contract = b'{"contractVersion": 1}'
+        base = "https://github.com/nhangen/obsidian-mcp/releases/download/mcp-v1.0.0"
+        for field, name in (
+            ("asset", "nhangen-obsidian-mcp-1.0.00.tgz"),
+            ("asset", "nhangen-obsidian-mcp-11.0.0.tgz"),
+            ("asset", "nhangen-obsidian-mcp-1.0.0.release.json"),
+            ("metadata", "nhangen-obsidian-mcp-1.0.0-rc.1.release.json"),
+            ("metadata", "nhangen-obsidian-mcp-1.0.0.tgz"),
+        ):
+            with self.subTest(field=field, name=name):
+                catalog = self.server_reference_inputs(contract)
+                catalog["release"][field] = {"name": name, "url": f"{base}/{name}"}
+                with self.assertRaisesRegex(
+                    ValueError, f"release.{field}.name does not match"
+                ):
+                    packer.server_reference(catalog, contract)
+
+    def test_server_reference_rejects_non_mapping_release_entries(self):
+        packer = self.load_packer()
+        contract = b'{"contractVersion": 1}'
+        for field in ("asset", "metadata"):
+            for value in ([], None):
+                with self.subTest(field=field, value=value):
+                    catalog = self.server_reference_inputs(contract)
+                    catalog["release"][field] = value
+                    with self.assertRaisesRegex(
+                        ValueError, f"release.{field} must be a JSON object"
+                    ):
+                        packer.server_reference(catalog, contract)
 
     def test_server_reference_rejects_hash_matched_non_mapping_contract(self):
         packer = self.load_packer()
