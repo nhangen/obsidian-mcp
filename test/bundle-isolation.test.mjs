@@ -52,7 +52,7 @@ function collectLines(child) {
   };
 }
 
-test("dist/stdio.mjs stays unbundled and shares a single SDK instance with dist/http.mjs", async () => {
+test("dist/stdio.mjs stays unbundled and shares a single SDK instance with dist/http.mjs", async (t) => {
   const stdioSource = await readFile(join(packageRoot, "dist", "stdio.mjs"), "utf8");
   const httpSource = await readFile(join(packageRoot, "dist", "http.mjs"), "utf8");
 
@@ -61,8 +61,24 @@ test("dist/stdio.mjs stays unbundled and shares a single SDK instance with dist/
   assert.match(httpSource, /from\s+["']\.\/stdio\.mjs["']/);
   assert.match(httpSource, /from\s+["']@modelcontextprotocol\/server["']/);
 
-  const server = createServer();
-  assert.equal(server instanceof McpServer, true);
+  const fixture = await mkdtemp(join(tmpdir(), "mcp-sdk-instance-"));
+  const vault = join(fixture, "vault");
+  const config = join(fixture, "obsidian.local.md");
+  t.after(async () => {
+    await rm(fixture, { recursive: true, force: true });
+  });
+  await mkdir(vault, { recursive: true });
+  await writeFile(config, `---\nvault_path: ${vault}\ndaily_path: Daily/\n---\n`);
+
+  const previousConfig = process.env.OBSIDIAN_LOCAL_MD;
+  process.env.OBSIDIAN_LOCAL_MD = config;
+  try {
+    const server = createServer();
+    assert.equal(server instanceof McpServer, true);
+  } finally {
+    if (previousConfig === undefined) delete process.env.OBSIDIAN_LOCAL_MD;
+    else process.env.OBSIDIAN_LOCAL_MD = previousConfig;
+  }
 });
 
 test("dist/bundle/stdio.mjs is self-contained and serves initialize + tools/list without node_modules", async (t) => {
