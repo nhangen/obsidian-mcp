@@ -423,6 +423,19 @@ class PackerHelperValidationTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     packer.server_reference(catalog, contract)
 
+    def test_server_reference_rejects_non_mapping_release_entries(self):
+        packer = self.load_packer()
+        contract = b'{"contractVersion": 1}'
+        for field in ("asset", "metadata"):
+            for value in ([], None):
+                with self.subTest(field=field, value=value):
+                    catalog = self.server_reference_inputs(contract)
+                    catalog["release"][field] = value
+                    with self.assertRaisesRegex(
+                        ValueError, f"release.{field} must be a JSON object"
+                    ):
+                        packer.server_reference(catalog, contract)
+
     def test_server_reference_rejects_hash_matched_non_mapping_contract(self):
         packer = self.load_packer()
         contract = b"[]"
