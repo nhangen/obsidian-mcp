@@ -567,7 +567,8 @@ test("stdio prefix conflict preserves existing pending recovery evidence", async
   }, 2);
   assert.equal(first.result.isError, true);
   assert.equal(first.result.structuredContent.status, "partial");
-  await stopChild(faultServer.child);
+  faultServer.child.stdin.end();
+  assert.deepEqual(await closeWithin(faultServer.child, 5_000, "fault server after EOF"), [0, null]);
 
   const idempotencyDirectory = join(vaultPath, ".obsidian", "keeper-idempotency");
   const records = await readdir(idempotencyDirectory);
@@ -1265,7 +1266,8 @@ test("stdio recovers an insert when the keeper dies after writing the note", asy
   assert.match(crashedOutcome.recovery.action, /^do not rewrite the note; retry with the same idempotency_key to finish INDEX/);
   assert.match(await readFile(join(vaultPath, "Inbox", "Crash Recovery.md"), "utf8"), /Written before keeper death/);
 
-  await stopChild(crashServer.child);
+  crashServer.child.stdin.end();
+  assert.deepEqual(await closeWithin(crashServer.child, 5_000, "crashed-keeper server after EOF"), [0, null]);
   recoveryServer = startStdioServer(configPath);
   await recoveryServer.request({
     jsonrpc: "2.0", id: 3, method: "initialize",
@@ -1314,7 +1316,8 @@ test("stdio recovers an append when the keeper dies after writing the section", 
   assert.equal(crashedOutcome.recovery.required, true);
   assert.equal(crashedOutcome.retryable, true);
 
-  await stopChild(crashServer.child);
+  crashServer.child.stdin.end();
+  assert.deepEqual(await closeWithin(crashServer.child, 5_000, "crashed-keeper server after EOF"), [0, null]);
   recoveryServer = startStdioServer(configPath);
   await recoveryServer.request({
     jsonrpc: "2.0", id: 3, method: "initialize",
@@ -1360,7 +1363,8 @@ test("stdio does not skip a pending append that matches content from another key
   }, 2);
   assert.equal(first.result.isError, false);
   assert.equal(first.result.structuredContent.status, "committed");
-  await stopChild(firstServer.child);
+  firstServer.child.stdin.end();
+  assert.deepEqual(await closeWithin(firstServer.child, 5_000, "first server after EOF"), [0, null]);
 
   crashServer = startStdioServer(configPath, { KEEPER_FAULT_INJECT: "before_append", KEEPER_FAULT_MODE: "crash" });
   await crashServer.request({
@@ -1377,7 +1381,8 @@ test("stdio does not skip a pending append that matches content from another key
   }, 4);
   assert.equal(crashed.result.isError, true);
   assert.equal(JSON.parse(crashed.result.content[0].text).status, "partial");
-  await stopChild(crashServer.child);
+  crashServer.child.stdin.end();
+  assert.deepEqual(await closeWithin(crashServer.child, 5_000, "crashed-keeper server after EOF"), [0, null]);
 
   recoveryServer = startStdioServer(configPath);
   await recoveryServer.request({
