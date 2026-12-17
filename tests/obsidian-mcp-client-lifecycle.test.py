@@ -1122,6 +1122,35 @@ class ClientLifecycleTest(unittest.TestCase):
     ) -> None:
         if os.geteuid() == 0:
             raise unittest.SkipTest("root ignores directory permissions")
+        self.prefix.mkdir(parents=True, mode=0o700)
+        releases = self.prefix / "releases"
+        releases.mkdir(mode=0o755)
+        digest_b = sha256(self.bundle_b / "release.json")
+        releases.chmod(0o000)
+        try:
+            for mode in (("--dry-run",), ()):
+                with self.subTest(mode=mode):
+                    result = self.run_installer(
+                        self.bundle_b,
+                        "--bundle",
+                        str(self.bundle_b),
+                        *mode,
+                        expected=digest_b,
+                        check=False,
+                    )
+                    self.assertEqual(result.returncode, 64, result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
+                    self.assertTrue(result.stderr.startswith("obsidian-mcp-client: "))
+                    self.assertIn("Permission denied", result.stderr)
+                    self.assertIn(str(releases), result.stderr)
+        finally:
+            releases.chmod(0o755)
+
+    def test_unsearchable_releases_directory_with_current_slot_fails_dry_run_and_live_install(
+        self,
+    ) -> None:
+        if os.geteuid() == 0:
+            raise unittest.SkipTest("root ignores directory permissions")
         self.install(self.bundle_a)
         releases = self.prefix / "releases"
         digest_b = sha256(self.bundle_b / "release.json")

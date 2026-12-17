@@ -507,10 +507,13 @@ def validate_managed_directory(path: Path, label: str) -> None:
 def validate_managed_parents(prefix: Path) -> None:
     validate_managed_directory(prefix, "managed prefix")
     releases = prefix / "releases"
-    if path_exists(releases):
-        if releases.is_symlink() or not releases.is_dir():
-            fail("managed releases directory is unsafe")
-        validate_managed_directory(releases, "managed releases directory")
+    try:
+        item = releases.lstat()
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(item.st_mode) or not stat.S_ISDIR(item.st_mode):
+        fail("managed releases directory is unsafe")
+    validate_managed_directory(releases, "managed releases directory")
 
 
 def fsync_dir(path: Path) -> None:
@@ -576,7 +579,11 @@ def verify_installed_release(
     if not HEX64.fullmatch(release_id):
         fail("managed release identity is invalid")
     release = root / "releases" / release_id
-    if release.is_symlink() or not release.is_dir():
+    try:
+        item = release.lstat()
+    except FileNotFoundError:
+        fail("managed release is missing or unsafe")
+    if stat.S_ISLNK(item.st_mode) or not stat.S_ISDIR(item.st_mode):
         fail("managed release is missing or unsafe")
     trust = read_trust_record(release, release_id)
     trusted_digest = trust.get("externalReleaseJsonSha256")
@@ -733,12 +740,14 @@ def validate_map(
 
 def recover(root: Path) -> None:
     path = root / JOURNAL
-    if not path_exists(path):
+    try:
+        item = path.lstat()
+    except FileNotFoundError:
         return
     if (
-        path.is_symlink()
-        or not path.is_file()
-        or stat.S_IMODE(path.stat().st_mode) != 0o600
+        stat.S_ISLNK(item.st_mode)
+        or not stat.S_ISREG(item.st_mode)
+        or stat.S_IMODE(item.st_mode) != 0o600
     ):
         fail("transition journal is unsafe")
     journal = read_json_bytes(
