@@ -178,6 +178,22 @@ export function resolveServerLauncher(currentFile = fileURLToPath(import.meta.ur
 
 const MAX_SYMLINK_HOPS = 40;
 
+// resolve() and join() collapse ".." as text, but the OS applies it after
+// following symlinks, so resolve the directory through realpath instead.
+async function resolveParentDirectory(path) {
+  const parent = dirname(path);
+  const name = basename(path);
+  try {
+    return join(await realpath(parent), name);
+  } catch (err) {
+    // ".." out of a missing directory leads nowhere, so there is no target to write.
+    if (err?.code !== "ENOENT" || name === "..") {
+      throw err;
+    }
+  }
+  return join(await resolveParentDirectory(parent), name);
+}
+
 async function resolveWritableConfigPath(requestedPath) {
   // rename() would replace a symlink (e.g. into a dotfiles repo) with a plain
   // file, so follow any symlink chain even when the final target doesn't exist yet.
@@ -206,7 +222,9 @@ async function resolveWritableConfigPath(requestedPath) {
     }
 
     const linkTarget = await readlink(current);
-    current = resolve(dirname(current), linkTarget);
+    current = await resolveParentDirectory(
+      isAbsolute(linkTarget) ? linkTarget : `${dirname(current)}/${linkTarget}`,
+    );
   }
 
   throw Object.assign(new Error(`Too many levels of symbolic links: ${requestedPath}`), { code: "ELOOP" });
