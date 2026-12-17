@@ -81,8 +81,9 @@ function loadHttpConfiguration() {
   };
 }
 
-function jsonResponse(status, code, message, headers = {}) {
-  const body = JSON.stringify({ jsonrpc: "2.0", error: { code, message }, id: null });
+function jsonResponse(status, code, message, headers = {}, data) {
+  const error = data === undefined ? { code, message } : { code, message, data };
+  const body = JSON.stringify({ jsonrpc: "2.0", error, id: null });
   return new Response(body, {
     status,
     headers: { "Content-Type": "application/json", ...headers },
@@ -587,7 +588,9 @@ async function sendWebResponse(response, res, maximumBytes, signal) {
 function sendBoundaryError(error, res) {
   const response = error instanceof HttpBoundaryError
     ? jsonResponse(error.status, error.code, error.message, error.status === 405 ? { Allow: "GET, POST, DELETE" } : {})
-    : jsonResponse(500, -32603, "Internal server error");
+    : error?.code === "CONFIG_INVALID" && typeof error?.publicDetail === "string"
+      ? jsonResponse(500, -32603, error.publicDetail, {}, { code: error.code, detail: error.publicDetail })
+      : jsonResponse(500, -32603, "Internal server error");
   return sendWebResponse(response, res, 64 * 1024);
 }
 
