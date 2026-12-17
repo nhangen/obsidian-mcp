@@ -558,8 +558,9 @@ test("supports repeatable and platform-delimited --repo-root", async (t) => {
 test("synthetic configuration is cleaned up on server exit", async () => {
   const staging = await mkdtemp(join(tmpdir(), "mcp-staging-tmp-"));
   const vault = await mkdtemp(join(tmpdir(), "mcp-staging-vault-"));
+  let server;
   try {
-    const server = startCliServer(["--vault", vault], { TMPDIR: staging });
+    server = startCliServer(["--vault", vault], { TMPDIR: staging });
     await server.request(
       {
         jsonrpc: "2.0",
@@ -584,6 +585,7 @@ test("synthetic configuration is cleaned up on server exit", async () => {
 
     assert.ok(!existsSync(join(staging, mcpDirs[0])));
   } finally {
+    if (server) await stopChild(server.child);
     await rm(staging, { recursive: true, force: true });
     await rm(vault, { recursive: true, force: true });
   }
