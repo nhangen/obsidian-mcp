@@ -294,6 +294,73 @@ with tempfile.TemporaryDirectory() as directory:
     assert manifest["readBridge"] == catalog["server"]["readHttpBridge"]
 PY
 
+python3 - "$PACK" "$ROOT/packages/client/catalog.json" "$ROOT/contract.json" <<'PY'
+import copy
+import importlib.util
+import json
+import pathlib
+import sys
+
+spec = importlib.util.spec_from_file_location("catalog_release_consistency", sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+
+catalog = json.loads(pathlib.Path(sys.argv[2]).read_text())
+contract_bytes = pathlib.Path(sys.argv[3]).read_bytes()
+
+assert module.server_reference(catalog, contract_bytes)["release"] == catalog["release"]["tag"]
+
+def expect_error(mutate, expected_fragment, label):
+    mutated = copy.deepcopy(catalog)
+    mutate(mutated)
+    try:
+        module.server_reference(mutated, contract_bytes)
+    except ValueError as error:
+        assert expected_fragment in str(error), (label, str(error))
+    else:
+        raise AssertionError(f"server_reference accepted {label}")
+
+expect_error(
+    lambda c: c["release"].update({"url": "https://github.com/nhangen/obsidian-mcp/releases/tag/mcp-v0.0.0"}),
+    "release.url",
+    "stale release.url",
+)
+expect_error(
+    lambda c: c["release"]["asset"].update({"name": "nhangen-obsidian-mcp-0.0.0.tgz"}),
+    "release.asset.name",
+    "stale asset.name",
+)
+expect_error(
+    lambda c: c["release"]["asset"].update({
+        "url": f"https://github.com/nhangen/obsidian-mcp/releases/download/mcp-v0.0.0/{c['release']['asset']['name']}"
+    }),
+    "release.asset.url",
+    "stale asset.url",
+)
+expect_error(
+    lambda c: c["release"]["metadata"].update({"name": "nhangen-obsidian-mcp-0.0.0.release.json"}),
+    "release.metadata.name",
+    "stale metadata.name",
+)
+expect_error(
+    lambda c: c["release"]["metadata"].update({
+        "url": f"https://github.com/nhangen/obsidian-mcp/releases/download/mcp-v0.0.0/{c['release']['metadata']['name']}"
+    }),
+    "release.metadata.url",
+    "stale metadata.url",
+)
+expect_error(
+    lambda c: c["release"].update({"tag": c["release"]["tag"].removeprefix("mcp-v")}),
+    "must start with 'mcp-v'",
+    "non-mcp-v tag",
+)
+expect_error(
+    lambda c: c["release"].update({"tag": "mcp-v"}),
+    "missing a version suffix",
+    "empty version suffix in release.tag",
+)
+PY
+
 fake_bin="$tmp/bin"
 fake_home="$tmp/home"
 mkdir -p "$fake_bin" "$fake_home"
