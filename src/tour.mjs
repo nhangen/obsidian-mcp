@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { constants, existsSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { copyFile, mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { copyFile, lstat, mkdir, readdir, readFile, readlink, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import * as readline from "node:readline/promises";
@@ -176,15 +176,66 @@ export function resolveServerLauncher(currentFile = fileURLToPath(import.meta.ur
   return npx;
 }
 
-export async function upsertJsonMcpServerConfig(requestedPath, serverEntry, options = {}) {
-  // rename() would replace a symlink (e.g. into a dotfiles repo) with a plain
-  // file, so write to the file the link points at.
-  let configPath = requestedPath;
+const MAX_SYMLINK_HOPS = 40;
+
+// resolve() and join() collapse ".." as text, but the OS applies it after
+// following symlinks, so resolve the directory through realpath instead.
+async function resolveParentDirectory(path) {
+  const parent = dirname(path);
+  const name = basename(path);
   try {
-    configPath = await realpath(requestedPath);
-  } catch {
-    // Config may not exist yet; use the requested path.
+    return join(await realpath(parent), name);
+  } catch (err) {
+    // ".." out of a missing directory leads nowhere, so there is no target to write.
+    // A missing Windows drive root is its own parent, so stop there too.
+    if (err?.code !== "ENOENT" || name === ".." || parent === path) {
+      throw err;
+    }
   }
+  return join(await resolveParentDirectory(parent), name);
+}
+
+async function resolveWritableConfigPath(requestedPath) {
+  // rename() would replace a symlink (e.g. into a dotfiles repo) with a plain
+  // file, so follow any symlink chain even when the final target doesn't exist yet.
+  try {
+    return await realpath(requestedPath);
+  } catch (err) {
+    if (err?.code !== "ENOENT") {
+      throw err;
+    }
+  }
+
+  let current = await resolveParentDirectory(requestedPath);
+  for (let hop = 0; hop < MAX_SYMLINK_HOPS; hop += 1) {
+    let st;
+    try {
+      st = await lstat(current);
+    } catch (err) {
+      if (err?.code === "ENOENT") {
+        return current;
+      }
+      throw err;
+    }
+
+    if (!st.isSymbolicLink()) {
+      return current;
+    }
+
+    const linkTarget = await readlink(current);
+    if (/\/\.?$/.test(linkTarget)) {
+      throw Object.assign(new Error(`Config link points at a directory path: ${current} -> ${linkTarget}`), { code: "EISDIR" });
+    }
+    current = await resolveParentDirectory(
+      isAbsolute(linkTarget) ? linkTarget : `${dirname(current)}/${linkTarget}`,
+    );
+  }
+
+  throw Object.assign(new Error(`Too many levels of symbolic links: ${requestedPath}`), { code: "ELOOP" });
+}
+
+export async function upsertJsonMcpServerConfig(requestedPath, serverEntry, options = {}) {
+  const configPath = await resolveWritableConfigPath(requestedPath);
   let config = {};
   let content;
   let originalMode = 0o600;
