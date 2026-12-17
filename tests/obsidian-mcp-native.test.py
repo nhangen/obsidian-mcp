@@ -10662,6 +10662,187 @@ raise SystemExit(namespace['main']())
             [self.head()],
         )
 
+    def test_stop_watch_miss_write_failure_preserves_state_and_retries(self):
+        self.stop_watched_then_two_commits()
+        before = self.watched_state()["git_watch"]
+        self.assertNotEqual(before["head"], self.head())
+
+        native = self.load_native()
+        home, profile = native.load_profile(self.home)
+        with mock.patch.object(
+            native, "atomic_write", side_effect=OSError("fixture write failure")
+        ):
+            output = native.hook(
+                home, profile, self.event("Stop", stop_hook_active=True)
+            )
+
+        self.assertEqual(output, {"systemMessage": native.WATCH_UNAVAILABLE})
+        state = self.watched_state()
+        self.assertEqual(state["git_watch"], before)
+        self.assertNotIn("watch_misses", state)
+        self.assertEqual(state["snapshots"], {})
+        self.assertEqual(state["commits"], {})
+        self.assertTrue(state["stop_watched"])
+
+        [line] = (self.home / "watch-resolutions.jsonl").read_text().splitlines()
+        first_record = json.loads(line)
+        self.assertEqual(first_record["status"], "not_captured")
+        self.assertEqual(first_record["source"], "watcher")
+        self.assertEqual(first_record["before"]["capture_error"], "COMMIT_AMBIGUOUS")
+        self.assertEqual(first_record["observed_head"], self.head())
+
+        retry = self.hook("Stop", stop_hook_active=True)
+        self.assertEqual(
+            retry, {"systemMessage": native.WATCH_MISSED + "COMMIT_AMBIGUOUS"}
+        )
+        after = self.watched_state()
+        self.assertEqual(after["git_watch"]["head"], self.head())
+        self.assertTrue(after["stop_watched"])
+        [miss] = after["watch_misses"]
+        self.assertEqual(miss["snapshot"], first_record["snapshot"])
+        self.assertTrue(miss["journaled"])
+        self.assertEqual(miss["before"]["capture_error"], "COMMIT_AMBIGUOUS")
+
+        lines = (self.home / "watch-resolutions.jsonl").read_text().splitlines()
+        self.assertEqual(len(lines), 2)
+        second_record = json.loads(lines[1])
+        self.assertEqual(second_record["snapshot"], first_record["snapshot"])
+        self.assertEqual(second_record["status"], "not_captured")
+
+        self.watched_bash("make more", lambda: self.empty_commit("three"))
+        self.assertEqual(
+            [entry["event"]["commit"] for entry in self.watched_state()["commits"].values()],
+            [self.head()],
+        )
+
+    def test_stop_watch_miss_transient_write_failure_clears_stop_watched_without_advancing(
+        self,
+    ):
+        path = self.stop_watched_then_two_commits()
+        prior_miss = {
+            "snapshot": "prior-miss",
+            "status": "not_captured",
+            "source": "watcher",
+            "journaled": True,
+        }
+        seeded = self.watched_state()
+        seeded["watch_misses"] = [prior_miss]
+        path.write_text(json.dumps(seeded))
+        before = seeded["git_watch"]
+
+        native = self.load_native()
+        home, profile = native.load_profile(self.home)
+        real_write = native.atomic_write
+        remaining = 1
+
+        def fail_first_write(target, content, *args, **kwargs):
+            nonlocal remaining
+            if remaining > 0:
+                remaining -= 1
+                raise OSError("fixture transient write failure")
+            return real_write(target, content, *args, **kwargs)
+
+        with mock.patch.object(native, "atomic_write", side_effect=fail_first_write):
+            output = native.hook(
+                home, profile, self.event("Stop", stop_hook_active=True)
+            )
+
+        self.assertEqual(remaining, 0)
+        self.assertEqual(output, {"systemMessage": native.WATCH_UNAVAILABLE})
+        state = self.watched_state()
+        self.assertNotIn("stop_watched", state)
+        self.assertEqual(state["git_watch"], before)
+        self.assertEqual(state["watch_misses"], [prior_miss])
+        self.assertEqual(state["snapshots"], {})
+        self.assertEqual(state["commits"], {})
+
+        [line] = (self.home / "watch-resolutions.jsonl").read_text().splitlines()
+        first_record = json.loads(line)
+        self.assertEqual(first_record["before"]["capture_error"], "COMMIT_AMBIGUOUS")
+
+        retry = self.hook("Stop", stop_hook_active=True)
+        self.assertEqual(
+            retry, {"systemMessage": native.WATCH_MISSED + "COMMIT_AMBIGUOUS"}
+        )
+        after = self.watched_state()
+        self.assertEqual(after["git_watch"]["head"], self.head())
+        self.assertTrue(after["stop_watched"])
+        self.assertEqual(len(after["watch_misses"]), 2)
+        self.assertEqual(after["watch_misses"][0], prior_miss)
+        self.assertEqual(
+            after["watch_misses"][1]["snapshot"], first_record["snapshot"]
+        )
+        self.assertTrue(after["watch_misses"][1]["journaled"])
+
+        lines = (self.home / "watch-resolutions.jsonl").read_text().splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(json.loads(lines[1])["snapshot"], first_record["snapshot"])
+
+        self.watched_bash("make more", lambda: self.empty_commit("three"))
+        self.assertEqual(
+            [entry["event"]["commit"] for entry in self.watched_state()["commits"].values()],
+            [self.head()],
+        )
+
+    def test_post_tool_watch_miss_write_failure_preserves_state_and_retries(self):
+        self.configure()
+        self.empty_commit("base")
+        self.hook("UserPromptSubmit", prompt="work")
+        before = self.watched_state()["git_watch"]
+        args = dict(
+            tool_name="Bash",
+            tool_use_id="watched-call",
+            tool_input={"command": "make release"},
+        )
+        self.hook("PreToolUse", **args)
+        self.empty_commit("one")
+        self.empty_commit("two")
+
+        native = self.load_native()
+        home, profile = native.load_profile(self.home)
+        with mock.patch.object(
+            native, "atomic_write", side_effect=OSError("fixture write failure")
+        ):
+            after = native.hook(
+                home,
+                profile,
+                self.event("PostToolUse", **args, tool_response={"exit_code": 0}),
+            )
+
+        self.assertEqual(
+            after["hookSpecificOutput"]["additionalContext"], native.WATCH_UNAVAILABLE
+        )
+        state = self.watched_state()
+        self.assertEqual(state["git_watch"], before)
+        self.assertNotIn("watch_misses", state)
+        self.assertEqual(state["snapshots"], {})
+        self.assertEqual(state["commits"], {})
+
+        [line] = (self.home / "watch-resolutions.jsonl").read_text().splitlines()
+        first_record = json.loads(line)
+        self.assertEqual(first_record["before"]["capture_error"], "COMMIT_AMBIGUOUS")
+
+        retry_after = self.hook(
+            "PostToolUse",
+            tool_name="Bash",
+            tool_use_id="retry-call",
+            tool_input={"command": "ls"},
+            tool_response={"exit_code": 0},
+        )
+        self.assertIn(
+            native.WATCH_MISSED + "COMMIT_AMBIGUOUS",
+            retry_after["hookSpecificOutput"]["additionalContext"],
+        )
+        recovered = self.watched_state()
+        self.assertEqual(recovered["git_watch"]["head"], self.head())
+        [miss] = recovered["watch_misses"]
+        self.assertEqual(miss["snapshot"], first_record["snapshot"])
+        self.assertTrue(miss["journaled"])
+
+        lines = (self.home / "watch-resolutions.jsonl").read_text().splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(json.loads(lines[1])["snapshot"], first_record["snapshot"])
+
 
 class OutsideCommitTest(NativeCaptureFixture):
     expected_rewrite_decision = None
