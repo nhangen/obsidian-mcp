@@ -173,10 +173,8 @@ def server_reference(catalog: dict, contract_bytes: bytes) -> dict[str, str]:
     if not version:
         fail(f"catalog release.tag is missing a version suffix: {tag!r}")
     release_url = release.get("url")
-    if (
-        not isinstance(release_url, str)
-        or tag not in release_url
-        or not release_url.endswith(f"/releases/tag/{tag}")
+    if not isinstance(release_url, str) or not release_url.endswith(
+        f"/releases/tag/{tag}"
     ):
         fail(
             f"catalog release.url does not match release.tag {tag!r}: "
@@ -194,11 +192,8 @@ def server_reference(catalog: dict, contract_bytes: bytes) -> dict[str, str]:
                 f"{tag!r}: expected {expected_name!r}, got {name!r}"
             )
         url = entry.get("url")
-        if (
-            not isinstance(url, str)
-            or not url
-            or tag not in url
-            or not url.endswith(f"/releases/download/{tag}/{name}")
+        if not isinstance(url, str) or not url.endswith(
+            f"/releases/download/{tag}/{name}"
         ):
             fail(
                 f"catalog release.{field}.url does not match release.tag "
