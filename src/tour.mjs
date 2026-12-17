@@ -187,7 +187,8 @@ async function resolveParentDirectory(path) {
     return join(await realpath(parent), name);
   } catch (err) {
     // ".." out of a missing directory leads nowhere, so there is no target to write.
-    if (err?.code !== "ENOENT" || name === "..") {
+    // A missing Windows drive root is its own parent, so stop there too.
+    if (err?.code !== "ENOENT" || name === ".." || parent === path) {
       throw err;
     }
   }
@@ -205,7 +206,7 @@ async function resolveWritableConfigPath(requestedPath) {
     }
   }
 
-  let current = requestedPath;
+  let current = await resolveParentDirectory(requestedPath);
   for (let hop = 0; hop < MAX_SYMLINK_HOPS; hop += 1) {
     let st;
     try {
@@ -222,6 +223,9 @@ async function resolveWritableConfigPath(requestedPath) {
     }
 
     const linkTarget = await readlink(current);
+    if (/\/\.?$/.test(linkTarget)) {
+      throw Object.assign(new Error(`Config link points at a directory path: ${current} -> ${linkTarget}`), { code: "EISDIR" });
+    }
     current = await resolveParentDirectory(
       isAbsolute(linkTarget) ? linkTarget : `${dirname(current)}/${linkTarget}`,
     );
