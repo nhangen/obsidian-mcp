@@ -308,22 +308,7 @@ spec.loader.exec_module(module)
 catalog = json.loads(pathlib.Path(sys.argv[2]).read_text())
 contract_bytes = pathlib.Path(sys.argv[3]).read_bytes()
 
-release = catalog["release"]
-tag = release["tag"]
-assert tag.startswith("mcp-v"), tag
-version = tag.removeprefix("mcp-v")
-assert version, tag
-assert tag in release["url"] and release["url"].endswith(f"/releases/tag/{tag}"), release["url"]
-for field in ("asset", "metadata"):
-    entry = release[field]
-    assert version in entry["name"], (field, entry["name"], version)
-    assert tag in entry["url"] and entry["url"].endswith(f"/releases/download/{tag}/{entry['name']}"), (
-        field,
-        entry["url"],
-        tag,
-        entry["name"],
-    )
-assert module.server_reference(catalog, contract_bytes)["release"] == tag
+assert module.server_reference(catalog, contract_bytes)["release"] == catalog["release"]["tag"]
 
 def expect_error(mutate, expected_fragment, label):
     mutated = copy.deepcopy(catalog)
@@ -365,7 +350,7 @@ expect_error(
     "stale metadata.url",
 )
 expect_error(
-    lambda c: c["release"].update({"tag": version}),
+    lambda c: c["release"].update({"tag": c["release"]["tag"].removeprefix("mcp-v")}),
     "must start with 'mcp-v'",
     "non-mcp-v tag",
 )
