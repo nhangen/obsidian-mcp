@@ -213,6 +213,30 @@ def select_initialize_protocol(contract):
     )
 
 
+def contract_errors(contract):
+    tools = contract.get("tools") if isinstance(contract, dict) else None
+    tool = tools.get("obsidian_daily_append") if isinstance(tools, dict) else None
+    errors = tool.get("errors") if isinstance(tool, dict) else None
+    if (
+        not isinstance(errors, list)
+        or not errors
+        or not all(
+            isinstance(code, str)
+            and re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", code) is not None
+            for code in errors
+        )
+    ):
+        raise CaptureError("BUNDLE_INVALID")
+    return frozenset(errors)
+
+
+def load_contract_errors(bundle):
+    contract, _ = read_json_file(
+        bundle / "contract.json", FILE_LIMIT, "BUNDLE_INVALID"
+    )
+    return contract_errors(contract)
+
+
 def load_bundle():
     bundle = Path(__file__).resolve().parent.parent
     manifest, _ = read_json_file(bundle / "manifest.json", 65536, "BUNDLE_INVALID")
@@ -262,18 +286,7 @@ def load_bundle():
         ) from None
     validate_tool_schema(schema, "The bundled contract")
     protocol = select_initialize_protocol(contract)
-    errors = contract.get("tools", {}).get("obsidian_daily_append", {}).get("errors")
-    if (
-        not isinstance(errors, list)
-        or not errors
-        or not all(
-            isinstance(code, str)
-            and re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", code) is not None
-            for code in errors
-        )
-    ):
-        raise CaptureError("BUNDLE_INVALID")
-    return bundle, protocol, frozenset(errors)
+    return bundle, protocol, contract_errors(contract)
 
 
 def group_exists(process):
