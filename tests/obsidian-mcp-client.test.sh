@@ -366,12 +366,12 @@ expect_error(
 )
 expect_error(
     lambda c: c["release"].update({"tag": version}),
-    "release.tag",
+    "must start with 'mcp-v'",
     "non-mcp-v tag",
 )
 expect_error(
     lambda c: c["release"].update({"tag": "mcp-v"}),
-    "release.tag",
+    "missing a version suffix",
     "empty version suffix in release.tag",
 )
 PY
