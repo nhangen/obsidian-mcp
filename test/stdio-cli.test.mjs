@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
 import { EX_USAGE, parseCliArgs, shouldLaunchTour } from "../src/stdio.mjs";
-import { stopChild } from "./helpers/child.mjs";
+import { closeWithin, stopChild } from "./helpers/child.mjs";
 
 const packageRoot = resolve(dirname(new URL(import.meta.url).pathname), "..");
 const entrypoint = join(packageRoot, "src", "stdio.mjs");
@@ -581,7 +581,7 @@ test("synthetic configuration is cleaned up on server exit", async () => {
     assert.match(configText, /vault_path:/);
 
     server.child.stdin.end();
-    await once(server.child, "close");
+    assert.deepEqual(await closeWithin(server.child, 5_000, "synthetic-config server after EOF"), [0, null]);
 
     assert.ok(!existsSync(join(staging, mcpDirs[0])));
   } finally {

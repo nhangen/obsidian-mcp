@@ -8,7 +8,7 @@ import { once } from "node:events";
 import { test } from "node:test";
 import { createHmac } from "node:crypto";
 import { writeOutput } from "../src/stdio.mjs";
-import { stopChild } from "./helpers/child.mjs";
+import { closeWithin, stopChild } from "./helpers/child.mjs";
 
 const packageRoot = resolve(dirname(new URL(import.meta.url).pathname), "..");
 const stdioEntrypoint = join(packageRoot, "src", "stdio.mjs");
@@ -1525,20 +1525,6 @@ test("stdio timeout and cancellation never report false write success and keep s
   assert.match(sameProcessRecovery.result.content[0].text, /Timed Out\.md/);
 });
 
-// The close of a child that is expected to exit on its own, or a failure (not
-// a hang) when it does not.
-async function closeWithin(child, waitMs, label) {
-  let timer;
-  const timedOut = new Promise((resolveTimeout) => { timer = setTimeout(resolveTimeout, waitMs, "timeout"); });
-  const result = await Promise.race([once(child, "close"), timedOut]);
-  clearTimeout(timer);
-  if (result === "timeout") {
-    child.kill("SIGKILL");
-    assert.fail(`${label}: still running after ${waitMs} ms`);
-  }
-  return result;
-}
-
 // A keeper hung inside its lock leaves that vault's lock to the stale reaper
 // (two seconds), so each hung-keeper case gets a vault of its own, and the
 // caps leave room for a loaded machine to reach the step under test.
@@ -1672,7 +1658,8 @@ test("a keeper save cancelled after its note is written leaves one note that the
   // Wait until the note is on disk, then cancel while the keeper hangs before INDEX.
   await waitForPath(join(fixture.vaultPath, "Inbox", "Cancelled Late.md"));
   hung.notification({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 2, reason: "test" } });
-  await stopChild(hung.child);
+  hung.child.stdin.end();
+  assert.deepEqual(await closeWithin(hung.child, 5_000, "cancelled-save server after EOF"), [0, null]);
 
   // MCP sends no response to a cancelled request, so the outcome is checked
   // through what a same-key retry finds: one note, completed, linked once.
@@ -1719,7 +1706,8 @@ test("stdio rejects malformed and out-of-range subprocess timeout settings", { t
         params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "test", version: "1.0" } },
       }, 1);
       assert.ok(response.result, `${name}=${value}`);
-      await stopChild(server.child);
+      server.child.stdin.end();
+      assert.deepEqual(await closeWithin(server.child, 5_000, `${name}=${value} after EOF`), [0, null]);
     }
   }
 });
@@ -1777,7 +1765,8 @@ test("HTTP warns at startup when any subprocess cap is not below the request tim
     assert.match(server.stderr(), /mcp-http-warning MCP_KEEPER_SAVE_TIMEOUT_MS \(25000\)/);
     assert.match(server.stderr(), /mcp-http-warning MCP_DAILY_APPEND_TIMEOUT_MS \(10000\)/);
     assert.doesNotMatch(server.stderr(), /mcp-http-warning MCP_COMMIT_META_TIMEOUT_MS/);
-    await stopChild(server.child, { graceful: (c) => c.kill("SIGTERM") });
+    server.child.kill("SIGTERM");
+    assert.deepEqual(await closeWithin(server.child, 5_000, "http warning server after SIGTERM"), [0, null]);
   }
   for (const [env, warned] of [
     [{ MCP_HTTP_REQUEST_TIMEOUT_MS: "1000" }, true],
@@ -1792,7 +1781,8 @@ test("HTTP warns at startup when any subprocess cap is not below the request tim
     const warning = /mcp-http-warning MCP_KEEPER_SAVE_TIMEOUT_MS \(\d+\) plus the 500 ms termination grace is not below MCP_HTTP_REQUEST_TIMEOUT_MS/;
     if (warned) assert.match(server.stderr(), warning, JSON.stringify(env));
     else assert.doesNotMatch(server.stderr(), /mcp-http-warning/);
-    await stopChild(server.child, { graceful: (c) => c.kill("SIGTERM") });
+    server.child.kill("SIGTERM");
+    assert.deepEqual(await closeWithin(server.child, 5_000, `http warning server (${JSON.stringify(env)}) after SIGTERM`), [0, null]);
   }
 });
 
