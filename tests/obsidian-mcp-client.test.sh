@@ -714,6 +714,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import textwrap
 import tomllib
 from pathlib import Path
 
@@ -722,14 +723,148 @@ bundle = Path(sys.argv[2]).resolve()
 fake_bin = Path(sys.argv[3]).resolve()
 fake_home = Path(sys.argv[4]).resolve()
 
+
+def extract_fenced_blocks(markdown, *languages):
+    target_langs = {lang.lower() for lang in languages}
+    blocks = []
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    fence_lang = ""
+    buf = []
+    for line in markdown.splitlines():
+        if not in_fence:
+            m = re.match(r"^\s*(`{3,}|~{3,})([^\n]*)$", line)
+            if not m:
+                continue
+            marker, info = m.group(1), m.group(2)
+            if marker[0] == "`" and "`" in info:
+                continue
+            lang = info.strip().split()[0].lower() if info.strip() else ""
+            in_fence = True
+            fence_char = marker[0]
+            fence_len = len(marker)
+            fence_lang = lang
+            buf = []
+        else:
+            m = re.match(r"^\s*(`{3,}|~{3,})\s*$", line)
+            if m and m.group(1)[0] == fence_char and len(m.group(1)) >= fence_len:
+                in_fence = False
+                if not target_langs or fence_lang in target_langs:
+                    blocks.append(textwrap.dedent("\n".join(buf)))
+            else:
+                buf.append(line)
+    if in_fence:
+        raise AssertionError(f"unclosed fenced code block ({fence_lang or 'plain'})")
+    return blocks
+
+
+def _is_str_dict(value):
+    return isinstance(value, dict) and all(isinstance(k, str) and isinstance(v, str) for k, v in value.items())
+
+
+def _select_http_config(markdown, lang, label, parser, validator):
+    matches = []
+    for block in extract_fenced_blocks(markdown, lang):
+        try:
+            data = parser(block)
+        except Exception as exc:
+            if "OBSIDIAN_MCP_READ_ENDPOINT" in block or "OBSIDIAN_MCP_WRITE_ENDPOINT" in block:
+                raise AssertionError(f"malformed {label} config: {exc}") from exc
+            continue
+        if isinstance(data, dict) and validator(data):
+            matches.append(data)
+    if not matches:
+        raise AssertionError(f"{label} config not found")
+    if len(matches) != 1:
+        raise AssertionError(f"expected 1 {label} config, found {len(matches)}")
+    return matches[0]
+
+
+def select_codex_http_config(markdown):
+    def validate(data):
+        servers = data.get("mcp_servers")
+        if not isinstance(servers, dict):
+            return False
+        read_srv = servers.get("obsidian")
+        write_srv = servers.get("obsidian-write")
+        read_env = read_srv.get("env") if isinstance(read_srv, dict) else None
+        write_env = write_srv.get("env") if isinstance(write_srv, dict) else None
+        has_read = isinstance(read_env, dict) and "OBSIDIAN_MCP_READ_ENDPOINT" in read_env
+        has_write = isinstance(write_env, dict) and "OBSIDIAN_MCP_WRITE_ENDPOINT" in write_env
+        if not (has_read or has_write):
+            return False
+        if not (has_read and has_write and _is_str_dict(read_env) and _is_str_dict(write_env)):
+            raise AssertionError("malformed codex streamable http toml config: missing obsidian or obsidian-write env endpoints")
+        return True
+
+    return _select_http_config(markdown, "toml", "codex streamable http toml", tomllib.loads, validate)
+
+
+def select_claude_http_config(markdown):
+    def validate(data):
+        servers = data.get("mcpServers")
+        if not isinstance(servers, dict):
+            return False
+        read_srv = servers.get("obsidian")
+        write_srv = servers.get("obsidian-write")
+        read_env = read_srv.get("env") if isinstance(read_srv, dict) else None
+        write_env = write_srv.get("env") if isinstance(write_srv, dict) else None
+        has_read = isinstance(read_env, dict) and "OBSIDIAN_MCP_READ_ENDPOINT" in read_env
+        has_write = isinstance(write_env, dict) and "OBSIDIAN_MCP_WRITE_ENDPOINT" in write_env
+        if not (has_read or has_write):
+            return False
+        if not (has_read and has_write and _is_str_dict(read_env) and _is_str_dict(write_env)):
+            raise AssertionError("malformed claude streamable http json config: missing obsidian or obsidian-write env endpoints")
+        return True
+
+    return _select_http_config(markdown, "json", "claude streamable http json", json.loads, validate)
+
+
+def select_opencode_http_config(markdown):
+    def parse_jsonc(block):
+        cleaned = re.sub(r"(?<!:)//.*$", "", block, flags=re.MULTILINE)
+        return json.loads(cleaned)
+
+    def validate(data):
+        mcp = data.get("mcp")
+        if not isinstance(mcp, dict):
+            return False
+        read_srv = mcp.get("obsidian")
+        write_srv = mcp.get("obsidian-write")
+        read_env = read_srv.get("environment") if isinstance(read_srv, dict) else None
+        write_env = write_srv.get("environment") if isinstance(write_srv, dict) else None
+        has_read = isinstance(read_env, dict) and "OBSIDIAN_MCP_READ_ENDPOINT" in read_env
+        has_write = isinstance(write_env, dict) and "OBSIDIAN_MCP_WRITE_ENDPOINT" in write_env
+        if not (has_read or has_write):
+            return False
+        if data.get("$schema") != "https://opencode.ai/config.json":
+            raise AssertionError("malformed opencode streamable http jsonc config: invalid $schema")
+        for profile, name in (("read", "obsidian"), ("write", "obsidian-write")):
+            server = mcp.get(name)
+            if not isinstance(server, dict):
+                raise AssertionError(f"malformed opencode streamable http jsonc config: missing {name} server")
+            if server.get("type") != "local":
+                raise AssertionError(f"malformed opencode streamable http jsonc config: OpenCode {name} must declare a local server")
+            if server.get("command") != [f"/prefix/current/bin/obsidian-mcp-{profile}"]:
+                raise AssertionError(f"malformed opencode streamable http jsonc config: invalid OpenCode {name} command")
+            if set(server) != {"type", "command", "environment"}:
+                raise AssertionError(f"malformed opencode streamable http jsonc config: unsupported OpenCode {name} fields")
+            if not _is_str_dict(server.get("environment")):
+                raise AssertionError(f"malformed opencode streamable http jsonc config: invalid {name} environment")
+            if f"OBSIDIAN_MCP_{profile.upper()}_ENDPOINT" not in server["environment"]:
+                raise AssertionError(f"malformed opencode streamable http jsonc config: missing endpoint in {name}")
+        return True
+
+    return _select_http_config(markdown, "jsonc", "opencode streamable http jsonc", parse_jsonc, validate)
+
+
 # 1. Extract configs from documentation
 configs = {}
 
 # Codex TOML
 codex_md = (root / "integrations/codex/README.md").read_text()
-toml_match = re.search(r"```toml\n(.*?)\n```", codex_md, re.DOTALL)
-assert toml_match, "codex toml not found"
-codex_cfg = tomllib.loads(toml_match.group(1))
+codex_cfg = select_codex_http_config(codex_md)
 configs["codex"] = {
     "read": codex_cfg["mcp_servers"]["obsidian"]["env"],
     "write": codex_cfg["mcp_servers"]["obsidian-write"]["env"],
@@ -737,18 +872,7 @@ configs["codex"] = {
 
 # Claude JSON
 claude_md = (root / "integrations/claude/README.md").read_text()
-json_matches = re.findall(r"```json\n(.*?)\n```", claude_md, re.DOTALL)
-claude_http_cfg = None
-for m in json_matches:
-    try:
-        data = json.loads(m)
-        servers = data.get("mcpServers", {})
-        if "obsidian" in servers and "OBSIDIAN_MCP_READ_ENDPOINT" in servers["obsidian"].get("env", {}):
-            claude_http_cfg = data
-            break
-    except Exception:
-        pass
-assert claude_http_cfg, "claude streamable http json config not found"
+claude_http_cfg = select_claude_http_config(claude_md)
 configs["claude"] = {
     "read": claude_http_cfg["mcpServers"]["obsidian"]["env"],
     "write": claude_http_cfg["mcpServers"]["obsidian-write"]["env"],
@@ -756,22 +880,44 @@ configs["claude"] = {
 
 # OpenCode JSONC
 opencode_md = (root / "integrations/opencode/README.md").read_text()
-jsonc_match = re.search(r"```jsonc\n(.*?)\n```", opencode_md, re.DOTALL)
-assert jsonc_match, "opencode jsonc not found"
-cleaned = re.sub(r"(?<!:)//.*$", "", jsonc_match.group(1), flags=re.MULTILINE)
-opencode_cfg = json.loads(cleaned)
-assert opencode_cfg["$schema"] == "https://opencode.ai/config.json"
-for profile, name in (("read", "obsidian"), ("write", "obsidian-write")):
-    server = opencode_cfg["mcp"][name]
-    assert server["type"] == "local", f"OpenCode {name} must declare a local server"
-    assert server["command"] == [f"/prefix/current/bin/obsidian-mcp-{profile}"], f"invalid OpenCode {name} command"
-    assert set(server) == {"type", "command", "environment"}, f"unsupported OpenCode {name} fields"
-    assert isinstance(server["environment"], dict)
-    assert all(isinstance(key, str) and isinstance(value, str) for key, value in server["environment"].items())
+opencode_cfg = select_opencode_http_config(opencode_md)
 configs["opencode"] = {
     "read": opencode_cfg["mcp"]["obsidian"]["environment"],
     "write": opencode_cfg["mcp"]["obsidian-write"]["environment"],
 }
+
+# Self-test content-based selection: earlier unrelated blocks must not break selection,
+# and missing or malformed matching blocks must fail clearly.
+assert select_codex_http_config(
+    '```toml\n[mcp_servers.obsidian]\ncommand = "npx"\nargs = ["-y", "@nhangen/obsidian-mcp", "--vault", "/vault", "--read"]\n```\n\n'
+    + codex_md
+) == codex_cfg
+assert select_claude_http_config(
+    '```json\n{"mcpServers": {"obsidian": {"command": "npx", "args": ["-y", "@nhangen/obsidian-mcp", "--vault", "/vault", "--read"]}}}\n```\n\n'
+    + claude_md
+) == claude_http_cfg
+assert select_opencode_http_config(
+    '```jsonc\n{\n  // local stdio config\n  "mcp": {"obsidian": {"type": "local", "command": ["npx", "-y", "@nhangen/obsidian-mcp", "--vault", "/vault", "--read"]}}\n}\n```\n\n'
+    + opencode_md
+) == opencode_cfg
+
+for selector, sample, expected_err in [
+    (select_codex_http_config, '```toml\n[mcp_servers.obsidian]\ncommand = "npx"\n```\n', "not found"),
+    (select_claude_http_config, '```json\n{"mcpServers": {"obsidian": {"command": "npx"}}}\n```\n', "not found"),
+    (select_opencode_http_config, '```jsonc\n{"mcp": {"obsidian": {"type": "local", "command": ["npx"]}}}\n```\n', "not found"),
+    (select_codex_http_config, '```toml\n[mcp_servers.obsidian.env\nOBSIDIAN_MCP_READ_ENDPOINT = "https://mcp.example/mcp"\n```\n', "malformed"),
+    (select_claude_http_config, '```json\n{"mcpServers": {"obsidian": {"env": {"OBSIDIAN_MCP_READ_ENDPOINT": "https://mcp.example/mcp",}}}}\n```\n', "malformed"),
+    (select_opencode_http_config, '```jsonc\n{"mcp": {"obsidian": {"environment": {"OBSIDIAN_MCP_READ_ENDPOINT": "https://mcp.example/mcp",}}}}\n```\n', "malformed"),
+    (select_codex_http_config, '```toml\n[mcp_servers.obsidian.env]\nOBSIDIAN_MCP_READ_ENDPOINT = "https://mcp.example/mcp"\n```\n', "malformed"),
+    (select_claude_http_config, '```json\n{"mcpServers": {"obsidian": {"env": {"OBSIDIAN_MCP_READ_ENDPOINT": "https://mcp.example/mcp"}}}}\n```\n', "malformed"),
+    (select_opencode_http_config, '```jsonc\n{"$schema": "https://opencode.ai/config.json", "mcp": {"obsidian": {"type": "local", "command": ["/prefix/current/bin/obsidian-mcp-read"], "environment": {"OBSIDIAN_MCP_READ_ENDPOINT": "https://mcp.example/mcp"}}}}\n```\n', "malformed"),
+]:
+    try:
+        selector(sample)
+    except AssertionError as exc:
+        assert expected_err in str(exc), f"unexpected error for {selector.__name__}: {exc}"
+    else:
+        raise AssertionError(f"{selector.__name__} unexpectedly accepted {sample!r}")
 
 # 2. Execute each extracted config with the launcher
 base_env = dict(os.environ)
@@ -864,6 +1010,457 @@ with tempfile.TemporaryDirectory() as td:
     assert diag_proc.returncode == 0, f"diag request failed: {diag_proc.stderr}"
     diag_data = json.loads(diag_proc.stdout)
     assert diag_data.get("status") == "request_unavailable"
+PY
+
+# 3b. Extract npm stdio commands/flags from docs by content and exercise the real stdio arg parser
+python3 - "$ROOT" <<'PY'
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+import textwrap
+import tomllib
+from pathlib import Path
+
+root = Path(sys.argv[1]).resolve()
+stdio_module = root / "dist/stdio.mjs"
+assert stdio_module.is_file(), f"built stdio entrypoint missing: {stdio_module}"
+
+
+def extract_fenced_blocks_with_lang(markdown):
+    blocks = []
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    fence_lang = ""
+    buf = []
+    for line in markdown.splitlines():
+        if not in_fence:
+            m = re.match(r"^\s*(`{3,}|~{3,})([^\n]*)$", line)
+            if not m:
+                continue
+            marker, info = m.group(1), m.group(2)
+            if marker[0] == "`" and "`" in info:
+                continue
+            lang = info.strip().split()[0].lower() if info.strip() else ""
+            in_fence = True
+            fence_char = marker[0]
+            fence_len = len(marker)
+            fence_lang = lang
+            buf = []
+        else:
+            m = re.match(r"^\s*(`{3,}|~{3,})\s*$", line)
+            if m and m.group(1)[0] == fence_char and len(m.group(1)) >= fence_len:
+                in_fence = False
+                blocks.append((fence_lang, textwrap.dedent("\n".join(buf))))
+            else:
+                buf.append(line)
+    if in_fence:
+        raise AssertionError(f"unclosed fenced code block ({fence_lang or 'plain'})")
+    return blocks
+
+
+def strip_fenced_blocks(markdown):
+    kept = []
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    for line in markdown.splitlines():
+        if not in_fence:
+            m = re.match(r"^\s*(`{3,}|~{3,})([^\n]*)$", line)
+            if m and not (m.group(1)[0] == "`" and "`" in m.group(2)):
+                in_fence = True
+                fence_char = m.group(1)[0]
+                fence_len = len(m.group(1))
+                continue
+            kept.append(line)
+        else:
+            m = re.match(r"^\s*(`{3,}|~{3,})\s*$", line)
+            if m and m.group(1)[0] == fence_char and len(m.group(1)) >= fence_len:
+                in_fence = False
+    return "\n".join(kept)
+
+
+def extract_section(markdown, heading_pattern):
+    lines = markdown.splitlines()
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    start_idx = None
+    start_level = 0
+    for idx, line in enumerate(lines):
+        if not in_fence:
+            fm = re.match(r"^\s*(`{3,}|~{3,})([^\n]*)$", line)
+            if fm and not (fm.group(1)[0] == "`" and "`" in fm.group(2)):
+                in_fence = True
+                fence_char = fm.group(1)[0]
+                fence_len = len(fm.group(1))
+                continue
+            if start_idx is None:
+                hm = re.match(heading_pattern, line)
+                if hm:
+                    start_idx = idx + 1
+                    start_level = len(hm.group(1))
+            else:
+                hm = re.match(r"^(#{1,6})\s+", line)
+                if hm and len(hm.group(1)) <= start_level:
+                    return "\n".join(lines[start_idx:idx])
+        else:
+            fm = re.match(r"^\s*(`{3,}|~{3,})\s*$", line)
+            if fm and fm.group(1)[0] == fence_char and len(fm.group(1)) >= fence_len:
+                in_fence = False
+    if start_idx is None:
+        raise AssertionError(f"section not found: {heading_pattern}")
+    return "\n".join(lines[start_idx:])
+
+
+def extract_stdio_args_from_command(tokens, default_host=None):
+    if not tokens:
+        return None
+    head = tokens[0]
+    if head in {"claude", "codex"} and len(tokens) >= 4 and tokens[1:3] == ["mcp", "add"] and "--" in tokens:
+        sep = tokens.index("--")
+        nested = extract_stdio_args_from_command(tokens[sep + 1:], default_host=head)
+        if nested is not None:
+            return nested[0], head
+        return None
+    if head == "npx":
+        idx = 1
+        while idx < len(tokens) and tokens[idx] in {"-y", "--yes", "-q", "--quiet"}:
+            idx += 1
+        if idx < len(tokens) and re.fullmatch(r"(@nhangen/obsidian-mcp(?:@.+)?|obsidian-mcp|claude-obsidian-mcp)", tokens[idx]):
+            return tokens[idx + 1:], default_host
+        return None
+    if os.path.basename(head) == "node":
+        if len(tokens) >= 2 and not tokens[1].startswith("-") and os.path.basename(tokens[1]) in {"obsidian-mcp", "claude-obsidian-mcp", "stdio.mjs"}:
+            return tokens[2:], default_host
+        return None
+    if head == "$server_bin" or os.path.basename(head) in {"obsidian-mcp", "claude-obsidian-mcp"}:
+        return tokens[1:], default_host
+    return None
+
+
+def extract_fenced_stdio_snippets(markdown, source, default_host=None):
+    snippets = []
+    for lang, block in extract_fenced_blocks_with_lang(markdown):
+        if lang in {"bash", "sh"}:
+            joined = re.sub(r"\\\n\s*", " ", block)
+            for line in joined.splitlines():
+                stripped = line.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                try:
+                    tokens = shlex.split(stripped, comments=True)
+                except ValueError:
+                    continue
+                parsed = extract_stdio_args_from_command(tokens, default_host=default_host)
+                if parsed is not None:
+                    args, host = parsed
+                    snippets.append({
+                        "source": source,
+                        "kind": "fenced-bash",
+                        "host": host,
+                        "args": args,
+                        "expect_tour": (tokens == ["obsidian-mcp"] or "--tour" in args),
+                    })
+        elif lang in {"json", "jsonc"}:
+            cleaned = re.sub(r"(?<!:)//.*$", "", block, flags=re.MULTILINE) if lang == "jsonc" else block
+            try:
+                data = json.loads(cleaned)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(data, dict):
+                continue
+            mcp_servers = data.get("mcpServers")
+            if isinstance(mcp_servers, dict):
+                for srv in mcp_servers.values():
+                    if isinstance(srv, dict) and isinstance(srv.get("command"), str) and isinstance(srv.get("args", []), list):
+                        cmd = [srv["command"], *[str(a) for a in srv.get("args", [])]]
+                        parsed = extract_stdio_args_from_command(cmd, default_host=default_host)
+                        if parsed is not None:
+                            args, host = parsed
+                            snippets.append({
+                                "source": source,
+                                "kind": f"fenced-{lang}",
+                                "host": host,
+                                "args": args,
+                                "expect_tour": False,
+                            })
+            mcp = data.get("mcp")
+            if isinstance(mcp, dict):
+                for srv in mcp.values():
+                    if isinstance(srv, dict) and isinstance(srv.get("command"), list):
+                        cmd = [str(a) for a in srv["command"]]
+                        parsed = extract_stdio_args_from_command(cmd, default_host="opencode")
+                        if parsed is not None:
+                            args, host = parsed
+                            snippets.append({
+                                "source": source,
+                                "kind": f"fenced-{lang}",
+                                "host": host or "opencode",
+                                "args": args,
+                                "expect_tour": False,
+                            })
+        elif lang == "toml":
+            try:
+                data = tomllib.loads(block)
+            except tomllib.TOMLDecodeError:
+                continue
+            mcp_servers = data.get("mcp_servers")
+            if isinstance(mcp_servers, dict):
+                for srv in mcp_servers.values():
+                    if isinstance(srv, dict) and isinstance(srv.get("command"), str) and isinstance(srv.get("args", []), list):
+                        cmd = [srv["command"], *[str(a) for a in srv.get("args", [])]]
+                        parsed = extract_stdio_args_from_command(cmd, default_host="codex")
+                        if parsed is not None:
+                            args, host = parsed
+                            snippets.append({
+                                "source": source,
+                                "kind": "fenced-toml",
+                                "host": host or "codex",
+                                "args": args,
+                                "expect_tour": False,
+                            })
+    return snippets
+
+
+def extract_inline_stdio_snippets(section_md, source, host=None, allow_flag_only=True):
+    snippets = []
+    prose = strip_fenced_blocks(section_md)
+    for raw in re.findall(r"`([^`\n]+)`", prose):
+        normalized = re.sub(r"<[^>]+>", "/absolute/path/to/placeholder", raw.strip())
+        if normalized.startswith('"') and '", "' in normalized:
+            try:
+                arr = json.loads(f"[{normalized}]")
+            except json.JSONDecodeError:
+                arr = None
+            if isinstance(arr, list) and arr and all(isinstance(x, str) for x in arr) and arr[0].startswith("-"):
+                snippets.append({
+                    "source": source,
+                    "kind": "inline-json-args",
+                    "host": host,
+                    "args": arr,
+                    "expect_tour": False,
+                })
+                continue
+        try:
+            tokens = shlex.split(normalized)
+        except ValueError:
+            continue
+        if not tokens:
+            continue
+        parsed = extract_stdio_args_from_command(tokens, default_host=host)
+        if parsed is not None:
+            args, detected_host = parsed
+            snippets.append({
+                "source": source,
+                "kind": "inline-cmd",
+                "host": detected_host,
+                "args": args,
+                "expect_tour": (tokens == ["obsidian-mcp"] or "--tour" in args),
+            })
+        elif allow_flag_only and tokens[0].startswith("-") and not any(tok.endswith(",") for tok in tokens):
+            snippets.append({
+                "source": source,
+                "kind": "inline-flags",
+                "host": host,
+                "args": tokens,
+                "expect_tour": False,
+            })
+    return snippets
+
+
+def resolve_arg_placeholders(args, vault_dir, repo_dir):
+    resolved = []
+    prev_flag = None
+    for arg in args:
+        val = arg
+        if prev_flag in {"--vault", "-v"} and arg in {"/absolute/path/to/vault", "/path/to/vault", "/absolute/path/to/placeholder"}:
+            val = str(vault_dir)
+        elif prev_flag == "--repo-root" and arg in {"/absolute/path/to/placeholder", "/absolute/path/to/repository", "/path/to/repo"}:
+            val = str(repo_dir)
+        resolved.append(val)
+        prev_flag = arg if arg.startswith("-") and "=" not in arg else None
+    return resolved
+
+
+def parse_args_batch(cases):
+    node_script = """
+import { readFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+
+const mod = await import(pathToFileURL(process.env.STDIO_MODULE).href);
+const cases = JSON.parse(readFileSync(0, "utf8"));
+const results = cases.map(({ args, vaultDir }) => {
+  try {
+    const cli = mod.parseCliArgs(args);
+    if (cli.help) {
+      return { ok: true, cli, tour: false, validatedDailyPath: null };
+    }
+    const tour = mod.shouldLaunchTour({ cli, env: {}, isTTY: true });
+    const validatedDailyPath = cli.dailyPath !== undefined ? mod.validateDailyPath(cli.dailyPath, vaultDir) : null;
+    return { ok: true, cli, tour, validatedDailyPath };
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
+  }
+});
+process.stdout.write(JSON.stringify(results));
+"""
+    proc = subprocess.run(
+        ["node", "--input-type=module", "-e", node_script],
+        input=json.dumps(cases),
+        env={**os.environ, "STDIO_MODULE": str(stdio_module)},
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, f"stdio parser runner failed ({proc.returncode}): {proc.stderr}"
+    return json.loads(proc.stdout)
+
+
+root_readme = (root / "README.md").read_text()
+claude_readme = (root / "integrations/claude/README.md").read_text()
+codex_readme = (root / "integrations/codex/README.md").read_text()
+opencode_readme = (root / "integrations/opencode/README.md").read_text()
+
+install_npm_section = extract_section(root_readme, r"^(##)\s+Install from npm\b")
+install_npm_pre_update = re.split(r"^###\s+Update\b", install_npm_section, maxsplit=1, flags=re.MULTILINE)[0]
+build_cfg_section = extract_section(root_readme, r"^(##)\s+Build and configure\b")
+claude_stdio_section = extract_section(claude_readme, r"^(###)\s+1\.\s+Stdio\b")
+codex_stdio_section = extract_section(codex_readme, r"^(##)\s+Local stdio server\b")
+opencode_stdio_section = extract_section(opencode_readme, r"^(###)\s+Local stdio server\b")
+opencode_auth_section = extract_section(opencode_readme, r"^(##)\s+Scoped Host Authorization\b")
+
+snippets = []
+snippets.extend(extract_fenced_stdio_snippets(root_readme, "README.md"))
+snippets.extend(extract_inline_stdio_snippets(install_npm_pre_update, "README.md", allow_flag_only=True))
+snippets.extend(extract_inline_stdio_snippets(build_cfg_section, "README.md", allow_flag_only=False))
+
+claude_fenced = extract_fenced_stdio_snippets(claude_readme, "integrations/claude/README.md", default_host="claude")
+claude_inline = extract_inline_stdio_snippets(claude_stdio_section, "integrations/claude/README.md", host="claude", allow_flag_only=True)
+snippets.extend(claude_fenced)
+snippets.extend(claude_inline)
+
+codex_fenced = extract_fenced_stdio_snippets(codex_readme, "integrations/codex/README.md", default_host="codex")
+codex_inline = extract_inline_stdio_snippets(codex_stdio_section, "integrations/codex/README.md", host="codex", allow_flag_only=True)
+snippets.extend(codex_fenced)
+snippets.extend(codex_inline)
+
+opencode_fenced = extract_fenced_stdio_snippets(opencode_readme, "integrations/opencode/README.md", default_host="opencode")
+opencode_inline = (
+    extract_inline_stdio_snippets(opencode_stdio_section, "integrations/opencode/README.md", host="opencode", allow_flag_only=True)
+    + extract_inline_stdio_snippets(opencode_auth_section, "integrations/opencode/README.md", host="opencode", allow_flag_only=True)
+)
+snippets.extend(opencode_fenced)
+snippets.extend(opencode_inline)
+
+# Ensure all three host guides and the root README contribute stdio commands/flags.
+hosts_with_fenced = {s["host"] for s in snippets if s["host"] and s["kind"].startswith("fenced-")}
+assert {"claude", "codex", "opencode"} <= hosts_with_fenced, f"missing fenced stdio commands for host(s): {hosts_with_fenced}"
+assert claude_fenced or "../../README.md#install-from-npm" in claude_stdio_section, "claude guide missing stdio snippet or root link"
+assert codex_fenced or "../../README.md#install-from-npm" in codex_stdio_section, "codex guide missing stdio snippet or root link"
+assert opencode_fenced, "opencode guide missing fenced stdio command"
+
+sources_present = {s["source"] for s in snippets}
+for required_source in (
+    "README.md",
+    "integrations/claude/README.md",
+    "integrations/codex/README.md",
+    "integrations/opencode/README.md",
+):
+    assert required_source in sources_present, f"no stdio snippets extracted from {required_source}"
+
+all_tokens = {tok for s in snippets for tok in s["args"]}
+for required_flag in ("--help", "--tour", "--vault", "--read", "--write", "--daily-path", "--repo-root"):
+    assert required_flag in all_tokens, f"expected documented flag {required_flag} was not extracted"
+
+with tempfile.TemporaryDirectory() as td:
+    tpath = Path(td).resolve()
+    vault_dir = tpath / "vault"
+    (vault_dir / "Daily").mkdir(parents=True)
+    repo_dir = tpath / "repo"
+    repo_dir.mkdir()
+
+    cases = [
+        {"args": resolve_arg_placeholders(s["args"], vault_dir, repo_dir), "vaultDir": str(vault_dir)}
+        for s in snippets
+    ]
+    results = parse_args_batch(cases)
+    for snippet, case, res in zip(snippets, cases, results):
+        args = case["args"]
+        assert res["ok"], f"stdio doc snippet failed in {snippet['source']} ({snippet['kind']}): {args!r} -> {res.get('error')}"
+        cli = res["cli"]
+        expect_help = ("--help" in args or "-h" in args)
+        assert cli["help"] is expect_help, f"help mismatch for {args!r}: {cli}"
+        if expect_help:
+            continue
+        assert cli["read"] is ("--read" in args), f"read mismatch for {args!r}: {cli}"
+        assert cli["write"] is ("--write" in args), f"write mismatch for {args!r}: {cli}"
+        assert cli["tour"] is ("--tour" in args), f"tour mismatch for {args!r}: {cli}"
+        assert cli["serve"] is ("--serve" in args or "--stdio" in args), f"serve mismatch for {args!r}: {cli}"
+        if "--vault" in args or "-v" in args:
+            assert cli.get("vault") == str(vault_dir), f"vault mismatch for {args!r}: {cli}"
+        if "--daily-path" in args:
+            assert res["validatedDailyPath"] == "Daily/", f"dailyPath mismatch for {args!r}: {res}"
+        if "--repo-root" in args:
+            assert cli.get("repoRoots") == [str(repo_dir)], f"repoRoots mismatch for {args!r}: {cli}"
+        if snippet["expect_tour"]:
+            assert res["tour"] is True, f"expected tour launch for {args!r}: {res}"
+        elif cli["read"] or cli["write"] or cli.get("vault") or cli.get("dailyPath") or cli.get("repoRoots"):
+            assert res["tour"] is False, f"expected headless launch for {args!r}: {res}"
+
+    # Self-test: npx bash, TOML, and JSONC stdio blocks parse cleanly, and unknown/renamed flags fail.
+    positive_samples = [
+        extract_fenced_stdio_snippets(
+            "```bash\nclaude mcp add -s user obsidian -- npx -y @nhangen/obsidian-mcp --vault /path/to/vault --daily-path Daily/ --write --repo-root /path/to/repo\n```\n",
+            "synthetic-claude",
+            default_host="claude",
+        ),
+        extract_fenced_stdio_snippets(
+            '```toml\n[mcp_servers.obsidian]\ncommand = "npx"\nargs = ["-y", "@nhangen/obsidian-mcp", "--vault", "/path/to/vault", "--read"]\n```\n',
+            "synthetic-codex",
+            default_host="codex",
+        ),
+        extract_fenced_stdio_snippets(
+            '```jsonc\n{\n  // stdio entry\n  "mcp": {"obsidian": {"type": "local", "command": ["npx", "-y", "@nhangen/obsidian-mcp", "--vault", "/path/to/vault", "--read"]}}\n}\n```\n',
+            "synthetic-opencode",
+            default_host="opencode",
+        ),
+    ]
+    for group in positive_samples:
+        assert len(group) == 1, f"expected 1 synthetic positive snippet, got {group}"
+    pos_flat = [group[0] for group in positive_samples]
+    pos_cases = [{"args": resolve_arg_placeholders(s["args"], vault_dir, repo_dir), "vaultDir": str(vault_dir)} for s in pos_flat]
+    pos_results = parse_args_batch(pos_cases)
+    assert pos_results[0]["ok"] and pos_results[0]["cli"]["write"] is True and pos_results[0]["validatedDailyPath"] == "Daily/"
+    assert pos_results[0]["cli"]["repoRoots"] == [str(repo_dir)] and pos_results[0]["cli"]["vault"] == str(vault_dir)
+    assert pos_results[1]["ok"] and pos_results[1]["cli"]["read"] is True and pos_results[1]["cli"]["vault"] == str(vault_dir)
+    assert pos_results[2]["ok"] and pos_results[2]["cli"]["read"] is True and pos_results[2]["cli"]["vault"] == str(vault_dir)
+
+    negative_samples = [
+        extract_fenced_stdio_snippets(
+            "```bash\nnpx -y @nhangen/obsidian-mcp --vault /path/to/vault --read-only\n```\n",
+            "synthetic-bad-bash",
+        ),
+        extract_fenced_stdio_snippets(
+            '```json\n{"mcpServers": {"obsidian": {"command": "npx", "args": ["-y", "@nhangen/obsidian-mcp", "--vault-dir", "/path/to/vault"]}}}\n```\n',
+            "synthetic-bad-json",
+        ),
+        extract_inline_stdio_snippets(
+            "Add `--repo-dir <absolute path>` to the server command.\n",
+            "synthetic-bad-inline",
+            allow_flag_only=True,
+        ),
+    ]
+    for group in negative_samples:
+        assert len(group) == 1, f"expected 1 synthetic negative snippet, got {group}"
+    neg_cases = [{"args": resolve_arg_placeholders(group[0]["args"], vault_dir, repo_dir), "vaultDir": str(vault_dir)} for group in negative_samples]
+    neg_results = parse_args_batch(neg_cases)
+    for group, res in zip(negative_samples, neg_results):
+        assert not res["ok"], f"unknown/renamed flag unexpectedly succeeded for {group[0]}: {res}"
+        assert "unrecognized argument:" in res["error"], f"unexpected error for {group[0]}: {res}"
 PY
 
 # 4. Install bundle and verify bundled stdio server runs and discovers tools
