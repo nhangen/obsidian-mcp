@@ -423,6 +423,24 @@ class PackerHelperValidationTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     packer.server_reference(catalog, contract)
 
+    def test_server_reference_names_missing_tag_and_urls(self):
+        packer = self.load_packer()
+        contract = b'{"contractVersion": 1}'
+        for path, message in (
+            (("tag",), "release tag is missing"),
+            (("url",), "release.url does not match"),
+            (("asset", "url"), "release.asset.url does not match"),
+            (("metadata", "url"), "release.metadata.url does not match"),
+        ):
+            with self.subTest(path=path):
+                catalog = self.server_reference_inputs(contract)
+                parent = catalog["release"]
+                for key in path[:-1]:
+                    parent = parent[key]
+                del parent[path[-1]]
+                with self.assertRaisesRegex(ValueError, message):
+                    packer.server_reference(catalog, contract)
+
     def test_server_reference_requires_exact_release_names(self):
         packer = self.load_packer()
         contract = b'{"contractVersion": 1}'
