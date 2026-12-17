@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync, lstatSync, realpathSync } from "node:fs";
-import { mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, readlink, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough, Writable } from "node:stream";
@@ -615,6 +615,180 @@ test("upsertJsonMcpServerConfig writes through a symlinked config instead of rep
   const written = JSON.parse(await readFile(target, "utf8"));
   assert.equal(written.keep, true);
   assert.deepEqual(written.mcpServers.obsidian, { command: "node", args: ["/x"] });
+});
+
+test("upsertJsonMcpServerConfig writes through a dangling absolute symlink without replacing the link", async (t) => {
+  const fixture = await mkdtemp(join(tmpdir(), "mcp-tour-dangling-abs-"));
+  t.after(() => rm(fixture, { recursive: true, force: true }));
+  const target = join(fixture, "dotfiles-claude.json");
+  const link = join(fixture, ".claude.json");
+  await symlink(target, link);
+
+  const serverEntry = { command: "node", args: ["/x"] };
+  await upsertJsonMcpServerConfig(link, serverEntry);
+
+  assert.equal(lstatSync(link).isSymbolicLink(), true);
+  assert.equal(await readlink(link), target);
+  const written = JSON.parse(await readFile(target, "utf8"));
+  assert.deepEqual(written.mcpServers.obsidian, serverEntry);
+});
+
+test("upsertJsonMcpServerConfig writes through a dangling relative symlink into a missing subdirectory", async (t) => {
+  const fixture = await mkdtemp(join(tmpdir(), "mcp-tour-dangling-rel-"));
+  t.after(() => rm(fixture, { recursive: true, force: true }));
+  const relTarget = join("dotfiles", "nested", "claude.json");
+  const link = join(fixture, ".claude.json");
+  await symlink(relTarget, link);
+
+  const serverEntry = { command: "node", args: ["/y"] };
+  await upsertJsonMcpServerConfig(link, serverEntry);
+
+  assert.equal(lstatSync(link).isSymbolicLink(), true);
+  assert.equal(await readlink(link), relTarget);
+  const written = JSON.parse(await readFile(join(fixture, relTarget), "utf8"));
+  assert.deepEqual(written.mcpServers.obsidian, serverEntry);
+});
+
+test("upsertJsonMcpServerConfig follows chained dangling symlinks and preserves every link", async (t) => {
+  const fixture = await mkdtemp(join(tmpdir(), "mcp-tour-dangling-chain-"));
+  t.after(() => rm(fixture, { recursive: true, force: true }));
+  const link2 = join(fixture, "dotfiles", "link2.json");
+  const link1 = join(fixture, "link1.json");
+  await mkdir(join(fixture, "dotfiles"));
+  await symlink("real.json", link2);
+  await symlink(join("dotfiles", "link2.json"), link1);
+
+  const serverEntry = { command: "node", args: ["/z"] };
+  await upsertJsonMcpServerConfig(link1, serverEntry);
+
+  assert.equal(lstatSync(link1).isSymbolicLink(), true);
+  assert.equal(lstatSync(link2).isSymbolicLink(), true);
+  const written = JSON.parse(await readFile(join(fixture, "dotfiles", "real.json"), "utf8"));
+  assert.deepEqual(written.mcpServers.obsidian, serverEntry);
+});
+
+test("upsertJsonMcpServerConfig resolves a dangling relative link from its real directory when the parent is a symlink", async (t) => {
+  const fixture = await mkdtemp(join(tmpdir(), "mcp-tour-dangling-parent-"));
+  t.after(() => rm(fixture, { recursive: true, force: true }));
+  const realDir = join(fixture, "repo", "home", "claude");
+  await mkdir(realDir, { recursive: true });
+  await symlink(realDir, join(fixture, "cfg"));
+  await symlink("../shared/claude.json", join(realDir, "claude.json"));
+  const requested = join(fixture, "cfg", "claude.json");
+
+  const serverEntry = { command: "node", args: ["/p"] };
+  await upsertJsonMcpServerConfig(requested, serverEntry);
+
+  assert.equal(lstatSync(requested).isSymbolicLink(), true);
+  const written = JSON.parse(await readFile(requested, "utf8"));
+  assert.deepEqual(written.mcpServers.obsidian, serverEntry);
+  assert.deepEqual((await readdir(fixture)).sort(), ["cfg", "repo"]);
+});
+
+test("upsertJsonMcpServerConfig follows a symlinked directory inside a dangling link target", async (t) => {
+  const fixture = await mkdtemp(join(tmpdir(), "mcp-tour-dangling-target-dir-"));
+  t.after(() => rm(fixture, { recursive: true, force: true }));
+  await mkdir(join(fixture, "x", "y"), { recursive: true });
+  await symlink(join("x", "y"), join(fixture, "sd"));
+  const link = join(fixture, "claude.json");
+  await symlink("sd/../real.json", link);
+
+  const serverEntry = { command: "node", args: ["/d"] };
+  await upsertJsonMcpServerConfig(link, serverEntry);
+
+  assert.equal(lstatSync(link).isSymbolicLink(), true);
+  const written = JSON.parse(await readFile(link, "utf8"));
+  assert.deepEqual(written.mcpServers.obsidian, serverEntry);
+  assert.deepEqual((await readdir(fixture)).sort(), ["claude.json", "sd", "x"]);
+});
+
+test("upsertJsonMcpServerConfig refuses a link target that climbs out of a missing directory", async (t) => {
+  const fixture = await mkdtemp(join(tmpdir(), "mcp-tour-dangling-climb-"));
+  t.after(() => rm(fixture, { recursive: true, force: true }));
+  const link = join(fixture, "claude.json");
+  await symlink("missing/../real.json", link);
+
+  await assert.rejects(
+    () => upsertJsonMcpServerConfig(link, { command: "node", args: ["/x"] }),
+    { code: "ENOENT" },
+  );
+  assert.deepEqual(await readdir(fixture), ["claude.json"]);
+  assert.equal(lstatSync(link).isSymbolicLink(), true);
+});
+
+test("upsertJsonMcpServerConfig refuses a dangling link target that names a directory", async (t) => {
+  for (const target of ["real.json/", "real.json/."]) {
+    const fixture = await mkdtemp(join(tmpdir(), "mcp-tour-dangling-slash-"));
+    t.after(() => rm(fixture, { recursive: true, force: true }));
+    const link = join(fixture, "claude.json");
+    await symlink(target, link);
+
+    await assert.rejects(
+      () => upsertJsonMcpServerConfig(link, { command: "node", args: ["/x"] }),
+      { code: "EISDIR" },
+    );
+    assert.deepEqual(await readdir(fixture), ["claude.json"]);
+    assert.equal(lstatSync(link).isSymbolicLink(), true);
+  }
+});
+
+test("upsertJsonMcpServerConfig refuses a requested path that climbs out of a missing directory", async (t) => {
+  const fixture = await mkdtemp(join(tmpdir(), "mcp-tour-requested-climb-"));
+  t.after(() => rm(fixture, { recursive: true, force: true }));
+  const target = join(fixture, "real.json");
+  const link = join(fixture, "claude.json");
+  await writeFile(target, "{}\n");
+  await symlink(target, link);
+
+  await assert.rejects(
+    () => upsertJsonMcpServerConfig(`${fixture}/missing/../claude.json`, { command: "node", args: ["/x"] }),
+    { code: "ENOENT" },
+  );
+  assert.equal(lstatSync(link).isSymbolicLink(), true);
+  assert.deepEqual((await readdir(fixture)).sort(), ["claude.json", "real.json"]);
+});
+
+test("upsertJsonMcpServerConfig rejects symlink loops with ELOOP without replacing links", async (t) => {
+  const fixture = await mkdtemp(join(tmpdir(), "mcp-tour-eloop-"));
+  t.after(() => rm(fixture, { recursive: true, force: true }));
+  const a = join(fixture, "a.json");
+  const b = join(fixture, "b.json");
+  await symlink(b, a);
+  await symlink(a, b);
+
+  await assert.rejects(
+    () => upsertJsonMcpServerConfig(a, { command: "node", args: ["/x"] }),
+    { code: "ELOOP" },
+  );
+  assert.equal(lstatSync(a).isSymbolicLink(), true);
+  assert.equal(lstatSync(b).isSymbolicLink(), true);
+});
+
+test("upsertJsonMcpServerConfig rejects non-ENOENT errors such as EACCES without replacing the link", async (t) => {
+  if (process.getuid?.() === 0) {
+    t.skip("root ignores directory permissions");
+    return;
+  }
+
+  const fixture = await mkdtemp(join(tmpdir(), "mcp-tour-eacces-"));
+  const lockedDir = join(fixture, "locked");
+  await mkdir(lockedDir);
+  t.after(async () => {
+    await chmod(lockedDir, 0o700).catch(() => {});
+    await rm(fixture, { recursive: true, force: true });
+  });
+
+  const target = join(lockedDir, "claude.json");
+  const link = join(fixture, ".claude.json");
+  await symlink(target, link);
+  await chmod(lockedDir, 0o000);
+
+  await assert.rejects(
+    () => upsertJsonMcpServerConfig(link, { command: "node", args: ["/x"] }),
+    { code: "EACCES", syscall: "realpath" },
+  );
+  assert.equal(lstatSync(link).isSymbolicLink(), true);
+  assert.equal(await readlink(link), target);
 });
 
 test("resolveServerLauncher runs the bundle in place for the portable client layout", async (t) => {

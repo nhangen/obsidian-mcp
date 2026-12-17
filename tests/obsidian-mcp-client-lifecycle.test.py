@@ -49,7 +49,10 @@ class ClientLifecycleTest(unittest.TestCase):
         self.prefix = self.home / ".local/share/obsidian-mcp-client"
         self.bundle_a = self.pack("a")
         catalog = json.loads((ROOT / "packages/client/catalog.json").read_text())
-        catalog["release"]["tag"] = "mcp-v0.2.1-test-b"
+        version = catalog["release"]["tag"].removeprefix("mcp-v")
+        catalog["release"] = json.loads(
+            json.dumps(catalog["release"]).replace(version, "0.2.1-test-b")
+        )
         catalog["release"]["sourceCommit"] = "b" * 40
         catalog["contract"]["commit"] = "b" * 40
         catalog_path = self.root / "catalog-b.json"

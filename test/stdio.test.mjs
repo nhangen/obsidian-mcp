@@ -122,11 +122,7 @@ test("stdio server exposes read-only tools with clean MCP framing", async (t) =>
 
   const server = startServer(config);
   t.after(async () => {
-    if (!server.child.killed) server.child.stdin.end();
-    await Promise.race([
-      once(server.child, "close").catch(() => {}),
-      new Promise((resolveWait) => setTimeout(resolveWait, 100)),
-    ]);
+    await stopChild(server.child);
     await rm(fixture, { recursive: true, force: true });
   });
 
@@ -494,8 +490,7 @@ test("cancellation stops active child work and shutdown reaps it", async (t) => 
 
   const server = startServer(config, { PATH: `${bin}:${process.env.PATH}`, MCP_GIT_MARKER: marker });
   t.after(async () => {
-    if (!server.child.killed) server.child.kill("SIGKILL");
-    await Promise.race([once(server.child, "close").catch(() => {}), delay(500)]);
+    await stopChild(server.child, { graceful: (c) => c.kill("SIGKILL"), waitMs: 500 });
     await rm(fixture, { recursive: true, force: true });
   });
 
@@ -566,8 +561,7 @@ test("commit metadata never reports filesystem detail for paths that resolve out
   await writeFile(config, `---\nvault_path: ${vault}\n---\n`);
   const server = startServer(config, { MCP_REPOSITORY_ROOTS: root });
   t.after(async () => {
-    if (!server.child.killed) server.child.kill("SIGKILL");
-    await Promise.race([once(server.child, "close").catch(() => {}), delay(500)]);
+    await stopChild(server.child, { graceful: (c) => c.kill("SIGKILL"), waitMs: 500 });
     await rm(fixture, { recursive: true, force: true });
   });
   await server.request({
@@ -615,8 +609,7 @@ test("MCP_COMMIT_META_TIMEOUT_MS caps commit metadata independently of the keepe
     MCP_DAILY_APPEND_TIMEOUT_MS: "60000",
   });
   t.after(async () => {
-    if (!server.child.killed) server.child.kill("SIGKILL");
-    await Promise.race([once(server.child, "close").catch(() => {}), delay(500)]);
+    await stopChild(server.child, { graceful: (c) => c.kill("SIGKILL"), waitMs: 500 });
     await rm(fixture, { recursive: true, force: true });
   });
 
@@ -650,8 +643,7 @@ test("modern discovery and SIGTERM shutdown are covered separately", async (t) =
 
   const server = startServer(config, { PATH: `${bin}:${process.env.PATH}`, MCP_GIT_MARKER: marker });
   t.after(async () => {
-    if (!server.child.killed) server.child.kill("SIGKILL");
-    await Promise.race([once(server.child, "close").catch(() => {}), delay(500)]);
+    await stopChild(server.child, { graceful: (c) => c.kill("SIGKILL"), waitMs: 500 });
     await rm(fixture, { recursive: true, force: true });
   });
 
