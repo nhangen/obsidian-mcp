@@ -1,0 +1,171 @@
+import assert from "node:assert/strict";
+import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { spawn } from "node:child_process";
+import { test } from "node:test";
+import { stopChild } from "./helpers/child.mjs";
+
+const packageRoot = resolve(dirname(new URL(import.meta.url).pathname), "..");
+const entrypoint = join(packageRoot, "src", "stdio.mjs");
+
+function startServer(configPath) {
+  const child = spawn(process.execPath, [entrypoint], {
+    cwd: tmpdir(),
+    env: { ...process.env, OBSIDIAN_LOCAL_MD: configPath },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  let stdout = "";
+  let childError;
+  const messages = [];
+  let messageWaiter;
+
+  child.stdout.setEncoding("utf8");
+  child.stdout.on("data", (chunk) => {
+    stdout += chunk;
+    for (;;) {
+      const newline = stdout.indexOf("\n");
+      if (newline < 0) break;
+      const line = stdout.slice(0, newline).trim();
+      stdout = stdout.slice(newline + 1);
+      if (!line) continue;
+      let message;
+      try {
+        message = JSON.parse(line);
+      } catch (error) {
+        message = { parseFailure: error.message, line };
+      }
+      messages.push(message);
+      messageWaiter?.();
+      messageWaiter = undefined;
+    }
+  });
+  child.on("error", (error) => {
+    childError = error;
+    messageWaiter?.();
+    messageWaiter = undefined;
+  });
+
+  return {
+    child,
+    async request(message, id) {
+      child.stdin.write(`${JSON.stringify(message)}\n`);
+      for (;;) {
+        if (childError) throw childError;
+        const response = messages.find((candidate) => candidate.id === id);
+        if (response) return response;
+        await Promise.race([
+          new Promise((resolveWait) => {
+            messageWaiter = resolveWait;
+          }),
+          new Promise((_, reject) => {
+            setTimeout(() => reject(new Error(`timed out waiting for MCP response ${id}`)), 2000);
+          }),
+        ]);
+      }
+    },
+    notification(message) {
+      child.stdin.write(`${JSON.stringify(message)}\n`);
+    },
+  };
+}
+
+async function createDailyFixture(t, dailyPathLine) {
+  const fixture = await mkdtemp(join(tmpdir(), "mcp-daily-resource-"));
+  const vault = join(fixture, "vault");
+  const config = join(fixture, "obsidian.local.md");
+  await mkdir(vault);
+  await mkdir(join(vault, "Daily"));
+  await writeFile(join(vault, "2026-09-22.md"), "# Root Note\nMust not be read as daily.\n");
+  await writeFile(join(vault, "Daily", "2026-09-22.md"), "# Daily Note\nExpected daily resource.\n");
+  await writeFile(join(vault, "Librarian.md"), "# Librarian\nAn index resource.\n");
+  await writeFile(join(vault, "Pending.md"), "# Pending\n- [ ] A pending item\n");
+  const dailyEntry = dailyPathLine === undefined ? "" : `daily_path: ${dailyPathLine}\n`;
+  await writeFile(
+    config,
+    `---\nvault_path: "${vault}"\n${dailyEntry}---\n\n## Project Taxonomy\n\n| Domain | Vault path | Precedence | Notes |\n|--------|------------|------------|-------|\n| Development | Projects/Development/ | 10 | Code |\n`,
+  );
+
+  const server = startServer(config);
+  t.after(async () => {
+    await stopChild(server.child);
+    await rm(fixture, { recursive: true, force: true });
+  });
+
+  const initialized = await server.request(
+    {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: {
+        protocolVersion: "2025-11-25",
+        capabilities: {},
+        clientInfo: { name: "daily-resource-config-test", version: "1.0.0" },
+      },
+    },
+    1,
+  );
+  assert.equal(initialized.jsonrpc, "2.0");
+  server.notification({ jsonrpc: "2.0", method: "notifications/initialized" });
+  return server;
+}
+
+test("missing daily_path rejects obsidian://daily/{date} while other resources succeed", async (t) => {
+  const server = await createDailyFixture(t, undefined);
+
+  const daily = await server.request(
+    { jsonrpc: "2.0", id: 2, method: "resources/read", params: { uri: "obsidian://daily/2026-09-22" } },
+    2,
+  );
+  assert.ok(daily.error, "expected JSON-RPC error when daily_path is missing");
+  assert.equal(daily.result, undefined);
+  assert.match(daily.error.message, /daily_path is missing/i);
+
+  const taxonomy = await server.request(
+    { jsonrpc: "2.0", id: 3, method: "resources/read", params: { uri: "obsidian://taxonomy" } },
+    3,
+  );
+  assert.match(taxonomy.result.contents[0].text, /\| Development \| Projects\/Development\//);
+
+  const librarian = await server.request(
+    { jsonrpc: "2.0", id: 4, method: "resources/read", params: { uri: "obsidian://librarian" } },
+    4,
+  );
+  assert.match(librarian.result.contents[0].text, /An index resource/);
+
+  const pending = await server.request(
+    { jsonrpc: "2.0", id: 5, method: "resources/read", params: { uri: "obsidian://pending" } },
+    5,
+  );
+  assert.match(pending.result.contents[0].text, /A pending item/);
+});
+
+test("invalid daily_path values reject obsidian://daily/{date} instead of reading vault root", async (t) => {
+  for (const [label, dailyPathLine, expectedPattern] of [
+    ["escaping vault", "../outside", /within the configured vault/i],
+    ["slash only", '"/"', /within the configured vault/i],
+  ]) {
+    await t.test(label, async (sub) => {
+      const server = await createDailyFixture(sub, dailyPathLine);
+      const daily = await server.request(
+        { jsonrpc: "2.0", id: 2, method: "resources/read", params: { uri: "obsidian://daily/2026-09-22" } },
+        2,
+      );
+      assert.ok(daily.error, `expected JSON-RPC error for ${label}`);
+      assert.equal(daily.result, undefined);
+      assert.match(daily.error.message, expectedPattern);
+    });
+  }
+});
+
+test("valid daily_path reads the daily directory note instead of a same-date root note", async (t) => {
+  const server = await createDailyFixture(t, "Daily");
+
+  const daily = await server.request(
+    { jsonrpc: "2.0", id: 2, method: "resources/read", params: { uri: "obsidian://daily/2026-09-22" } },
+    2,
+  );
+  assert.equal(daily.error, undefined);
+  assert.match(daily.result.contents[0].text, /Expected daily resource/);
+  assert.doesNotMatch(daily.result.contents[0].text, /Must not be read as daily/);
+});
