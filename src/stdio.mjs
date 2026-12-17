@@ -788,7 +788,8 @@ async function executeKeeperWrite(args, bodyContent, signal, fallback, timeoutMs
           finish(resolveResult, parsed);
           return;
         }
-        finish(reject, codedError(parsed.error_code || "WRITE_FAILED", keeperDiagnostics(stderrOutput) || parsed.status, parsed));
+        const publicDetail = parsed.error_code === "IDEMPOTENCY_CONFLICT" ? parsed.warnings[0] : undefined;
+        finish(reject, codedError(parsed.error_code || "WRITE_FAILED", keeperDiagnostics(stderrOutput) || parsed.status, parsed, publicDetail));
       });
     });
 }
@@ -1017,7 +1018,7 @@ function errorResult(error) {
     CONFIG_INVALID: "Obsidian configuration is invalid",
     FORBIDDEN: "insufficient scope",
     CONFLICT: "write conflict",
-    IDEMPOTENCY_CONFLICT: "idempotency key conflicts with an earlier payload",
+    IDEMPOTENCY_CONFLICT: "idempotency key already belongs to another save; to save this content as new, send it again with a new idempotency_key",
     PARTIAL: "partial write occurred",
     WRITE_FAILED: "write failed",
     KEEPER_PROTOCOL_ERROR: "keeper result contract failed",
@@ -1241,7 +1242,7 @@ export function createServer({ supportedProtocolVersions = protocolVersions, sco
     "obsidian_keeper_save",
     {
       title: "Save Obsidian note",
-      description: "Save a structured note under `folder_hint` (vault-relative folder; `target` is an accepted alias). Required: `title`, `body`, `folder_hint`, `resolved=true` (exactly the boolean true), `idempotency_key` for remote writes.",
+      description: "Save a structured note under `folder_hint` (vault-relative folder; `target` is an accepted alias). Required: `title`, `body`, `folder_hint`, `resolved=true` (exactly the boolean true), `idempotency_key` for remote writes. `idempotency_key` identifies one save: make it unique per save (for example, a short description plus a random suffix) and reuse it only when retrying that exact save.",
       inputSchema: advertisedInputSchema(keeperSaveAdvertisedInput),
       outputSchema: writeOutput,
       annotations: keeperSaveAnnotations,
@@ -1263,7 +1264,7 @@ export function createServer({ supportedProtocolVersions = protocolVersions, sco
     "obsidian_daily_append",
     {
       title: "Append to note",
-      description: "Append a section to a daily note (default today, or `date`), or to an exact vault-relative .md note via `target_path`. `skip_if_hash` skips the write when a section heading already carries that commit hash. `init_content` seeds a note that does not exist yet (for example, frontmatter); it is ignored when the note exists.",
+      description: "Append a section to a daily note (default today, or `date`), or to an exact vault-relative .md note via `target_path`. `skip_if_hash` skips the write when a section heading already carries that commit hash. `init_content` seeds a note that does not exist yet (for example, frontmatter); it is ignored when the note exists. `idempotency_key` (required for remote writes) identifies one save: make it unique per save (for example, a short description plus a random suffix) and reuse it only when retrying that exact save.",
       inputSchema: advertisedInputSchema(dailyAppendInput),
       outputSchema: writeOutput,
       annotations: writeToolAnnotations,
