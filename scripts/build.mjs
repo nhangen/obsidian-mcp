@@ -36,15 +36,17 @@ for (const relativePath of helpers) {
 await copyFile(join(packageRoot, "package-lock.json"), join(outputRoot, "runtime-lock.json"));
 await writeFile(join(outputRoot, "version.mjs"), `export const packageVersion = ${JSON.stringify(packageManifest.version)};\n`);
 
+const bundleRoot = join(outputRoot, "bundle");
+await mkdir(bundleRoot, { recursive: true });
 await build({
   entryPoints: [join(outputRoot, "stdio.mjs")],
-  outfile: join(outputRoot, "stdio.mjs"),
+  outfile: join(bundleRoot, "stdio.mjs"),
   bundle: true,
   format: "esm",
   platform: "node",
   target: "node20",
-  allowOverwrite: true,
 });
 
+await chmod(join(bundleRoot, "stdio.mjs"), 0o755);
 await chmod(join(outputRoot, "stdio.mjs"), 0o755);
 await chmod(join(outputRoot, "http.mjs"), 0o755);
