@@ -5813,7 +5813,7 @@ def resolve_backfill_server_command(profile, args):
         raise NativeError("BACKFILL_VAULT_MISSING")
     server = BUNDLE / "server" / "stdio.mjs"
     if not server.is_file():
-        repo_server = BUNDLE.parent.parent / "dist" / "stdio.mjs"
+        repo_server = BUNDLE.parent.parent / "dist" / "bundle" / "stdio.mjs"
         if repo_server.is_file():
             server = repo_server
         else:

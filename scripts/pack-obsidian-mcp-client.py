@@ -122,10 +122,28 @@ UNBUNDLED_IMPORT = re.compile(
 )
 
 
-def bundled_server_bytes(path: Path) -> bytes:
+def bundled_server_bytes(
+    path: Path,
+    *,
+    source_dir: Path | None = None,
+    unbundled_path: Path | None = None,
+) -> bytes:
     contents = regular_file_bytes(path, "bundled server")
     if UNBUNDLED_IMPORT.search(contents):
         fail(f"{path} is not a self-contained bundle; run npm run build")
+    bundle_mtime = path.lstat().st_mtime_ns
+    candidates: list[Path] = []
+    if unbundled_path is not None and unbundled_path.exists():
+        candidates.append(unbundled_path)
+    if source_dir is not None and source_dir.is_dir():
+        candidates.extend(sorted(source_dir.glob("*.mjs")))
+    for candidate in candidates:
+        try:
+            candidate_stat = candidate.lstat()
+        except OSError:
+            continue
+        if candidate_stat.st_mtime_ns > bundle_mtime:
+            fail(f"{path} is stale relative to {candidate}; run npm run build")
     return contents
 
 
@@ -347,7 +365,11 @@ def source_files(catalog_path: Path, contract_path: Path) -> dict[str, bytes]:
     files["manifest.json"] = (json.dumps(manifest, indent=2) + "\n").encode()
     files["contract.json"] = contract_bytes
     files["LICENSE"] = regular_file_bytes(ROOT / "LICENSE", "project license input")
-    files["server/stdio.mjs"] = bundled_server_bytes(ROOT / "dist/stdio.mjs")
+    files["server/stdio.mjs"] = bundled_server_bytes(
+        ROOT / "dist/bundle/stdio.mjs",
+        source_dir=ROOT / "src",
+        unbundled_path=ROOT / "dist/stdio.mjs",
+    )
     for relative in SERVER_HELPERS:
         files[f"server/helpers/{relative}"] = regular_file_bytes(
             ROOT / "helpers" / relative, f"server helper {relative}"

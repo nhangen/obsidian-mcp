@@ -122,12 +122,12 @@ class CodexBackfillTest(NativeCaptureFixture):
             self.environment["XDG_" + kind + "_HOME"] = str(
                 self.runtime / kind.lower()
             )
-        # Copy server/ into cls.bundle if not present, or rely on repo dist/stdio.mjs
-        # Pack bundle already mirrors packages/client; copy dist/stdio.mjs into bundle/server for bundle-mode testing
+        # Copy server/ into cls.bundle if not present, or rely on repo dist/bundle/stdio.mjs
+        # Pack bundle already mirrors packages/client; copy dist/bundle/stdio.mjs into bundle/server for bundle-mode testing
         server_dir = self.bundle / "server"
         if not server_dir.exists():
             server_dir.mkdir(parents=True)
-            shutil.copy2(ROOT / "dist" / "stdio.mjs", server_dir / "stdio.mjs")
+            shutil.copy2(ROOT / "dist" / "bundle" / "stdio.mjs", server_dir / "stdio.mjs")
             if (ROOT / "helpers").exists():
                 shutil.copytree(ROOT / "helpers", server_dir / "helpers")
 
