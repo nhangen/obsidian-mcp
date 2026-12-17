@@ -182,15 +182,16 @@ def server_reference(catalog: dict, contract_bytes: bytes) -> dict[str, str]:
             f"catalog release.url does not match release.tag {tag!r}: "
             f"{release_url!r}"
         )
-    for field in ("asset", "metadata"):
+    for field, suffix in (("asset", "tgz"), ("metadata", "release.json")):
         entry = release.get(field)
         if not isinstance(entry, dict):
             fail(f"catalog release.{field} must be a JSON object")
         name = entry.get("name")
-        if not isinstance(name, str) or not name or version not in name:
+        expected_name = f"nhangen-obsidian-mcp-{version}.{suffix}"
+        if name != expected_name:
             fail(
-                f"catalog release.{field}.name does not contain version "
-                f"{version!r} from release.tag {tag!r}: {name!r}"
+                f"catalog release.{field}.name does not match release.tag "
+                f"{tag!r}: expected {expected_name!r}, got {name!r}"
             )
         url = entry.get("url")
         if (

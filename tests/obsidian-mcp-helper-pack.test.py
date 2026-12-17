@@ -423,6 +423,25 @@ class PackerHelperValidationTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     packer.server_reference(catalog, contract)
 
+    def test_server_reference_requires_exact_release_names(self):
+        packer = self.load_packer()
+        contract = b'{"contractVersion": 1}'
+        base = "https://github.com/nhangen/obsidian-mcp/releases/download/mcp-v1.0.0"
+        for field, name in (
+            ("asset", "nhangen-obsidian-mcp-1.0.00.tgz"),
+            ("asset", "nhangen-obsidian-mcp-11.0.0.tgz"),
+            ("asset", "nhangen-obsidian-mcp-1.0.0.release.json"),
+            ("metadata", "nhangen-obsidian-mcp-1.0.0-rc.1.release.json"),
+            ("metadata", "nhangen-obsidian-mcp-1.0.0.tgz"),
+        ):
+            with self.subTest(field=field, name=name):
+                catalog = self.server_reference_inputs(contract)
+                catalog["release"][field] = {"name": name, "url": f"{base}/{name}"}
+                with self.assertRaisesRegex(
+                    ValueError, f"release.{field}.name does not match"
+                ):
+                    packer.server_reference(catalog, contract)
+
     def test_server_reference_rejects_non_mapping_release_entries(self):
         packer = self.load_packer()
         contract = b'{"contractVersion": 1}'
