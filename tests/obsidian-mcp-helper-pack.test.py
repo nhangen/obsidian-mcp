@@ -394,6 +394,16 @@ class PackerHelperValidationTest(unittest.TestCase):
             },
         }
 
+    def test_server_reference_accepts_the_live_catalog(self):
+        # CI downloads the release by these names before the client suite runs.
+        packer = self.load_packer()
+        catalog = json.loads(packer.CATALOG.read_text())
+        contract = (ROOT / "contract.json").read_bytes()
+        self.assertEqual(
+            packer.server_reference(catalog, contract)["release"],
+            catalog["release"]["tag"],
+        )
+
     def test_server_reference_rejects_nested_non_mapping_shapes(self):
         packer = self.load_packer()
         contract = b'{"contractVersion": 1}'
