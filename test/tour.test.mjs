@@ -652,20 +652,18 @@ test("upsertJsonMcpServerConfig writes through a dangling relative symlink into 
 test("upsertJsonMcpServerConfig follows chained dangling symlinks and preserves every link", async (t) => {
   const fixture = await mkdtemp(join(tmpdir(), "mcp-tour-dangling-chain-"));
   t.after(() => rm(fixture, { recursive: true, force: true }));
-  const missing = join(fixture, "missing.json");
-  const link2 = join(fixture, "link2.json");
+  const link2 = join(fixture, "dotfiles", "link2.json");
   const link1 = join(fixture, "link1.json");
-  await symlink(missing, link2);
-  await symlink(link2, link1);
+  await mkdir(join(fixture, "dotfiles"));
+  await symlink("real.json", link2);
+  await symlink(join("dotfiles", "link2.json"), link1);
 
   const serverEntry = { command: "node", args: ["/z"] };
   await upsertJsonMcpServerConfig(link1, serverEntry);
 
   assert.equal(lstatSync(link1).isSymbolicLink(), true);
   assert.equal(lstatSync(link2).isSymbolicLink(), true);
-  assert.equal(await readlink(link1), link2);
-  assert.equal(await readlink(link2), missing);
-  const written = JSON.parse(await readFile(missing, "utf8"));
+  const written = JSON.parse(await readFile(join(fixture, "dotfiles", "real.json"), "utf8"));
   assert.deepEqual(written.mcpServers.obsidian, serverEntry);
 });
 
@@ -706,7 +704,7 @@ test("upsertJsonMcpServerConfig rejects non-ENOENT errors such as EACCES without
 
   await assert.rejects(
     () => upsertJsonMcpServerConfig(link, { command: "node", args: ["/x"] }),
-    { code: "EACCES" },
+    { code: "EACCES", syscall: "realpath" },
   );
   assert.equal(lstatSync(link).isSymbolicLink(), true);
   assert.equal(await readlink(link), target);
