@@ -111,7 +111,7 @@ async function checkHealth() {
     if (typeof result.protocolVersion !== "string" || result.protocolVersion !== request.params.protocolVersion) {
       throw new Error(`health response protocolVersion ${String(result.protocolVersion)} != ${request.params.protocolVersion}`);
     }
-    if (result.capabilities !== undefined && !isPlainObject(result.capabilities)) {
+    if (!isPlainObject(result.capabilities)) {
       throw new Error("health response had invalid capabilities");
     }
     const serverInfo = result.serverInfo;

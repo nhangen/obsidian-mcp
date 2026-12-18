@@ -87,7 +87,9 @@ function validResponse(overrides = {}) {
 }
 
 test("monitor health check accepts valid initialize response and cleans up session", async (t) => {
-  const { requests, sessionId } = await startFixtureServer(t, validResponse());
+  const payload = validResponse();
+  payload.result.capabilities = {};
+  const { requests, sessionId } = await startFixtureServer(t, payload);
   const health = await checkHealth();
   assert.deepEqual(health, { version: "0.2.5", protocol_version: "2025-11-25" });
 
@@ -265,6 +267,21 @@ test("monitor preserves validation and cleanup failures", async (t) => {
       const state = await collectState({ usageReader: async () => ({ window_minutes: 15 }) });
       assert.equal(state.status, "failed");
       assert.match(state.error, pattern);
+      assert.deepEqual(requests.map(({ method }) => method), ["POST", "DELETE"]);
+      assert.equal(requests[1].headers["mcp-session-id"], sessionId);
+    });
+  }
+});
+
+test("monitor requires an object-valued capabilities field", async (t) => {
+  for (const [name, capabilities] of [["omitted", undefined], ["array", []]]) {
+    await t.test(name, async (subtest) => {
+      const payload = validResponse();
+      payload.result.capabilities = capabilities;
+      const { requests, sessionId } = await startFixtureServer(subtest, payload);
+      const state = await collectState({ usageReader: async () => ({ window_minutes: 15 }) });
+      assert.equal(state.status, "failed");
+      assert.match(state.error, /invalid capabilities/);
       assert.deepEqual(requests.map(({ method }) => method), ["POST", "DELETE"]);
       assert.equal(requests[1].headers["mcp-session-id"], sessionId);
     });
