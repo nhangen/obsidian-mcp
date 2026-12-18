@@ -220,6 +220,27 @@ test("HTTP initialize without --vault names missing resolve-config.sh", async (t
   assert.ok(body.error?.data?.detail?.includes(expectedPath), `expected ${expectedPath} in ${body.error?.data?.detail}`);
 });
 
+for (const [condition, diagnostic] of [["directory", "is not a file"], ["symlink loop", "could not be inspected"]]) {
+  test(`stdio initialize distinguishes a resolver ${condition}`, async (t) => {
+    const layout = await createIsolatedLayout();
+    t.after(() => rm(layout.root, { recursive: true, force: true }));
+    const expectedPath = layout.expectedHelper("lib", "resolve-config.sh");
+    if (condition === "directory") {
+      await mkdir(expectedPath, { recursive: true });
+    } else {
+      await mkdir(dirname(expectedPath), { recursive: true });
+      await symlink("resolve-config.sh", expectedPath);
+    }
+    const server = startStdio(join(layout.serverDir, "stdio.mjs"), ["--stdio"]);
+    t.after(() => stopChild(server.child));
+    const response = await server.request(initializeMessage(), 1);
+    assert.equal(response.error?.data?.code, "CONFIG_INVALID");
+    assert.ok(response.error?.message?.includes(diagnostic));
+    assert.ok(response.error?.message?.includes(expectedPath));
+    assert.doesNotMatch(response.error.message, /ELOOP|statSync/);
+  });
+}
+
 for (const missing of ["commit-meta.sh", "lib/commit-capture-parse.sh"]) {
   test(`obsidian_commit_meta names missing ${missing}`, async (t) => {
     const layout = await createIsolatedLayout();

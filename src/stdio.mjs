@@ -45,16 +45,22 @@ function helperPath(...segments) {
 
 const helperDiagnostic = Symbol("helper diagnostic");
 
-function requireHelper(helperFile) {
-  try {
-    if (statSync(helperFile).isFile()) return helperFile;
-  } catch {
-    // Missing or inaccessible helper is reported below with the exact path.
-  }
-  const message = `Required helper script is missing: ${helperFile}`;
+function unavailableHelper(helperFile, reason) {
+  const message = `Required helper script ${reason}: ${helperFile}`;
   const error = codedError("CONFIG_INVALID", message, undefined, message);
   error[helperDiagnostic] = message;
-  throw error;
+  return error;
+}
+
+function requireHelper(helperFile) {
+  let stat;
+  try {
+    stat = statSync(helperFile);
+  } catch (error) {
+    const reason = error?.code === "ENOENT" ? "is missing" : "could not be inspected";
+    throw unavailableHelper(helperFile, reason);
+  }
+  if (!stat.isFile()) throw unavailableHelper(helperFile, "is not a file");
 }
 
 const configResolver = helperPath("lib", "resolve-config.sh");
