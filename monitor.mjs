@@ -108,8 +108,11 @@ async function checkHealth() {
     if (!isPlainObject(result)) {
       throw new Error("health response missing result object");
     }
-    if (typeof result.protocolVersion !== "string" || result.protocolVersion !== request.params.protocolVersion) {
-      throw new Error(`health response protocolVersion ${String(result.protocolVersion)} != ${request.params.protocolVersion}`);
+    if (typeof result.protocolVersion !== "string") {
+      throw new Error("health response protocolVersion must be a string");
+    }
+    if (result.protocolVersion !== request.params.protocolVersion) {
+      throw new Error(`health response protocolVersion does not match requested version ${request.params.protocolVersion}`);
     }
     if (!isPlainObject(result.capabilities)) {
       throw new Error("health response had invalid capabilities");

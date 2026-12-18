@@ -170,8 +170,15 @@ test("monitor health check rejects mismatched JSON-RPC envelopes and cleans up s
 });
 
 test("monitor health check rejects missing or mismatched protocolVersion and cleans up session", async (t) => {
-  for (const protocolVersion of ["2024-11-05", "", undefined]) {
-    await t.test(`protocolVersion=${String(protocolVersion)}`, async (subtest) => {
+  const cases = [
+    ["old version", "2024-11-05", /protocolVersion does not match/],
+    ["blank version", "", /protocolVersion does not match/],
+    ["missing version", undefined, /protocolVersion must be a string/],
+    ["array containing the expected version", ["2025-11-25"], /protocolVersion must be a string/],
+    ["object with a non-callable toString", { toString: null }, /protocolVersion must be a string/],
+  ];
+  for (const [name, protocolVersion, pattern] of cases) {
+    await t.test(name, async (subtest) => {
       const result = {
         capabilities: { tools: {} },
         serverInfo: { name: "claude-obsidian-mcp", version: "0.2.5" },
@@ -182,7 +189,9 @@ test("monitor health check rejects missing or mismatched protocolVersion and cle
         id: 1,
         result,
       });
-      await assert.rejects(() => checkHealth(), /protocolVersion/);
+      const state = await collectState({ usageReader: async () => ({ window_minutes: 15 }) });
+      assert.equal(state.status, "failed");
+      assert.match(state.error, pattern);
       assert.equal(requests.length, 2);
       assert.equal(requests[1].method, "DELETE");
       assert.equal(requests[1].headers["mcp-session-id"], sessionId);
