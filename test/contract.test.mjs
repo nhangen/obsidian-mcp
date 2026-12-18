@@ -17,6 +17,11 @@ test("pins the MCP protocol and transport boundary", () => {
     mode: "host-policy",
     perWriteApproval: false,
     stdioProfile: "write",
+    stdioProfiles: {
+      default: "read",
+      read: { flag: "--read", env: "MCP_STDIO_PROFILE=read" },
+      write: { flag: "--write", env: "MCP_STDIO_PROFILE=write" },
+    },
     httpScope: "vault:write",
     routineTools: ["obsidian_keeper_save", "obsidian_daily_append"],
     outOfContract: "fail-closed",
