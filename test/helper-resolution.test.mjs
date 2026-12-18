@@ -207,6 +207,41 @@ test("stdio initialize without --vault names missing resolve-config.sh", async (
   assert.ok(response.error?.data?.detail?.includes(expectedPath), `expected ${expectedPath} in ${response.error?.data?.detail}`);
 });
 
+test("stdio uses the stable config when the literal override is missing", async (t) => {
+  const layout = await createIsolatedLayout();
+  t.after(() => rm(layout.root, { recursive: true, force: true }));
+  await installHelpers(layout, ["lib/resolve-config.sh"]);
+
+  const configHome = join(layout.root, "config");
+  const stableConfig = join(configHome, "claude-obsidian", "obsidian.local.md");
+  const alternateConfig = join(layout.root, "alternate.local.md");
+  const alternateVault = join(layout.root, "alternate-vault");
+  await mkdir(dirname(stableConfig), { recursive: true });
+  await mkdir(join(alternateVault, "Daily"), { recursive: true });
+  await writeFile(stableConfig, `---\nvault_path: ${layout.vaultDir}\ndaily_path: Daily/\n---\n`);
+  await writeFile(alternateConfig, `---\nvault_path: ${alternateVault}\ndaily_path: Daily/\n---\n`);
+  const note = "2026-12-18.md";
+  await writeFile(join(layout.vaultDir, "Daily", note), "Stable vault note");
+  await writeFile(join(alternateVault, "Daily", note), "Alternate vault note");
+
+  const server = startStdio(join(layout.serverDir, "stdio.mjs"), ["--stdio"], {
+    XDG_CONFIG_HOME: configHome,
+    OBSIDIAN_LOCAL_MD: `${alternateConfig} `,
+  });
+  t.after(() => stopChild(server.child));
+  const initialized = await server.request(initializeMessage(1), 1);
+  assert.equal(initialized.result?.protocolVersion, "2025-11-25");
+  server.notification({ jsonrpc: "2.0", method: "notifications/initialized" });
+
+  const response = await server.request({
+    jsonrpc: "2.0",
+    id: 2,
+    method: "resources/read",
+    params: { uri: "obsidian://daily/2026-12-18" },
+  }, 2);
+  assert.equal(response.result?.contents[0]?.text, "Stable vault note");
+});
+
 test("HTTP initialize without --vault names missing resolve-config.sh", async (t) => {
   const layout = await createIsolatedLayout();
   t.after(async () => {

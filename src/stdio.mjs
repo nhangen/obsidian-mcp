@@ -141,10 +141,13 @@ function throwIfAborted(signal) {
 }
 
 function resolveConfigPath() {
-  const explicit = process.env.OBSIDIAN_LOCAL_MD?.trim();
+  const explicit = process.env.OBSIDIAN_LOCAL_MD;
   if (explicit) {
     try {
-      if (statSync(explicit).isFile()) return explicit;
+      if (statSync(explicit).isFile()) {
+        const configPath = explicit.trim();
+        if (configPath) return configPath;
+      }
     } catch {
       // Fall through to resolve-config.sh if the explicit path is missing.
     }
