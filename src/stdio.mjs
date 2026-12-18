@@ -43,9 +43,18 @@ function helperPath(...segments) {
   return join(packagedHelperRoot, ...segments);
 }
 
-const configResolver = helperPath("lib", "resolve-config.sh");
-const metadataScript = helperPath("commit-meta.sh");
-const keeperScript = helperPath("keeper");
+function requireHelper(path, name) {
+  if (!existsSync(path)) {
+    const error = new Error(`Helper ${name} not found at ${path}`);
+    error.code = "HELPER_NOT_FOUND";
+    throw error;
+  }
+  return path;
+}
+
+const configResolver = requireHelper(helperPath("lib", "resolve-config.sh"), "resolve-config.sh");
+const metadataScript = requireHelper(helperPath("commit-meta.sh"), "commit-meta.sh");
+const keeperScript = requireHelper(helperPath("keeper"), "keeper");
 const maxResults = 5;
 const maxPreviewLength = 240;
 const maxFileBytes = 4 * 1024 * 1024;
