@@ -55,7 +55,9 @@ test("built stdio fails closed on invalid or contradictory keeper results", asyn
   await copyFile(join(packageRoot, "dist", "stdio.mjs"), join(install, "dist", "stdio.mjs"));
   await copyFile(join(packageRoot, "dist", "version.mjs"), join(install, "dist", "version.mjs"));
   await copyFile(join(packageRoot, "dist", "settings.mjs"), join(install, "dist", "settings.mjs"));
-  await copyFile(join(packageRoot, "dist", "helpers", "lib", "resolve-config.sh"), join(helperRoot, "lib", "resolve-config.sh"));
+  for (const file of ["resolve-config.sh", "note-hash.sh", "vault-index.sh"]) {
+    await copyFile(join(packageRoot, "dist", "helpers", "lib", file), join(helperRoot, "lib", file));
+  }
   await symlink(join(packageRoot, "node_modules"), join(install, "node_modules"), "dir");
   await writeFile(config, `---\nvault_path: ${vault}\ndaily_path: Daily/\n---\n`);
   // Drain the request body first, as the real keeper does: a fake that exits
@@ -215,7 +217,9 @@ test("built stdio reports a keeper stopped after its note by what it printed", {
   for (const file of ["stdio.mjs", "version.mjs", "settings.mjs"]) {
     await copyFile(join(packageRoot, "dist", file), join(install, "dist", file));
   }
-  await copyFile(join(packageRoot, "dist", "helpers", "lib", "resolve-config.sh"), join(helperRoot, "lib", "resolve-config.sh"));
+  for (const file of ["resolve-config.sh", "note-hash.sh", "vault-index.sh"]) {
+    await copyFile(join(packageRoot, "dist", "helpers", "lib", file), join(helperRoot, "lib", file));
+  }
   await symlink(join(packageRoot, "node_modules"), join(install, "node_modules"), "dir");
   await writeFile(config, `---\nvault_path: ${vault}\n---\n`);
   // Each case marks the note written (with this run's token), then either
