@@ -5144,6 +5144,63 @@ class UserCaptureTest(NativeCaptureFixture):
     session_arguments = ClaudePluginCaptureTest.session_arguments
     save = ClaudePluginCaptureTest.save
 
+    def test_user_prompt_submit_while_paused_retires_stale_snapshots_and_unpauses(self):
+        """Exercise user_hook retire (line 2672) with a paused binding and stale
+        watcher snapshots.  The retire must clear the snapshots AND unpause the
+        binding — the unpause logic exists only in user_hook, not engine_hook.
+        """
+        self.configure()
+        self.git("commit", "--allow-empty", "-m", "base")
+        self.hook("UserPromptSubmit", prompt="work")
+
+        # Save the session so disposition is "saved" and drain_reasons is empty
+        path = self.state_paths()[0]
+        self.save(path, bare=True)
+
+        # Load the state after saving
+        state = json.loads(path.read_text())
+        self.assertEqual(state["disposition"], "saved")
+
+        # Inject stale watcher snapshots directly into state to simulate the
+        # scenario where snapshots were left behind (e.g., process crash)
+        stale_key = "stale-watcher-snapshot"
+        state["snapshots"][stale_key] = {
+            "call": "",
+            "command": "",
+            "wrapped": "",
+            "execution_started": True,
+            "exit_code": 0,
+            "capture_error": "COMMIT_AMBIGUOUS",
+        }
+        path.write_text(json.dumps(state))
+
+        # Pause the binding by writing paused=True directly
+        session_hash = self.session_key("session-1")
+        binding_path = self.home / "bindings" / (session_hash + ".json")
+        binding = json.loads(binding_path.read_text())
+        binding["paused"] = True
+        binding_path.write_text(json.dumps(binding))
+
+        # Verify snapshots exist and binding is paused
+        state_before = json.loads(path.read_text())
+        self.assertIn(stale_key, state_before["snapshots"])
+        binding_before = json.loads(binding_path.read_text())
+        self.assertTrue(binding_before["paused"])
+
+        # Send UserPromptSubmit — user_hook should:
+        # 1. Retire the stale watcher snapshots (via line 2672)
+        # 2. Detect that retired=True and record["paused"]=True
+        # 3. Check drain_reasons — if empty, unpause the binding
+        output = self.hook("UserPromptSubmit", prompt="continue work")
+
+        # Verify binding was unpaused (this proves retire happened, because
+        # unpause only occurs when retired=True and drain_reasons is empty)
+        binding_after = json.loads(binding_path.read_text())
+        self.assertFalse(binding_after["paused"])
+
+        # Verify the hook returned successfully (not blocked by PREVIOUS_CAPTURE_UNRESOLVED)
+        self.assertNotIn("PREVIOUS_CAPTURE_UNRESOLVED", json.dumps(output))
+
     def test_remote_control_rebind_audit_survives_paused_turn_rollover(self):
         self.transcript = self.transcript.rename(self.directory / "session-1.jsonl")
         self.configure()
