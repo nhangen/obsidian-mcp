@@ -1015,6 +1015,7 @@ async function readResource(uri, variables, configuration, signal) {
   }
   const date = variables?.date;
   if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date)) throw codedError("PATH_INVALID", "daily resource date is invalid");
+  requireDailyWriteConfiguration(configuration);
   const path = containedFile(configuration.vaultPath, join(configuration.dailyPath, `${date}.md`));
   return resourceResult(uri, await readBounded(path, signal), "text/markdown");
 }
