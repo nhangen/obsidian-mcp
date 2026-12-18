@@ -16,6 +16,7 @@ function startServer(configPath) {
   });
   let stdout = "";
   let childError;
+  let framingError;
   const messages = [];
   let messageWaiter;
 
@@ -28,13 +29,11 @@ function startServer(configPath) {
       const line = stdout.slice(0, newline).trim();
       stdout = stdout.slice(newline + 1);
       if (!line) continue;
-      let message;
       try {
-        message = JSON.parse(line);
-      } catch (error) {
-        message = { parseFailure: error.message, line };
+        messages.push(JSON.parse(line));
+      } catch {
+        framingError ??= new Error("MCP server wrote malformed JSON to stdout");
       }
-      messages.push(message);
       messageWaiter?.();
       messageWaiter = undefined;
     }
@@ -50,6 +49,7 @@ function startServer(configPath) {
     async request(message, id) {
       child.stdin.write(`${JSON.stringify(message)}\n`);
       for (;;) {
+        if (framingError) throw framingError;
         if (childError) throw childError;
         const response = messages.find((candidate) => candidate.id === id);
         if (response) return response;
@@ -62,6 +62,10 @@ function startServer(configPath) {
           }),
         ]);
       }
+    },
+    assertCleanFraming() {
+      assert.ifError(framingError);
+      assert.equal(stdout.trim().length, 0, "MCP server left a partial stdout frame");
     },
     notification(message) {
       child.stdin.write(`${JSON.stringify(message)}\n`);
@@ -87,8 +91,12 @@ async function createDailyFixture(t, dailyPathLine) {
 
   const server = startServer(config);
   t.after(async () => {
-    await stopChild(server.child);
-    await rm(fixture, { recursive: true, force: true });
+    try {
+      await stopChild(server.child);
+      server.assertCleanFraming();
+    } finally {
+      await rm(fixture, { recursive: true, force: true });
+    }
   });
 
   const initialized = await server.request(
