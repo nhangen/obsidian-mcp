@@ -126,8 +126,10 @@ vault and write setting.
 - Codex and OpenCode: see their guides under
   [`integrations`](https://github.com/nhangen/obsidian-mcp/tree/master/integrations).
 
-The tour's backups (`.bak` and `.replaced-*.bak`) sit next to each config. Delete
-them when you no longer need them. These steps don't touch your vault.
+The tour's backups (`.bak` and `.replaced-*.bak`) sit beside the config path you
+gave it, never inside a directory a symlink points into, so a config kept in a
+dotfiles repo never collects untracked copies that could hold MCP `env` secrets.
+Delete them when you no longer need them. These steps don't touch your vault.
 
 ## HTTP server and portable client quickstart
 

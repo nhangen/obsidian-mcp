@@ -176,6 +176,38 @@ export function resolveServerLauncher(currentFile = fileURLToPath(import.meta.ur
   return npx;
 }
 
+// Version managers keep each Node install under a versioned directory
+// (`~/.nvm/versions/node/v22.22.3/bin/node`, `.../fnm/node-v22.22.3/...`,
+// `~/.volta/tools/image/node/22.22.3/...`), so a config that pins that path
+// breaks when the install is removed.
+const VERSIONED_NODE_MARKER = /^v\d+(\d*\.\d*\.\d*|\.\*)?$|^node-v\d/;
+const BARE_VERSION_MARKER = /^\d+\.\d+\.\d+$/;
+const VERSION_MANAGER_MARKER = /^\.nvm$|^\.volta$|^\.fnm$|^\.asdf$|^fnm$|^fnm_multishells$|^versions$|^image$/;
+
+// Version-managed installs differ in layout: nvm and fnm nest a `vX.Y.Z`
+// directory, Volta and asdf name the install directory after the bare version.
+function isVersionManagerNodePath(path) {
+  const segments = path.split(/[\\/]/).filter((segment) => segment !== "" && segment !== ".");
+  // A versioned directory alone is not enough (`/opt/v22.22.3/bin/node` is a
+  // normal install), so require a version-manager directory alongside it.
+  const managed = segments.some((segment) => VERSION_MANAGER_MARKER.test(segment));
+  return managed && segments.some(
+    (segment) => VERSIONED_NODE_MARKER.test(segment) || BARE_VERSION_MARKER.test(segment),
+  );
+}
+
+// Pinned configs name the running interpreter so a GUI client can start the
+// server without a PATH; warn only when that path is one a Node version manager
+// can remove out from under the config.
+export function nodePinWarning(command = process.execPath, platform = process.platform) {
+  if (command === "npx" || !isVersionManagerNodePath(command)) return "";
+  const tip = platform === "win32"
+    ? "Install Node from nodejs.org, or keep this Node version installed."
+    : "Install Node from nodejs.org (or keep `node` on PATH after the upgrade), or keep this Node version installed.";
+  return `Note: the server command is pinned to ${command}, which a Node version manager can remove when you upgrade `
+    + `Node. ${tip} Run this tour again afterwards to update the pinned path.`;
+}
+
 const MAX_SYMLINK_HOPS = 40;
 
 // resolve() and join() collapse ".." as text, but the OS applies it after
@@ -234,8 +266,27 @@ async function resolveWritableConfigPath(requestedPath) {
   throw Object.assign(new Error(`Too many levels of symbolic links: ${requestedPath}`), { code: "ELOOP" });
 }
 
+// Backups belong beside the link the user configured, not inside the dotfiles
+// repo the link points into, so an untracked copy of the config (which can hold
+// MCP `env` secrets) is never written into tracked history.
+async function resolveBackupDirectory(requestedPath, configPath) {
+  const linkDirectory = dirname(resolve(requestedPath));
+  if (configPath !== resolve(requestedPath) && linkDirectory !== dirname(configPath)) {
+    try {
+      const st = await stat(linkDirectory);
+      if (st.isDirectory()) {
+        return linkDirectory;
+      }
+    } catch {
+      // Fall through to the target directory.
+    }
+  }
+  return dirname(configPath);
+}
+
 export async function upsertJsonMcpServerConfig(requestedPath, serverEntry, options = {}) {
   const configPath = await resolveWritableConfigPath(requestedPath);
+  const backupDirectory = await resolveBackupDirectory(requestedPath, configPath);
   let config = {};
   let content;
   let originalMode = 0o600;
@@ -264,7 +315,7 @@ export async function upsertJsonMcpServerConfig(requestedPath, serverEntry, opti
       throw new Error(`Configuration file must contain a JSON object: ${configPath}`);
     }
 
-    const backupPath = `${configPath}.bak`;
+    const backupPath = join(backupDirectory, `${basename(configPath)}.bak`);
     if (!existsSync(backupPath)) {
       try {
         await copyFile(configPath, backupPath);
@@ -295,7 +346,7 @@ export async function upsertJsonMcpServerConfig(requestedPath, serverEntry, opti
   let replacedBackupPath;
   if (existed) {
     const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-    replacedBackupPath = `${configPath}.replaced-${stamp}.bak`;
+    replacedBackupPath = join(backupDirectory, `${basename(configPath)}.replaced-${stamp}.bak`);
     try {
       await writeFile(replacedBackupPath, content, { encoding: "utf8", mode: originalMode, flag: "wx" });
     } catch (err) {
@@ -714,6 +765,8 @@ export async function runTour(options = {}) {
 
     if (hostChoice === 4) {
       const launcher = resolveServerLauncher();
+      const warning = nodePinWarning(launcher.command);
+      if (warning) print(warning);
       print("Configuration snippet for Claude Desktop or Claude Code:");
       print(JSON.stringify({
         mcpServers: {

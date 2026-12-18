@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { existsSync, lstatSync, realpathSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readdir, readFile, readlink, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { PassThrough, Writable } from "node:stream";
 import { test } from "node:test";
 import { packageVersion } from "../src/version.mjs";
@@ -16,6 +16,7 @@ import {
   detectDailyNotesPath,
   findKnownVaults,
   getClaudeCodeConfigPath,
+  nodePinWarning,
   resolveServerLauncher,
   runTour,
   upsertJsonMcpServerConfig,
@@ -368,6 +369,41 @@ test("resolveServerLauncher pins the running version for npx caches and the fall
   assert.deepEqual(nowhere.argsPrefix, pinned);
 });
 
+for (const command of [
+  "/Users/u/.nvm/versions/node/v22.22.3/bin/node",
+  "/home/u/.volta/tools/image/node/22.22.3/bin/node",
+  "C:\\Users\\u\\AppData\\Local\\fnm_multishells\\node-v22.22.3\\node.exe",
+]) {
+  test(`nodePinWarning warns when a version manager owns the pinned node: ${command}`, () => {
+    const warning = nodePinWarning(command, "linux");
+    assert.match(warning, /Node version manager/);
+    assert.match(warning, new RegExp(command.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+    assert.match(warning, /keep this Node version installed/);
+    assert.match(warning, /Run this tour again/);
+  });
+}
+
+for (const [label, command] of [
+  ["an npx launcher", "npx"],
+  ["a system node", "/usr/local/bin/node"],
+  ["a Windows system node", "C:\\Program Files\\nodejs\\node.exe"],
+  ["a bare name", "node"],
+  ["a versioned directory that is not a Node install", "/opt/versions/app/bin/node"],
+]) {
+  test(`nodePinWarning stays quiet for ${label}`, () => {
+    assert.equal(nodePinWarning(command, "linux"), "");
+  });
+}
+
+test("nodePinWarning defaults to the running interpreter and adjusts the tip for Windows", () => {
+  assert.equal(nodePinWarning(), nodePinWarning(process.execPath, process.platform));
+
+  const volta = "/Users/u/.volta/tools/image/node/22.22.3/bin/node";
+  assert.match(nodePinWarning(volta, "win32"), /Install Node from nodejs\.org, or keep this Node version installed\./);
+  assert.doesNotMatch(nodePinWarning(volta, "win32"), /keep `node` on PATH/);
+  assert.match(nodePinWarning(volta, "darwin"), /keep `node` on PATH after the upgrade/);
+});
+
 test("upsertJsonMcpServerConfig backs up a hand-tuned obsidian entry before replacing it", async (t) => {
   const fixture = await mkdtemp(join(tmpdir(), "mcp-tour-replace-"));
   t.after(() => rm(fixture, { recursive: true, force: true }));
@@ -615,6 +651,57 @@ test("upsertJsonMcpServerConfig writes through a symlinked config instead of rep
   const written = JSON.parse(await readFile(target, "utf8"));
   assert.equal(written.keep, true);
   assert.deepEqual(written.mcpServers.obsidian, { command: "node", args: ["/x"] });
+});
+
+test("upsertJsonMcpServerConfig keeps backups beside the link, out of a symlinked dotfiles repo", async (t) => {
+  const fixture = realpathSync(await mkdtemp(join(tmpdir(), "mcp-tour-backup-dir-")));
+  t.after(() => rm(fixture, { recursive: true, force: true }));
+  const repo = join(fixture, "dotfiles");
+  await mkdir(repo);
+  const target = join(repo, "claude.json");
+  const link = join(fixture, ".claude.json");
+  const original = { mcpServers: { initial: { command: "echo" } } };
+  const tuned = { command: "node", args: ["/old/stdio.mjs"], env: { TOKEN: "keep-me" } };
+  await writeFile(target, JSON.stringify(original), { mode: 0o600 });
+  await symlink(target, link);
+
+  const entry = { command: "node", args: ["/new/stdio.mjs"] };
+  await upsertJsonMcpServerConfig(link, entry, { overwrite: true });
+  // The .bak keeps the target basename, so it lands as <fixture>/claude.json.bak
+  assert.deepEqual(JSON.parse(await readFile(`${fixture}/claude.json.bak`, "utf8")), original);
+
+  // Replacing a hand-tuned entry writes a second backup, which must also stay out
+  // of the repo so a config that holds MCP `env` secrets never lands in tracked history.
+  await writeFile(target, JSON.stringify({ mcpServers: { obsidian: tuned } }), { mode: 0o600 });
+  const res = await upsertJsonMcpServerConfig(link, entry, { overwrite: true });
+
+  assert.equal(lstatSync(link).isSymbolicLink(), true);
+  assert.deepEqual(JSON.parse(await readFile(target, "utf8")).mcpServers.obsidian, entry);
+  assert.equal(dirname(res.replacedBackupPath), fixture);
+  // The .replaced- backup also keeps the target basename
+  assert.match(basename(res.replacedBackupPath), /^claude\.json\.replaced-.+\.bak$/);
+  assert.deepEqual(JSON.parse(await readFile(res.replacedBackupPath, "utf8")).mcpServers.obsidian, tuned);
+  assert.deepEqual((await readdir(fixture)).sort(), [
+    ".claude.json", "claude.json.bak", basename(res.replacedBackupPath), "dotfiles",
+  ]);
+  assert.deepEqual(await readdir(repo), ["claude.json"], "no backup lands inside the repo");
+});
+
+test("upsertJsonMcpServerConfig keeps the .bak beside the link for a nested dotfiles repo", async (t) => {
+  const fixture = realpathSync(await mkdtemp(join(tmpdir(), "mcp-tour-backup-nested-")));
+  t.after(() => rm(fixture, { recursive: true, force: true }));
+  const repo = join(fixture, "dotfiles", "home");
+  await mkdir(repo, { recursive: true });
+  const target = join(repo, "claude.json");
+  const link = join(fixture, ".claude.json");
+  const original = { mcpServers: { initial: { command: "echo" } } };
+  await writeFile(target, JSON.stringify(original), { mode: 0o600 });
+  await symlink(target, link);
+
+  await upsertJsonMcpServerConfig(link, { command: "node", args: ["/x"] }, { overwrite: true });
+
+  assert.deepEqual(JSON.parse(await readFile(`${fixture}/claude.json.bak`, "utf8")), original);
+  assert.deepEqual(await readdir(join(fixture, "dotfiles", "home")), ["claude.json"]);
 });
 
 test("upsertJsonMcpServerConfig writes through a dangling absolute symlink without replacing the link", async (t) => {
@@ -930,6 +1017,11 @@ for (const [reply, writable] of [["", true], ["n", false]]) {
     const text = io.text();
     const snippet = JSON.parse(text.slice(text.indexOf("{", text.indexOf("Configuration snippet")), text.indexOf("Verifying vault notes")));
     assert.equal(snippet.mcpServers.obsidian.args.at(-1), writable ? "--write" : "--read");
+    // The pin warning (when present) appears before "Configuration snippet", so it is
+    // outside the JSON slice; check that it does not break parsing or appear inside.
+    if (text.includes("Node version manager")) {
+      assert.ok(text.indexOf("Node version manager") < text.indexOf("Configuration snippet"));
+    }
   });
 }
 
