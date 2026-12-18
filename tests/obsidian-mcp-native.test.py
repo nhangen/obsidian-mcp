@@ -9959,6 +9959,123 @@ class CaptureShellParserTest(NativeCaptureFixture):
         self.assertEqual(pending["event"]["commit"], self.head())
         self.assertTrue((self.home / "capture-state/active.json").exists())
 
+    def run_stop_with_producer_error(self, native, real_consumer, error):
+        home, profile = native.load_profile(self.home)
+        failing_consumer = dict(
+            real_consumer, run_producer=mock.Mock(side_effect=error)
+        )
+        real_run_path = native.runpy.run_path
+
+        def fake_run_path(script_path, *args, **kwargs):
+            if Path(script_path).name == "obsidian-mcp-capture-commit":
+                return failing_consumer
+            return real_run_path(script_path, *args, **kwargs)
+
+        with mock.patch.object(native.runpy, "run_path", side_effect=fake_run_path):
+            return native.hook(
+                home, profile, self.event("Stop", stop_hook_active=True)
+            )
+
+    def test_watcher_retries_proven_commit_after_transient_producer_error(self):
+        native = self.load_native()
+        real_consumer = runpy.run_path(
+            str(native.BUNDLE / "bin/obsidian-mcp-capture-commit")
+        )
+        CaptureError = real_consumer["CaptureError"]
+        cases = (
+            ("oserror", OSError("vault offline")),
+            ("timeout_expired", subprocess.TimeoutExpired(["producer"], 15)),
+            ("event_timeout", CaptureError("EVENT_TIMEOUT")),
+        )
+        for label, error in cases:
+            with self.subTest(case=label):
+                self.tearDown()
+                self.setUp()
+                self.configure()
+                self.empty_commit("base")
+                self.hook("UserPromptSubmit", prompt="work")
+                before = self.watched_state()["git_watch"]
+                self.empty_commit("proven commit")
+                current = native.git_position(self.project)
+
+                output = self.run_stop_with_producer_error(
+                    native, real_consumer, error
+                )
+
+                self.assertIn("history check unavailable", output["systemMessage"])
+                failed_state = self.watched_state()
+                self.assertEqual(failed_state["git_watch"], before)
+                self.assertNotIn("watch_misses", failed_state)
+                self.assertFalse((self.home / "watch-resolutions.jsonl").exists())
+                self.assertEqual(failed_state["commits"], {})
+
+                self.hook("Stop", stop_hook_active=True)
+                recovered = self.watched_state()
+                [pending] = recovered["commits"].values()
+                self.assertEqual(pending["event"]["commit"], self.head())
+                self.assertEqual(pending["status"], "pending")
+                self.assertEqual(recovered["git_watch"], current)
+
+    def test_watcher_records_truncated_error_message_on_non_transient_producer_failure(
+        self,
+    ):
+        native = self.load_native()
+        real_consumer = runpy.run_path(
+            str(native.BUNDLE / "bin/obsidian-mcp-capture-commit")
+        )
+        CaptureError = real_consumer["CaptureError"]
+        long_message = "producer failed\non second line\t" + "x" * 240
+        cases = (
+            (
+                "long_runtime_error",
+                RuntimeError(long_message),
+                "RuntimeError: producer failed on second line ",
+            ),
+            (
+                "event_rejected",
+                CaptureError("EVENT_REJECTED"),
+                "CaptureError: EVENT_REJECTED",
+            ),
+        )
+        for label, error, expected_prefix in cases:
+            with self.subTest(case=label):
+                self.tearDown()
+                self.setUp()
+                self.configure()
+                self.empty_commit("base")
+                self.hook("UserPromptSubmit", prompt="work")
+                self.empty_commit("non-transient failure commit")
+                current = native.git_position(self.project)
+
+                output = self.run_stop_with_producer_error(
+                    native, real_consumer, error
+                )
+
+                state = self.watched_state()
+                self.assertEqual(state["git_watch"], current)
+                self.assertEqual(state["commits"], {})
+                [miss] = state["watch_misses"]
+                [line] = (
+                    (self.home / "watch-resolutions.jsonl").read_text().splitlines()
+                )
+                record = json.loads(line)
+                self.assertEqual(miss["snapshot"], record["snapshot"])
+                self.assertTrue(miss["journaled"])
+                capture_error = miss["before"]["capture_error"]
+                self.assertEqual(record["before"]["capture_error"], capture_error)
+                self.assertTrue(
+                    capture_error.startswith(expected_prefix), capture_error
+                )
+                self.assertLessEqual(len(capture_error), 200)
+                self.assertFalse(
+                    any(ord(c) < 32 or ord(c) == 127 for c in capture_error),
+                    repr(capture_error),
+                )
+                if label == "long_runtime_error":
+                    self.assertTrue(capture_error.endswith("..."), capture_error)
+                    self.assertEqual(len(capture_error), 200)
+                self.assertIn(capture_error, output["systemMessage"])
+
     def test_reflog_watch_does_not_recapture_a_wrapped_commit(self):
         self.configure()
         self.empty_commit("base")

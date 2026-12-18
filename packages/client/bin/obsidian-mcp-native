@@ -3762,6 +3762,22 @@ def retire_other_watcher_gate(home, session):
         )
 
 
+def _format_watch_error(error, limit=200):
+    code = getattr(error, "code", None)
+    if isinstance(code, str) and code:
+        extra = getattr(error, "detail", None)
+        raw_detail = f"{code}: {extra}" if isinstance(extra, str) and extra else code
+    else:
+        raw_detail = str(error)
+    detail = " ".join(
+        "".join(" " if ord(c) < 32 or ord(c) == 127 else c for c in raw_detail).split()
+    )
+    text = f"{type(error).__name__}: {detail}" if detail else type(error).__name__
+    if len(text) > limit:
+        return text[: limit - 3].rstrip() + "..."
+    return text
+
+
 def watch_git_history(home, session, state, path, profile, routes, *, verify_only=False):
     """Capture project commits from HEAD reflog movement, however they ran.
 
@@ -3819,12 +3835,24 @@ def watch_git_history(home, session, state, path, profile, routes, *, verify_onl
             repository=str(root),
             commit=current["head"],
         )
+        consumer = None
         try:
             consumer = runpy.run_path(str(BUNDLE / "bin/obsidian-mcp-capture-commit"))
             metadata = consumer["run_producer"](BUNDLE, event, sys.executable)
             capture_path = consumer["capture_target"](metadata, routes)
+        except WATCH_ERRORS:
+            raise
         except Exception as error:
-            failure = type(error).__name__
+            capture_error = (
+                consumer.get("CaptureError") if isinstance(consumer, dict) else None
+            )
+            if (
+                isinstance(capture_error, type)
+                and isinstance(error, capture_error)
+                and getattr(error, "code", None) == "EVENT_TIMEOUT"
+            ):
+                raise NativeError("EVENT_TIMEOUT") from None
+            failure = _format_watch_error(error)
         else:
             commits = dict(state["commits"])
             commits[digest(encode(event))] = dict(
