@@ -1,13 +1,12 @@
 import assert from "node:assert/strict";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { join } from "node:path";
 import { spawn } from "node:child_process";
 import { test } from "node:test";
 import { stopChild } from "./helpers/child.mjs";
 
-const packageRoot = resolve(dirname(new URL(import.meta.url).pathname), "..");
-const entrypoint = join(packageRoot, "src", "stdio.mjs");
+const entrypoint = join(import.meta.dirname, "..", "src", "stdio.mjs");
 
 function startServer(configPath) {
   const child = spawn(process.execPath, [entrypoint], {
