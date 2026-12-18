@@ -74,14 +74,16 @@ async function readBoundedBody(response, label, limit = MAX_RESPONSE_BYTES) {
 async function discardBody(response, limit = MAX_RESPONSE_BYTES) {
   if (!response.body) return;
   const reader = response.body.getReader();
+  let size = 0;
   try {
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
-      if (value && value.byteLength > limit) {
+      size += value.byteLength;
+      if (size > limit) {
         // Nothing downstream consumes a cleanup body, so stop draining it and
         // drop the connection instead of buffering the full payload.
-        await reader.cancel().catch(() => {});
+        await reader.cancel();
         return;
       }
     }

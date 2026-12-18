@@ -54,7 +54,7 @@ function streamChunks(res, chunks) {
   });
 }
 
-async function startFixtureServer(t, handler, { sessionId = "fixture-session-1", cleanupStatus = 200, interruptCleanup = false, status = 200, respond } = {}) {
+async function startFixtureServer(t, handler, { sessionId = "fixture-session-1", cleanupStatus = 200, interruptCleanup = false, status = 200, respond, respondCleanup } = {}) {
   const requests = [];
   const server = createServer(async (req, res) => {
     const chunks = [];
@@ -73,6 +73,7 @@ async function startFixtureServer(t, handler, { sessionId = "fixture-session-1",
       }
     });
     if (req.method === "DELETE") {
+      if (respondCleanup) return respondCleanup(res);
       const headers = { "Content-Type": "application/json" };
       if (interruptCleanup) Object.assign(headers, { "Content-Length": "12", Connection: "close" });
       res.writeHead(cleanupStatus, headers);
@@ -382,56 +383,75 @@ test("monitor health check rejects responses that exceed the byte budget while s
   }
 });
 
-test("monitor health check cancels an unbounded stream when it crosses the byte budget", async (t) => {
-  // The response never ends. Enforcing the budget during consumption means the
-  // reader must cancel — which the server observes as a client disconnect —
-  // instead of waiting forever for a stream that will not finish.
-  let cancelled = false;
-  let bytesSent = 0;
-  const server = createServer(async (req, res) => {
-    res.writeHead(200, { "Content-Type": "application/json", "Mcp-Session-Id": "fixture-session-1" });
-    req.resume();
-    while (!cancelled && !res.writableEnded && !res.destroyed) {
-      const chunk = Buffer.alloc(SMALL_CHUNK_SIZE, 0x61);
-      bytesSent += chunk.byteLength;
-      const ok = res.write(chunk);
-      if (!ok) await once(res, "drain");
-      await new Promise((resolve) => setTimeout(resolve, 1));
-    }
-  });
-  server.on("request", (req, res) => res.on("close", () => { if (!res.writableEnded) cancelled = true; }));
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  const address = server.address();
-  const port = address.port;
-
-  const previous = new Map();
-  for (const key of MONITOR_ENV_KEYS) previous.set(key, process.env[key]);
-  Object.assign(process.env, {
-    MCP_MONITOR_URL: `http://127.0.0.1:${port}/mcp`,
-    MCP_MONITOR_HOST: `127.0.0.1:${port}`,
-    MCP_MONITOR_ORIGIN: `http://127.0.0.1:${port}`,
-    MCP_HTTP_JWT_SECRET: "0123456789abcdef0123456789abcdef",
-    MCP_HTTP_JWT_ISSUER: "https://issuer.example",
-    MCP_HTTP_JWT_AUDIENCE: "claude-obsidian",
-  });
-  delete process.env.MCP_MONITOR_EXPECTED_VERSION;
-
-  t.after(async () => {
-    for (const [key, value] of previous) {
-      if (value === undefined) delete process.env[key];
-      else process.env[key] = value;
-    }
-    server.closeAllConnections();
-    await new Promise((resolve) => server.close(resolve));
+test("monitor cancels an oversized POST independently of cleanup", async (t) => {
+  const chunks = chunkedChunks(MAX_RESPONSE_BYTES * 2, SMALL_CHUNK_SIZE);
+  let closed;
+  const { requests, sessionId } = await startFixtureServer(t, validResponse(), {
+    async respond(req, res) {
+      closed = once(res, "close").then(() => res.writableEnded);
+      res.writeHead(200, { "Content-Type": "application/json", "Mcp-Session-Id": sessionId });
+      await streamChunks(res, chunks);
+    },
   });
 
-  await assert.rejects(() => checkHealth(), /health response too large/);
-  assert.ok(cancelled, "server must observe the cancelled body");
-  assert.ok(
-    bytesSent < MAX_RESPONSE_BYTES + SMALL_CHUNK_SIZE * 8,
-    `stream must stop near the budget, sent ${bytesSent} bytes`,
-  );
+  await assert.rejects(() => checkHealth(), { message: "health response too large" });
+  assert.equal(await closed, false);
+  assert.ok(chunks.length > 0, "POST must stop before the complete body is written");
+  assert.deepEqual(requests.map(({ method }) => method), ["POST", "DELETE"]);
+});
+
+test("monitor cancels streamed cleanup after the cumulative byte budget", async (t) => {
+  for (const status of [200, 503]) {
+    await t.test(`DELETE HTTP ${status}`, async (subtest) => {
+      const chunks = chunkedChunks(MAX_RESPONSE_BYTES * 2, SMALL_CHUNK_SIZE);
+      let closed;
+      const { requests } = await startFixtureServer(subtest, validResponse(), {
+        async respondCleanup(res) {
+          closed = once(res, "close").then(() => res.writableEnded);
+          res.writeHead(status, { "Content-Type": "application/json" });
+          await streamChunks(res, chunks);
+        },
+      });
+
+      if (status === 200) {
+        assert.equal((await checkHealth()).version, "0.2.5");
+      } else {
+        await assert.rejects(() => checkHealth(), { message: "health session cleanup HTTP 503" });
+      }
+      assert.equal(await closed, false, "DELETE must disconnect before the fixture ends");
+      assert.ok(chunks.length > 0, "DELETE must stop before the complete body is written");
+      assert.deepEqual(requests.map(({ method }) => method), ["POST", "DELETE"]);
+    });
+  }
+});
+
+test("monitor reports cleanup cancellation rejection without losing HTTP status", async (t) => {
+  for (const status of [200, 503]) {
+    await t.test(`DELETE HTTP ${status}`, async (subtest) => {
+      await startFixtureServer(subtest, validResponse());
+      const fetch = globalThis.fetch;
+      let cancellations = 0;
+      subtest.mock.method(globalThis, "fetch", async (url, options) => {
+        if (options.method !== "DELETE") return fetch(url, options);
+        const body = new ReadableStream({
+          start(controller) {
+            controller.enqueue(new Uint8Array(MAX_RESPONSE_BYTES + 1));
+          },
+          cancel() {
+            cancellations++;
+            throw new Error("fixture cancellation failed");
+          },
+        });
+        return new Response(body, { status });
+      });
+
+      const message = status === 200
+        ? "health session cleanup response could not be read"
+        : "health session cleanup HTTP 503";
+      await assert.rejects(() => checkHealth(), { message });
+      assert.equal(cancellations, 1);
+    });
+  }
 });
 
 test("monitor requires an object-valued capabilities field", async (t) => {
