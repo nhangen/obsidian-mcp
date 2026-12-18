@@ -65,12 +65,6 @@ async function startFixtureServer(t, handler, { sessionId = "fixture-session-1",
       url: req.url,
       headers: req.headers,
       body,
-      disconnected: false,
-    });
-    res.on("close", () => {
-      if (!res.writableEnded) {
-        requests[requests.length - 1].disconnected = true;
-      }
     });
     if (req.method === "DELETE") {
       if (respondCleanup) return respondCleanup(res);
@@ -394,6 +388,34 @@ test("monitor health check rejects responses that exceed the byte budget while s
       assert.deepEqual(requests.map(({ method }) => method), ["POST", "DELETE"]);
     });
   }
+});
+
+test("monitor accepts the exact initialize byte limit and rejects one extra byte", async (t) => {
+  for (const overflow of [0, 1]) {
+    await t.test(`${MAX_RESPONSE_BYTES + overflow} bytes`, async (subtest) => {
+      const json = JSON.stringify(validResponse());
+      const payload = json.padEnd(MAX_RESPONSE_BYTES + overflow, " ");
+      const chunks = chunkedPayloadChunks(payload);
+      const { sessionId } = await startFixtureServer(subtest, validResponse(), {
+        async respond(req, res) {
+          res.writeHead(200, { "Content-Type": "application/json", "Mcp-Session-Id": sessionId });
+          await streamChunks(res, chunks);
+        },
+      });
+
+      if (overflow === 0) {
+        assert.equal((await checkHealth()).version, "0.2.5");
+      } else {
+        await assert.rejects(() => checkHealth(), { message: "health response too large" });
+      }
+    });
+  }
+});
+
+test("monitor reports the HTTP status of an initialize error within the byte limit", async (t) => {
+  const { requests } = await startFixtureServer(t, {}, { status: 503 });
+  await assert.rejects(() => checkHealth(), { message: "health HTTP 503" });
+  assert.deepEqual(requests.map(({ method }) => method), ["POST", "DELETE"]);
 });
 
 test("monitor cancels an oversized POST independently of cleanup", async (t) => {
