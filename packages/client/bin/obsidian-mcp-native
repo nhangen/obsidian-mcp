@@ -2678,6 +2678,9 @@ def user_hook(home, profile, event):
                     if (retired or reconciled) and record["paused"] and not drain_reasons(child_state):
                         record["paused"] = False
                         atomic_write(path, encode(record))
+                    # Retry idle gate release if this session still owns it and has no pending work (#158)
+                    if child_state is not None:
+                        release_idle_commit_gate(child, session, child_state)
             if any(
                 p.name.startswith(".capture-")
                 for p in streamed_entries(checked_state_directory(child))
