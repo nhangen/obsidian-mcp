@@ -15,7 +15,46 @@ const MONITOR_ENV_KEYS = [
   "MCP_HTTP_JWT_AUDIENCE",
 ];
 
-async function startFixtureServer(t, handler, { sessionId = "fixture-session-1", cleanupStatus = 200, interruptCleanup = false } = {}) {
+const MAX_RESPONSE_BYTES = 64 * 1024;
+const CHUNK_SIZE = 16 * 1024;
+const SMALL_CHUNK_SIZE = 4096;
+
+function chunkedChunks(totalBytes, size = CHUNK_SIZE, filler = "a".repeat(1)) {
+  const chunks = [];
+  for (let offset = 0; offset < totalBytes; offset += size) {
+    chunks.push(Buffer.from(filler.repeat(Math.min(size, totalBytes - offset)).slice(0, Math.min(size, totalBytes - offset))));
+  }
+  return chunks;
+}
+
+function chunkedPayloadChunks(payload, size = SMALL_CHUNK_SIZE) {
+  const chunks = [];
+  for (let offset = 0; offset < Buffer.byteLength(payload); offset += size) {
+    chunks.push(payload.slice(offset, offset + size));
+  }
+  return chunks;
+}
+
+function streamChunks(res, chunks) {
+  return new Promise((resolve) => {
+    const writeChunk = () => {
+      if (res.destroyed || res.writableEnded) {
+        resolve();
+        return;
+      }
+      const chunk = chunks.shift();
+      if (!chunk) {
+        res.end();
+        resolve();
+        return;
+      }
+      res.write(chunk, () => setTimeout(writeChunk, 5));
+    };
+    writeChunk();
+  });
+}
+
+async function startFixtureServer(t, handler, { sessionId = "fixture-session-1", cleanupStatus = 200, interruptCleanup = false, status = 200, respond } = {}) {
   const requests = [];
   const server = createServer(async (req, res) => {
     const chunks = [];
@@ -26,6 +65,12 @@ async function startFixtureServer(t, handler, { sessionId = "fixture-session-1",
       url: req.url,
       headers: req.headers,
       body,
+      disconnected: false,
+    });
+    res.on("close", () => {
+      if (!res.writableEnded) {
+        requests[requests.length - 1].disconnected = true;
+      }
     });
     if (req.method === "DELETE") {
       const headers = { "Content-Type": "application/json" };
@@ -35,10 +80,14 @@ async function startFixtureServer(t, handler, { sessionId = "fixture-session-1",
       res.end();
       return;
     }
+    if (respond) {
+      await respond(req, res);
+      return;
+    }
     const payload = typeof handler === "function" ? handler(req, body) : handler;
     const headers = { "Content-Type": "application/json" };
     if (sessionId) headers["Mcp-Session-Id"] = sessionId;
-    res.writeHead(200, headers);
+    res.writeHead(status, headers);
     res.end(JSON.stringify(payload));
   });
 
@@ -70,7 +119,7 @@ async function startFixtureServer(t, handler, { sessionId = "fixture-session-1",
     await new Promise((resolve) => server.close(resolve));
   });
 
-  return { requests, sessionId };
+  return { requests, sessionId, baseUrl };
 }
 
 function validResponse(overrides = {}) {
@@ -285,6 +334,104 @@ test("monitor preserves validation and cleanup failures", async (t) => {
       assert.equal(requests[1].headers["mcp-session-id"], sessionId);
     });
   }
+});
+
+test("monitor health check reassembles chunked initialize responses", async (t) => {
+  // Pad the response past one chunk so the reader has to concatenate several
+  // reads before the payload is complete.
+  const padding = "x".repeat(MAX_RESPONSE_BYTES - 2048);
+  const payload = JSON.stringify(validResponse({ result: { protocolVersion: "2025-11-25", capabilities: { tools: {}, padding }, serverInfo: { name: "claude-obsidian-mcp", version: "0.2.5" } } }));
+  const chunks = chunkedPayloadChunks(payload);
+  assert.ok(chunks.length > 2, "fixture must stream more than one chunk");
+
+  const { requests, sessionId } = await startFixtureServer(t, validResponse(), {
+    async respond(req, res) {
+      const headers = { "Content-Type": "application/json" };
+      if (sessionId) headers["Mcp-Session-Id"] = sessionId;
+      res.writeHead(200, headers);
+      await streamChunks(res, chunks);
+    },
+  });
+
+  const health = await checkHealth();
+  assert.deepEqual(health, { version: "0.2.5", protocol_version: "2025-11-25" });
+  assert.deepEqual(requests.map(({ method }) => method), ["POST", "DELETE"]);
+});
+
+test("monitor health check rejects responses that exceed the byte budget while streaming", async (t) => {
+  const cases = [
+    { name: "streamed body over the limit", status: 200, totalBytes: MAX_RESPONSE_BYTES + SMALL_CHUNK_SIZE },
+    { name: "error status with oversized body", status: 503, totalBytes: MAX_RESPONSE_BYTES + SMALL_CHUNK_SIZE },
+  ];
+  for (const { name, status, totalBytes } of cases) {
+    await t.test(name, async (subtest) => {
+      const chunks = chunkedChunks(totalBytes, SMALL_CHUNK_SIZE);
+      const { requests, sessionId } = await startFixtureServer(subtest, validResponse(), {
+        status,
+        async respond(req, res) {
+          const headers = { "Content-Type": "application/json" };
+          if (sessionId) headers["Mcp-Session-Id"] = sessionId;
+          res.writeHead(status, headers);
+          await streamChunks(res, chunks);
+        },
+      });
+      await assert.rejects(() => checkHealth(), /health response too large/);
+      // Cleanup still runs even though the body was abandoned mid-stream.
+      assert.deepEqual(requests.map(({ method }) => method), ["POST", "DELETE"]);
+    });
+  }
+});
+
+test("monitor health check cancels an unbounded stream when it crosses the byte budget", async (t) => {
+  // The response never ends. Enforcing the budget during consumption means the
+  // reader must cancel — which the server observes as a client disconnect —
+  // instead of waiting forever for a stream that will not finish.
+  let cancelled = false;
+  let bytesSent = 0;
+  const server = createServer(async (req, res) => {
+    res.writeHead(200, { "Content-Type": "application/json", "Mcp-Session-Id": "fixture-session-1" });
+    req.resume();
+    while (!cancelled && !res.writableEnded && !res.destroyed) {
+      const chunk = Buffer.alloc(SMALL_CHUNK_SIZE, 0x61);
+      bytesSent += chunk.byteLength;
+      const ok = res.write(chunk);
+      if (!ok) await once(res, "drain");
+      await new Promise((resolve) => setTimeout(resolve, 1));
+    }
+  });
+  server.on("request", (req, res) => res.on("close", () => { if (!res.writableEnded) cancelled = true; }));
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  const port = address.port;
+
+  const previous = new Map();
+  for (const key of MONITOR_ENV_KEYS) previous.set(key, process.env[key]);
+  Object.assign(process.env, {
+    MCP_MONITOR_URL: `http://127.0.0.1:${port}/mcp`,
+    MCP_MONITOR_HOST: `127.0.0.1:${port}`,
+    MCP_MONITOR_ORIGIN: `http://127.0.0.1:${port}`,
+    MCP_HTTP_JWT_SECRET: "0123456789abcdef0123456789abcdef",
+    MCP_HTTP_JWT_ISSUER: "https://issuer.example",
+    MCP_HTTP_JWT_AUDIENCE: "claude-obsidian",
+  });
+  delete process.env.MCP_MONITOR_EXPECTED_VERSION;
+
+  t.after(async () => {
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  });
+
+  await assert.rejects(() => checkHealth(), /health response too large/);
+  assert.ok(cancelled, "server must observe the cancelled body");
+  assert.ok(
+    bytesSent < MAX_RESPONSE_BYTES + SMALL_CHUNK_SIZE * 8,
+    `stream must stop near the budget, sent ${bytesSent} bytes`,
+  );
 });
 
 test("monitor requires an object-valued capabilities field", async (t) => {

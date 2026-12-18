@@ -32,8 +32,62 @@ function issueToken({ secret, issuer, audience, subject = "mcp-monitor" }) {
   return `${header}.${payload}.${signature}`;
 }
 
+const MAX_RESPONSE_BYTES = 64 * 1024;
+
 function isPlainObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+async function readBoundedBody(response, label, limit = MAX_RESPONSE_BYTES) {
+  if (!response.body) {
+    const body = await response.text();
+    if (Buffer.byteLength(body, "utf8") > limit) throw new Error(`${label} response too large`);
+    return body;
+  }
+  const reader = response.body.getReader();
+  const chunks = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > limit) {
+        // Stop consuming at the limit so an oversized or unbounded stream
+        // cannot keep the server busy, then report the budget violation.
+        await reader.cancel().catch(() => {});
+        throw new Error(`${label} response too large`);
+      }
+      chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+    }
+  } catch (error) {
+    // Release the lock on every exit so an oversized or interrupted body
+    // cannot hold the connection open.
+    await reader.cancel().catch(() => {});
+    throw error;
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+async function discardBody(response, limit = MAX_RESPONSE_BYTES) {
+  if (!response.body) return;
+  const reader = response.body.getReader();
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength > limit) {
+        // Nothing downstream consumes a cleanup body, so stop draining it and
+        // drop the connection instead of buffering the full payload.
+        await reader.cancel().catch(() => {});
+        return;
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
 }
 
 function initializeRequest() {
@@ -86,9 +140,8 @@ async function checkHealth() {
   }
   let primaryError;
   try {
-    const body = await response.text();
+    const body = await readBoundedBody(response, "health");
     if (!response.ok) throw new Error(`health HTTP ${response.status}`);
-    if (Buffer.byteLength(body, "utf8") > 64 * 1024) throw new Error("health response too large");
     let parsedBody;
     try {
       parsedBody = JSON.parse(body);
@@ -149,7 +202,7 @@ async function checkHealth() {
           throw new Error("health session cleanup request failed", { cause: error });
         }
         try {
-          await closed.arrayBuffer();
+          await discardBody(closed);
         } catch (error) {
           if (closed.ok) throw new Error("health session cleanup response could not be read", { cause: error });
         }
