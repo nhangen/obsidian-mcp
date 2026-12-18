@@ -76,6 +76,10 @@ function isDirectory(path) {
   }
 }
 
+function isPlainObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
 export function suggestVaultPath(home, cwd) {
   if (isDirectory(join(cwd, ".obsidian"))) return { path: resolve(cwd), exists: true };
   const candidates = [join(home, "Documents", "Obsidian"), join(home, "Obsidian")];
@@ -83,21 +87,41 @@ export function suggestVaultPath(home, cwd) {
   return found ? { path: found, exists: true } : { path: candidates[0], exists: false };
 }
 
-export function detectDailyNotesPath(vaultPath) {
+export function detectDailyNotesPath(vaultPath, logger = () => {}) {
   try {
     const dailyNotesConfig = join(vaultPath, ".obsidian", "daily-notes.json");
     if (existsSync(dailyNotesConfig)) {
-      const data = JSON.parse(readFileSync(dailyNotesConfig, "utf8"));
-      if (typeof data.folder === "string" && data.folder.trim() !== "") {
-        try {
-          return validateDailyPath(data.folder, vaultPath);
-        } catch {
-          // Ignore invalid configured daily-notes folder and fall back to defaults.
+      try {
+        const data = JSON.parse(readFileSync(dailyNotesConfig, "utf8"));
+        if (!isPlainObject(data)) throw new Error("daily-notes.json is not a JSON object");
+        if (typeof data.folder !== "string" || data.folder.trim() === "") {
+          // A missing folder is indistinguishable from `folder: ""`, and Obsidian
+          // uses both for daily notes kept at the vault root, which this server
+          // cannot represent.
+          logger(
+            `Note: ${dailyNotesConfig} sets daily notes in the vault root, which this server cannot represent. `
+              + "Choosing a subfolder instead.",
+          );
+        } else {
+          try {
+            return validateDailyPath(data.folder, vaultPath);
+          } catch (err) {
+            logger(
+              `Note: ignoring the daily notes folder in ${dailyNotesConfig} because ${err.message}. `
+                + "Choosing a subfolder instead.",
+            );
+          }
         }
+      } catch {
+        // Ignore unreadable or malformed daily-notes.json.
+        logger(
+          `Note: could not read ${dailyNotesConfig}; it is unreadable, malformed, or not a JSON object. `
+            + "Choosing a subfolder instead.",
+        );
       }
     }
   } catch {
-    // Ignore unreadable or malformed daily-notes.json.
+    // Ignore an uninspectable .obsidian directory.
   }
 
   for (const candidate of ["Daily", "Journal", "Dailies", "Notes"]) {
@@ -578,7 +602,7 @@ export async function runTour(options = {}) {
     let selectedDaily = "";
     const detectedDaily = options.initialDailyPath
       ? options.initialDailyPath
-      : detectDailyNotesPath(selectedVault);
+      : detectDailyNotesPath(selectedVault, print);
 
     while (!selectedDaily) {
       const dailyPrompt = (await ask(`Daily notes directory (default: ${detectedDaily || "Daily/"}): `)).trim();
