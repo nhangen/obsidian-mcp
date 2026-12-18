@@ -863,18 +863,36 @@ class NativeCaptureTest(NativeCaptureFixture):
             "error_code": None,
             "retryable": False,
         }
-        broken_contracts = (
-            None,
-            "not-json",
-            "[]",
-            '{"tools": {}}',
-            json.dumps({"tools": {"obsidian_daily_append": {"errors": "RECEIPT_INVALID"}}}),
-            json.dumps({"tools": {"obsidian_daily_append": {"errors": []}}}),
-            json.dumps({"tools": {"obsidian_daily_append": {"errors": [123]}}}),
-            json.dumps({"tools": {"obsidian_daily_append": {"errors": ["not-upper"]}}}),
-        )
-        for contract in broken_contracts:
-            with self.subTest(contract=contract):
+        digit_limit = sys.int_info.default_max_str_digits
+        self.addCleanup(sys.set_int_max_str_digits, sys.get_int_max_str_digits())
+        sys.set_int_max_str_digits(digit_limit)
+        oversized_integer = '{"limit": ' + "1" * (digit_limit + 1) + "}"
+        nesting_depth = 10_000
+        deeply_nested = '{"nested": ' + "[" * nesting_depth + "0" + "]" * nesting_depth + "}"
+        with self.assertRaises(ValueError):
+            json.loads(oversized_integer)
+        load_json = json.loads
+
+        def decode_contract(data, *args, **kwargs):
+            value = load_json(data, *args, **kwargs)
+            if data == deeply_nested.encode():
+                raise RecursionError("fixture decoder nesting limit")
+            return value
+
+        broken_contracts = {
+            "missing": None,
+            "invalid JSON": "not-json",
+            "array": "[]",
+            "missing tool": '{"tools": {}}',
+            "string error codes": json.dumps({"tools": {"obsidian_daily_append": {"errors": "RECEIPT_INVALID"}}}),
+            "empty error codes": json.dumps({"tools": {"obsidian_daily_append": {"errors": []}}}),
+            "non-string code": json.dumps({"tools": {"obsidian_daily_append": {"errors": [123]}}}),
+            "invalid code": json.dumps({"tools": {"obsidian_daily_append": {"errors": ["not-upper"]}}}),
+            "integer digit limit": oversized_integer,
+            "decoder recursion limit": deeply_nested,
+        }
+        for name, contract in broken_contracts.items():
+            with self.subTest(contract=name):
                 contract_path = bundle / "contract.json"
                 if contract is None:
                     contract_path.unlink(missing_ok=True)
@@ -892,8 +910,9 @@ class NativeCaptureTest(NativeCaptureFixture):
                     tool_input=arguments,
                     tool_response={"structuredContent": valid_receipt, "isError": False},
                 )
-                with mock.patch.object(
-                    native, "matching_commits", return_value=[pending]
+                with (
+                    mock.patch.object(native, "matching_commits", return_value=[pending]),
+                    mock.patch.object(json, "loads", side_effect=decode_contract),
                 ):
                     native.observe_commit({}, event)
                 self.assertEqual(pending["recovery"]["client_error"], "BUNDLE_INVALID")

@@ -129,7 +129,7 @@ def read_json_file(path, limit, code):
         value = json.loads(raw)
     except CaptureError:
         raise
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+    except (OSError, ValueError, RecursionError):
         raise CaptureError(code) from None
     if not isinstance(value, dict):
         raise CaptureError(code)
