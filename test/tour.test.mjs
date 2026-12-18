@@ -287,7 +287,7 @@ test("runTour completes interactive walkthrough with isolated config overrides",
     claudeCodeConfigPath: claudeCodeConfig,
     claudeDesktopConfigPath: claudeDesktopConfig,
     forceFileConfig: true,
-    detectClaudeCode: () => false,
+    detectClaudeCode: () => ({ found: false }),
     version: "0.2.3",
   });
 
@@ -315,7 +315,9 @@ test("detectClaudeCode skips the CLI on Windows so args never pass through cmd.e
     spawned = true;
     return { status: 0 };
   };
-  assert.equal(detectClaudeCode({ platform: "win32", spawn: spawnStub }), false);
+  const result = detectClaudeCode({ platform: "win32", spawn: spawnStub });
+  assert.equal(result.found, false);
+  assert.equal(result.reason, "skipped (Windows uses file-based setup)");
   assert.equal(spawned, false);
 });
 
@@ -325,9 +327,29 @@ test("detectClaudeCode spawns claude without a shell on POSIX", () => {
     seen = { cmd, args, opts };
     return { status: 0 };
   };
-  assert.equal(detectClaudeCode({ platform: "darwin", spawn: spawnStub }), true);
+  const result = detectClaudeCode({ platform: "darwin", spawn: spawnStub });
+  assert.equal(result.found, true);
   assert.equal(seen.cmd, "claude");
   assert.notEqual(seen.opts.shell, true);
+});
+
+test("detectClaudeCode reports timeout separately from missing command", () => {
+  const timeoutStub = () => ({ status: null, error: { code: "ETIMEDOUT" } });
+  const timeoutResult = detectClaudeCode({ platform: "darwin", spawn: timeoutStub });
+  assert.equal(timeoutResult.found, false);
+  assert.equal(timeoutResult.reason, "command timed out (2s limit)");
+
+  const missingStub = () => ({ status: null, error: { code: "ENOENT" } });
+  const missingResult = detectClaudeCode({ platform: "darwin", spawn: missingStub });
+  assert.equal(missingResult.found, false);
+  assert.equal(missingResult.reason, "command not found");
+});
+
+test("detectClaudeCode reports command exit status when claude exists but fails", () => {
+  const failStub = () => ({ status: 1 });
+  const result = detectClaudeCode({ platform: "linux", spawn: failStub });
+  assert.equal(result.found, false);
+  assert.equal(result.reason, "command exited with status 1");
 });
 
 test("configureClaudeCodeViaCli treats only a missing binary as a spawn failure", async () => {
@@ -411,7 +433,7 @@ test("runTour rejects when input closes before the tour finishes", async (t) => 
   });
 
   await assert.rejects(
-    runTour({ input, output, knownVaults: [{ id: "1", path: vaultPath, open: true, ts: 0 }], claudeCodeConfigPath, detectClaudeCode: () => false }),
+    runTour({ input, output, knownVaults: [{ id: "1", path: vaultPath, open: true, ts: 0 }], claudeCodeConfigPath, detectClaudeCode: () => ({ found: false }) }),
     /cancelled/,
   );
   assert.equal(existsSync(claudeCodeConfigPath), false);
@@ -454,7 +476,7 @@ test("runTour reports a partial host failure as incomplete", async (t) => {
       knownVaults: [{ id: "1", path: vaultPath, open: true, ts: 0 }],
       claudeCodeConfigPath,
       claudeDesktopConfigPath,
-      detectClaudeCode: () => false,
+      detectClaudeCode: () => ({ found: false }),
     }),
     (err) => err.results?.length === 2 && err.results.some((r) => r.success) && err.results.some((r) => !r.success),
   );
@@ -478,7 +500,7 @@ test("runTour does not write the config file when claude mcp add rejects", async
       output: io.output,
       knownVaults: [{ id: "1", path: vaultPath, open: true, ts: 0 }],
       claudeCodeConfigPath,
-      detectClaudeCode: () => true,
+      detectClaudeCode: () => ({ found: true }),
       configureClaudeCodeViaCli: async () => ({ success: false, method: "cli", error: "managed settings forbid this server", spawnFailure: false }),
     }),
     /1 of 1/,
@@ -501,7 +523,7 @@ test("runTour falls back to the config file when the claude CLI cannot be spawne
     output: io.output,
     knownVaults: [{ id: "1", path: vaultPath, open: true, ts: 0 }],
     claudeCodeConfigPath,
-    detectClaudeCode: () => true,
+    detectClaudeCode: () => ({ found: true }),
     configureClaudeCodeViaCli: async () => ({ success: false, method: "cli", error: "ENOENT", spawnFailure: true }),
   });
   assert.deepEqual(outcome.results, [{ host: "Claude Code", success: true, method: "file" }]);
@@ -519,7 +541,7 @@ test("runTour re-prompts until the daily notes path stays inside the vault", asy
     input: io.input,
     output: io.output,
     knownVaults: [{ id: "1", path: vaultPath, open: true, ts: 0 }],
-    detectClaudeCode: () => false,
+    detectClaudeCode: () => ({ found: false }),
   });
   assert.equal(outcome.dailyPath, "Journal/");
   assert.equal(io.text().match(/Invalid daily notes path/g).length, 2);
@@ -562,7 +584,7 @@ test("runTour uses a preselected vault without prompting for one", async (t) => 
     output: io.output,
     initialVault: vaultPath,
     knownVaults: [{ id: "1", path: join(fixture, "Other"), open: true, ts: 0 }],
-    detectClaudeCode: () => false,
+    detectClaudeCode: () => ({ found: false }),
   });
   assert.equal(outcome.vault, vaultPath);
   assert.doesNotMatch(io.text(), /Select a vault/);
@@ -579,7 +601,7 @@ test("runTour expands ~ and rejects relative custom vault paths", async (t) => {
     output: io.output,
     knownVaults: [],
     homeDir: fixture,
-    detectClaudeCode: () => false,
+    detectClaudeCode: () => ({ found: false }),
   });
   assert.equal(outcome.vault, join(fixture, "Vault"));
   assert.match(io.text(), /must be absolute/);
@@ -597,7 +619,7 @@ test("runTour resolves a symlinked preselected vault to its real path", async (t
     output: io.output,
     initialVault: join(fixture, "Link"),
     knownVaults: [],
-    detectClaudeCode: () => false,
+    detectClaudeCode: () => ({ found: false }),
   });
   assert.equal(outcome.vault, join(fixture, "Real"));
 });
@@ -825,7 +847,7 @@ for (const [label, replies, writable] of [
       knownVaults: [{ id: "1", path: vaultPath, open: true, ts: 0 }],
       claudeCodeConfigPath,
       claudeDesktopConfigPath,
-      detectClaudeCode: () => false,
+      detectClaudeCode: () => ({ found: false }),
     });
 
     assert.equal(outcome.write, writable);
@@ -855,7 +877,7 @@ for (const [reply, replaced] of [["", true], ["n", false]]) {
       output: io.output,
       knownVaults: [{ id: "1", path: vaultPath, open: true, ts: 0 }],
       claudeCodeConfigPath,
-      detectClaudeCode: () => true,
+      detectClaudeCode: () => ({ found: true }),
       configureClaudeCodeViaCli: async (vault, daily, options) => {
         calls.push(["add", options]);
         return calls.length === 1
@@ -901,7 +923,7 @@ for (const [label, removeResult, expected] of [
       output: io.output,
       knownVaults: [{ id: "1", path: vaultPath, open: true, ts: 0 }],
       claudeCodeConfigPath,
-      detectClaudeCode: () => true,
+      detectClaudeCode: () => ({ found: true }),
       configureClaudeCodeViaCli: async () => ({ success: false, method: "cli", error: calls++ ? "invalid server config" : "server obsidian already exists", spawnFailure: false }),
       removeClaudeCodeViaCli: async () => removeResult,
     }), /1 of 1/);
@@ -926,7 +948,7 @@ for (const [reply, writable] of [["", true], ["n", false]]) {
     const vaultPath = join(fixture, "Vault");
     await mkdir(vaultPath, { recursive: true });
     const io = scriptedTour([["Select a vault", ""], ["Daily notes directory", ""], ["save notes", reply], ["Select an option", "4"]]);
-    await runTour({ input: io.input, output: io.output, knownVaults: [{ id: "1", path: vaultPath, open: true, ts: 0 }], detectClaudeCode: () => false });
+    await runTour({ input: io.input, output: io.output, knownVaults: [{ id: "1", path: vaultPath, open: true, ts: 0 }], detectClaudeCode: () => ({ found: false }) });
     const text = io.text();
     const snippet = JSON.parse(text.slice(text.indexOf("{", text.indexOf("Configuration snippet")), text.indexOf("Verifying vault notes")));
     assert.equal(snippet.mcpServers.obsidian.args.at(-1), writable ? "--write" : "--read");
@@ -949,7 +971,7 @@ for (const [reply, writable] of [["", true], ["n", false]]) {
       },
     }));
     const io = scriptedTour([["Select a vault", ""], ["Daily notes directory", ""], ["save notes", reply], ["Select an option", "1"]]);
-    await runTour({ input: io.input, output: io.output, knownVaults: [{ id: "1", path: vaultPath, open: true, ts: 0 }], claudeCodeConfigPath, detectClaudeCode: () => false });
+    await runTour({ input: io.input, output: io.output, knownVaults: [{ id: "1", path: vaultPath, open: true, ts: 0 }], claudeCodeConfigPath, detectClaudeCode: () => ({ found: false }) });
     assert.match(io.text(), /\/work\/shadowed has its own "obsidian" entry/);
     assert.doesNotMatch(io.text(), /\/work\/clean/);
     assert.equal(/"obsidian-write" entry .* can still write/.test(io.text()), !writable);
@@ -990,7 +1012,7 @@ for (const [label, content] of [
       output: io.output,
       knownVaults: [{ id: "1", path: vaultPath, open: true, ts: 0 }],
       claudeCodeConfigPath,
-      detectClaudeCode: () => true,
+      detectClaudeCode: () => ({ found: true }),
       configureClaudeCodeViaCli: async () => ({ success: false, method: "cli", error: "server obsidian already exists", spawnFailure: false }),
       removeClaudeCodeViaCli: async () => { removed = true; return { success: true }; },
     }), /1 of 1/);
@@ -1087,7 +1109,7 @@ for (const hasCli of [true, false]) {
       knownVaults: [{ id: "1", path: join(fixture, "Vault"), open: true, ts: 0 }],
       claudeCodeConfigPath: join(fixture, "claude.json"),
       claudeDesktopConfigPath: join(fixture, "DesktopApp", "claude_desktop_config.json"),
-      detectClaudeCode: () => hasCli,
+      detectClaudeCode: () => ({ found: hasCli }),
     });
 
     assert.equal(/`claude` command line is set up separately/.test(io.text()), hasCli, io.text());
@@ -1107,7 +1129,7 @@ for (const [choice, hasCode, hasDesktop] of [["1", true, false], ["2", false, tr
       knownVaults: [{ id: "1", path: join(fixture, "Vault"), open: true, ts: 0 }],
       claudeCodeConfigPath: join(fixture, "claude.json"),
       claudeDesktopConfigPath: join(fixture, "DesktopApp", "claude_desktop_config.json"),
-      detectClaudeCode: () => false,
+      detectClaudeCode: () => ({ found: false }),
     });
 
     const ending = io.text().slice(io.text().indexOf("Setup complete!"));
@@ -1131,7 +1153,7 @@ for (const { code, desktop, expected, found } of [
     await mkdir(join(fixture, "Vault"));
     const claudeCodeConfigPath = join(fixture, "claude.json");
     const claudeDesktopConfigPath = join(fixture, "DesktopApp", "claude_desktop_config.json");
-    if (desktop) await mkdir(join(fixture, "DesktopApp"));
+    if (desktop) { await mkdir(join(fixture, "DesktopApp")); await writeFile(join(fixture, "DesktopApp", "claude_desktop_config.json"), "{}", "utf8"); }
     let cliAdds = 0;
 
     const io = scriptedTour([["Select a vault", ""], ["Daily notes directory", ""], ["save notes", ""], ["Select an option", ""]]);
@@ -1141,7 +1163,7 @@ for (const { code, desktop, expected, found } of [
       knownVaults: [{ id: "1", path: join(fixture, "Vault"), open: true, ts: 0 }],
       claudeCodeConfigPath,
       claudeDesktopConfigPath,
-      detectClaudeCode: () => code,
+      detectClaudeCode: () => ({ found: code }),
       configureClaudeCodeViaCli: async () => { cliAdds += 1; return { success: true, method: "cli" }; },
     });
 

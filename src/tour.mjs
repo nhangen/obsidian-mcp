@@ -407,16 +407,19 @@ export function detectClaudeCode({ platform = process.platform, spawn = spawnSyn
   // npm installs claude.cmd on Windows, which spawnSync can only reach through
   // cmd.exe, and cmd.exe re-splits unquoted paths such as C:\Program Files.
   // The file writer is the safe path there.
-  if (platform === "win32") return false;
+  if (platform === "win32") return { found: false, reason: "skipped (Windows uses file-based setup)" };
   try {
     const res = spawn("claude", ["--version"], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
       timeout: 2000,
     });
-    return res.status === 0;
-  } catch {
-    return false;
+    if (res.status === 0) return { found: true };
+    if (res.error?.code === "ETIMEDOUT") return { found: false, reason: "command timed out (2s limit)" };
+    if (res.error?.code === "ENOENT") return { found: false, reason: "command not found" };
+    return { found: false, reason: `command exited with status ${res.status}` };
+  } catch (err) {
+    return { found: false, reason: `spawn failed: ${err.message}` };
   }
 }
 
@@ -610,14 +613,18 @@ export async function runTour(options = {}) {
     print("  [4] Skip automatic configuration (display snippet only)");
     print();
 
-    const hasClaudeCli = options.detectClaudeCode ? options.detectClaudeCode() : detectClaudeCode();
+    const cliDetection = options.detectClaudeCode ? options.detectClaudeCode() : detectClaudeCode();
+    const hasClaudeCli = cliDetection.found;
     const claudeCodeConfigPath = options.claudeCodeConfigPath || getClaudeCodeConfigPath();
     const claudeDesktopConfigPath = options.claudeDesktopConfigPath || getClaudeDesktopConfigPath();
-    // The desktop app creates its config directory the first time it runs.
-    const hasClaudeDesktop = existsSync(dirname(claudeDesktopConfigPath));
+    // The desktop app must have its config file present, not just the directory.
+    const hasClaudeDesktop = existsSync(claudeDesktopConfigPath);
     const detected = [hasClaudeCli && "Claude Code", hasClaudeDesktop && "Claude Desktop"].filter(Boolean);
     const defaultChoice = hasClaudeCli ? (hasClaudeDesktop ? 3 : 1) : (hasClaudeDesktop ? 2 : 4);
     print(detected.length > 0 ? `Found: ${detected.join(", ")}` : "Found no Claude app.");
+    if (!hasClaudeCli && cliDetection.reason) {
+      print(`Claude Code: ${cliDetection.reason}`);
+    }
     print();
 
     let hostChoice = 0;
