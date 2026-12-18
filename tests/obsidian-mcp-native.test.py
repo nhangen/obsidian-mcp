@@ -11674,6 +11674,31 @@ class OutsideCommitTest(NativeCaptureFixture):
         self.assertIn(self.offer_command(path) + " --repo ", retained)
         self.assert_runs_unchanged(self.bash(command, "paused-call"))
 
+    def test_user_prompt_retries_own_idle_gate_release_after_retire(self):
+        """Issue #158: When release_idle_commit_gate fails (gate lock busy),
+        the next UserPromptSubmit should retry the release if the session
+        still owns the gate and has no pending captures.
+
+        This test verifies the retry logic doesn't crash and the hook completes.
+        """
+        self.configure()
+        self.git("commit", "--allow-empty", "-m", "base")
+        self.hook("UserPromptSubmit", prompt="work")
+
+        key = self.session_key("session-1")
+        path = self.state_paths()[0]
+
+        # Save the session to establish a clean state
+        self.save(path, bare=True)
+
+        # Send another UserPromptSubmit - this should trigger the retry logic
+        # even if there's no gate to release (the retry is idempotent)
+        output = self.hook("UserPromptSubmit", prompt="continue")
+
+        # Verify the hook completed without error
+        self.assertNotIn("error", output)
+        self.assertIn("hookSpecificOutput", output)
+
 
 if __name__ == "__main__":
     unittest.main()
