@@ -32,6 +32,10 @@ function issueToken({ secret, issuer, audience, subject = "mcp-monitor" }) {
   return `${header}.${payload}.${signature}`;
 }
 
+function isPlainObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
 function initializeRequest() {
   return {
     jsonrpc: "2.0",
@@ -56,6 +60,7 @@ async function checkHealth() {
     issuer: required("MCP_HTTP_JWT_ISSUER"),
     audience: required("MCP_HTTP_JWT_AUDIENCE"),
   });
+  const request = initializeRequest();
   let response;
   let sessionId;
   for (let attempt = 0; attempt < 3; attempt += 1) {
@@ -69,7 +74,7 @@ async function checkHealth() {
           Host: process.env.MCP_MONITOR_HOST?.trim() || parsed.host,
           Origin: allowedOrigin,
         },
-        body: JSON.stringify(initializeRequest()),
+        body: JSON.stringify(request),
         signal: AbortSignal.timeout(5_000),
       });
       sessionId = response.headers.get("mcp-session-id");
@@ -79,6 +84,7 @@ async function checkHealth() {
       await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)));
     }
   }
+  let primaryError;
   try {
     const body = await response.text();
     if (!response.ok) throw new Error(`health HTTP ${response.status}`);
@@ -89,30 +95,70 @@ async function checkHealth() {
     } catch {
       throw new Error("health response was not JSON");
     }
-    const serverInfo = parsedBody?.result?.serverInfo;
-    if (serverInfo?.name !== "claude-obsidian-mcp" || typeof serverInfo.version !== "string") {
+    if (!isPlainObject(parsedBody)) {
+      throw new Error("health response must be a JSON object");
+    }
+    if (parsedBody.jsonrpc !== "2.0" || parsedBody.id !== request.id) {
+      throw new Error("health response had invalid JSON-RPC envelope");
+    }
+    if (parsedBody.error !== undefined) {
+      throw new Error("health response returned JSON-RPC error");
+    }
+    const result = parsedBody.result;
+    if (!isPlainObject(result)) {
+      throw new Error("health response missing result object");
+    }
+    if (typeof result.protocolVersion !== "string") {
+      throw new Error("health response protocolVersion must be a string");
+    }
+    if (result.protocolVersion !== request.params.protocolVersion) {
+      throw new Error(`health response protocolVersion does not match requested version ${request.params.protocolVersion}`);
+    }
+    if (!isPlainObject(result.capabilities)) {
+      throw new Error("health response had invalid capabilities");
+    }
+    const serverInfo = result.serverInfo;
+    if (!isPlainObject(serverInfo) || serverInfo.name !== "claude-obsidian-mcp" || typeof serverInfo.version !== "string" || !serverInfo.version.trim()) {
       throw new Error("health response missing server identity");
     }
     const expectedVersion = process.env.MCP_MONITOR_EXPECTED_VERSION?.trim();
     if (expectedVersion && serverInfo.version !== expectedVersion) {
       throw new Error(`server version ${serverInfo.version} != ${expectedVersion}`);
     }
-    return { version: serverInfo.version, protocol_version: parsedBody.result.protocolVersion };
+    return { version: serverInfo.version, protocol_version: result.protocolVersion };
+  } catch (error) {
+    primaryError = error;
+    throw error;
   } finally {
     if (sessionId) {
-      const closed = await fetch(endpoint, {
-        method: "DELETE",
-        headers: {
-          Accept: "application/json, text/event-stream",
-          Authorization: `Bearer ${token}`,
-          Host: process.env.MCP_MONITOR_HOST?.trim() || parsed.host,
-          Origin: allowedOrigin,
-          "Mcp-Session-Id": sessionId,
-        },
-        signal: AbortSignal.timeout(5_000),
-      });
-      await closed.arrayBuffer();
-      if (!closed.ok) throw new Error(`health session cleanup HTTP ${closed.status}`);
+      try {
+        let closed;
+        try {
+          closed = await fetch(endpoint, {
+            method: "DELETE",
+            headers: {
+              Accept: "application/json, text/event-stream",
+              Authorization: `Bearer ${token}`,
+              Host: process.env.MCP_MONITOR_HOST?.trim() || parsed.host,
+              Origin: allowedOrigin,
+              "Mcp-Session-Id": sessionId,
+            },
+            signal: AbortSignal.timeout(5_000),
+          });
+        } catch (error) {
+          throw new Error("health session cleanup request failed", { cause: error });
+        }
+        try {
+          await closed.arrayBuffer();
+        } catch (error) {
+          if (closed.ok) throw new Error("health session cleanup response could not be read", { cause: error });
+        }
+        if (!closed.ok) throw new Error(`health session cleanup HTTP ${closed.status}`);
+      } catch (cleanupError) {
+        if (!primaryError) throw cleanupError;
+        const primaryMessage = primaryError instanceof Error ? primaryError.message : "health check failed";
+        throw new AggregateError([primaryError, cleanupError], `${primaryMessage}. ${cleanupError.message}`);
+      }
     }
   }
 }
