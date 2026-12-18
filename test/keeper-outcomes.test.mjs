@@ -1,11 +1,15 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { spawn, spawnSync } from "node:child_process";
+import { access, chmod, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { once } from "node:events";
+import { setTimeout as delay } from "node:timers/promises";
 import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 import { keeperDiagnostics, keeperProgress, keeperSave, noteWrittenStopOutcome, writeOutput } from "../src/stdio.mjs";
+
+import { stopChild } from "./helpers/child.mjs";
 
 const packageRoot = resolve(dirname(new URL(import.meta.url).pathname), "..");
 
@@ -187,4 +191,62 @@ test("legacy append records report ambiguity without changing notes or recovery 
       }
     });
   }
+});
+
+test("a keyed append writes the same seed it recorded, even if the input file is replaced", { timeout: 15_000 }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "keeper-seed-snapshot-"));
+  const vault = join(root, "vault");
+  const seed = join(root, "seed");
+  const pause = join(root, "pause");
+  const staging = join(root, "tmp");
+  await mkdir(vault);
+  await mkdir(staging);
+  await writeFile(seed, "seed A");
+  const args = [
+    join(packageRoot, "helpers", "keeper"), "append", "--vault", vault,
+    "--target", "Note.md", "--section", "Log", "--idempotency-key", "seed-fixture",
+    "--request-id", "seed-request", "--format", "json", "--init-file", seed,
+  ];
+  const env = { ...process.env, TMPDIR: staging };
+  const child = spawn("bash", args, {
+    env: { ...env, KEEPER_TEST_PAUSE_DIR: pause, KEEPER_TEST_PAUSE_POINT: "after_target_prepare" },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  t.after(async () => {
+    await stopChild(child);
+    await rm(root, { recursive: true, force: true });
+  });
+  const closed = once(child, "close");
+  let stdout = "";
+  child.stdout.setEncoding("utf8");
+  child.stdout.on("data", (chunk) => { stdout += chunk; });
+  child.stdin.end("body");
+  let ready = false;
+  for (let attempt = 0; attempt < 200 && !ready; attempt++) {
+    ready = await access(join(pause, "ready")).then(() => true, () => false);
+    if (!ready) await delay(20);
+  }
+  assert.ok(ready, "keeper reached the append fixture pause");
+  const replacement = join(root, "replacement");
+  await writeFile(replacement, "seed B");
+  await rename(replacement, seed);
+  await writeFile(join(pause, "continue"), "");
+  assert.deepEqual(await closed, [0, null]);
+  assert.equal(JSON.parse(stdout).status, "committed");
+  const note = join(vault, "Note.md");
+  assert.equal(await readFile(note, "utf8"), "seed A\n## Log\n\nbody\n");
+
+  const retry = () => spawnSync("bash", args, { env, encoding: "utf8", input: "body", timeout: 10_000 });
+  assert.equal(JSON.parse(retry().stdout).error_code, "IDEMPOTENCY_CONFLICT");
+  await writeFile(seed, "seed A");
+  assert.equal(JSON.parse(retry().stdout).status, "skipped");
+  if (process.getuid() !== 0) {
+    await chmod(seed, 0);
+    const failed = retry();
+    assert.equal(failed.status, 1);
+    assert.match(failed.stderr, /could not read init file/);
+    assert.doesNotMatch(failed.stderr, /no sha256 tool/);
+  }
+  assert.deepEqual(await readdir(staging), []);
+  assert.equal(await readFile(note, "utf8"), "seed A\n## Log\n\nbody\n");
 });

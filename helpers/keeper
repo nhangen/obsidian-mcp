@@ -533,7 +533,11 @@ _cmd_append_locked() {
 
 cmd_append() {
   local vault="" target="" date="" section="" body_file="" init_file="" skip_hash="" skip_given=0 format="text"
-  local request_id="" idempotency_key="" body_hash payload_hash legacy_payload_hash="" staged_body="" requested_section
+  local request_id="" idempotency_key="" body_hash payload_hash legacy_payload_hash="" init_hash="" requested_section
+  append_stage=""
+  trap '[ -z "$append_stage" ] || rm -rf -- "$append_stage"' EXIT
+  trap 'exit 143' TERM
+  trap 'exit 130' INT
   keeper_select_format "$@"
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -603,23 +607,25 @@ cmd_append() {
   esac
   payload_hash=""
   if [ -n "$idempotency_key" ]; then
+    if [ -n "$init_file" ] || [ -z "$body_file" ]; then
+      append_stage="$(mktemp -d "${TMPDIR:-/tmp}/keeper-input-XXXXXX")" \
+        || keeper_die "append: could not stage inputs"
+    fi
+    if [ -n "$init_file" ]; then
+      cat -- "$init_file" > "$append_stage/init" 2>/dev/null \
+        || keeper_die "append: could not read init file"
+      init_file="$append_stage/init"
+      init_hash="$(sha256_of "$init_file")" || keeper_die "append: could not hash staged init file"
+    fi
     if [ -z "$body_file" ]; then
-      staged_body="$(mktemp "${TMPDIR:-/tmp}/keeper-body-XXXXXX")" || keeper_die "append: could not stage body"
-      cat > "$staged_body" || { rm -f "$staged_body"; keeper_die "append: could not read stdin"; }
-      body_file="$staged_body"
+      body_file="$append_stage/body"
+      cat > "$body_file" || keeper_die "append: could not read stdin"
     fi
     body_hash="$(sha256_of "$body_file")" || keeper_die "append: could not hash body"
     legacy_payload_hash="$(keeper_sha256_fields append "$target" "$requested_section" "$skip_hash" "$body_hash")" \
       || keeper_die "append: could not hash legacy idempotency payload"
-    # Legacy records cannot establish whether a seed was supplied.
-    if [ -n "$init_file" ] && [ -f "$init_file" ]; then
-      init_hash="$(sha256_of "$init_file")" || keeper_die "append: could not hash init file"
-      payload_hash="$(keeper_sha256_fields append "$target" "$requested_section" "$skip_hash" "$body_hash" "$init_hash")" \
-        || keeper_die "append: could not hash idempotency payload"
-    else
-      payload_hash="$(keeper_sha256_fields append "$target" "$requested_section" "$skip_hash" "$body_hash" "")" \
-        || keeper_die "append: could not hash idempotency payload"
-    fi
+    payload_hash="$(keeper_sha256_fields append "$target" "$requested_section" "$skip_hash" "$body_hash" "$init_hash")" \
+      || keeper_die "append: could not hash idempotency payload"
   fi
 
   local rc=0
@@ -632,7 +638,6 @@ cmd_append() {
     keeper_require_retry
     keeper_emit_outcome failed
   fi
-  [ -z "$staged_body" ] || rm -f "$staged_body"
   return "$rc"
 }
 
