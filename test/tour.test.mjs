@@ -334,7 +334,7 @@ test("detectClaudeCode spawns claude without a shell on POSIX", () => {
 });
 
 test("detectClaudeCode reports timeout separately from missing command", () => {
-  const timeoutStub = () => ({ status: null, error: { code: "ETIMEDOUT" } });
+  const timeoutStub = () => ({ status: 0, error: { code: "ETIMEDOUT" } });
   const timeoutResult = detectClaudeCode({ platform: "darwin", spawn: timeoutStub });
   assert.equal(timeoutResult.found, false);
   assert.equal(timeoutResult.reason, "command timed out (2s limit)");
@@ -350,6 +350,16 @@ test("detectClaudeCode reports command exit status when claude exists but fails"
   const result = detectClaudeCode({ platform: "linux", spawn: failStub });
   assert.equal(result.found, false);
   assert.equal(result.reason, "command exited with status 1");
+});
+
+test("detectClaudeCode preserves spawn and signal failure reasons", () => {
+  for (const [spawn, reason] of [
+    [() => ({ status: null, error: { code: "EACCES" } }), "spawn failed (EACCES)"],
+    [() => ({ status: null, signal: "SIGTERM" }), "command terminated by SIGTERM"],
+    [() => { throw new Error("fixture failure"); }, "spawn failed: fixture failure"],
+  ]) {
+    assert.deepEqual(detectClaudeCode({ platform: "linux", spawn }), { found: false, reason });
+  }
 });
 
 test("configureClaudeCodeViaCli treats only a missing binary as a spawn failure", async () => {

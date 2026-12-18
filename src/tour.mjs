@@ -414,9 +414,11 @@ export function detectClaudeCode({ platform = process.platform, spawn = spawnSyn
       stdio: ["ignore", "pipe", "ignore"],
       timeout: 2000,
     });
-    if (res.status === 0) return { found: true };
     if (res.error?.code === "ETIMEDOUT") return { found: false, reason: "command timed out (2s limit)" };
     if (res.error?.code === "ENOENT") return { found: false, reason: "command not found" };
+    if (res.error) return { found: false, reason: res.error.code ? `spawn failed (${res.error.code})` : "spawn failed" };
+    if (res.signal) return { found: false, reason: `command terminated by ${res.signal}` };
+    if (res.status === 0) return { found: true };
     return { found: false, reason: `command exited with status ${res.status}` };
   } catch (err) {
     return { found: false, reason: `spawn failed: ${err.message}` };
