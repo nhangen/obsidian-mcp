@@ -86,7 +86,13 @@ async function checkHealth() {
   }
   let primaryError;
   try {
-    const body = await response.text();
+    let body;
+    try {
+      body = await response.text();
+    } catch (bodyReadError) {
+      if (!response.ok) throw new Error(`health HTTP ${response.status}`, { cause: bodyReadError });
+      throw bodyReadError;
+    }
     if (!response.ok) throw new Error(`health HTTP ${response.status}`);
     if (Buffer.byteLength(body, "utf8") > 64 * 1024) throw new Error("health response too large");
     let parsedBody;
@@ -117,13 +123,19 @@ async function checkHealth() {
     if (!isPlainObject(result.capabilities)) {
       throw new Error("health response had invalid capabilities");
     }
+    const capabilities = result.capabilities;
+    if (capabilities.tools !== undefined && !isPlainObject(capabilities.tools)) {
+      throw new Error("capabilities.tools must be an object");
+    } else if (isPlainObject(capabilities.tools) && capabilities.tools.listChanged !== undefined && typeof capabilities.tools.listChanged !== "boolean") {
+      throw new Error("capabilities.tools.listChanged must be a boolean");
+    }
     const serverInfo = result.serverInfo;
     if (!isPlainObject(serverInfo) || serverInfo.name !== "claude-obsidian-mcp" || typeof serverInfo.version !== "string" || !serverInfo.version.trim()) {
       throw new Error("health response missing server identity");
     }
     const expectedVersion = process.env.MCP_MONITOR_EXPECTED_VERSION?.trim();
     if (expectedVersion && serverInfo.version !== expectedVersion) {
-      throw new Error(`server version ${serverInfo.version} != ${expectedVersion}`);
+      throw new Error("server version mismatch");
     }
     return { version: serverInfo.version, protocol_version: result.protocolVersion };
   } catch (error) {
