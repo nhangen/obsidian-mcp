@@ -344,10 +344,16 @@ def source_files(catalog_path: Path, contract_path: Path) -> dict[str, bytes]:
             fail(f"bundle source changed during verification: {relative}")
     files.update(verified_vendor)
     manifest["pinnedServer"] = server_reference(catalog, contract_bytes)
-    files["manifest.json"] = (json.dumps(manifest, indent=2) + "\n").encode()
     files["contract.json"] = contract_bytes
     files["LICENSE"] = regular_file_bytes(ROOT / "LICENSE", "project license input")
     files["server/stdio.mjs"] = bundled_server_bytes(ROOT / "dist/stdio.mjs")
+    bundled_server_sha256 = hashlib.sha256(files["server/stdio.mjs"]).hexdigest()
+    pinned_server_commit = manifest["pinnedServer"]["sourceCommit"]
+    manifest["bundledServer"] = {
+        "sha256": bundled_server_sha256,
+        "sourceCommit": pinned_server_commit,
+    }
+    files["manifest.json"] = (json.dumps(manifest, indent=2) + "\n").encode()
     for relative in SERVER_HELPERS:
         files[f"server/helpers/{relative}"] = regular_file_bytes(
             ROOT / "helpers" / relative, f"server helper {relative}"
@@ -384,6 +390,7 @@ def release_metadata(files: dict[str, bytes]) -> bytes:
         "inventorySha256": release_id,
         "files": inventory,
         "pinnedServer": manifest["pinnedServer"],
+        "bundledServer": manifest["bundledServer"],
         "readBridge": {
             "provenanceSha256": manifest["readBridge"]["provenanceSha256"],
         },

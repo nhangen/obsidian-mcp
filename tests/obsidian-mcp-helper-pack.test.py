@@ -334,6 +334,10 @@ class PackerHelperValidationTest(unittest.TestCase):
             "contractSha256": "0" * 64,
             "sourceCommit": "f" * 40,
         }
+        manifest["bundledServer"] = {
+            "sha256": "a" * 64,
+            "sourceCommit": "f" * 40,
+        }
         files["manifest.json"] = (json.dumps(manifest, indent=2) + "\n").encode()
         files["release.json"] = packer.release_metadata(files)
         inventory = json.loads(files["release.json"])["files"]
