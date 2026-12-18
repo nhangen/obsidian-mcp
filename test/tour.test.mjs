@@ -1163,7 +1163,8 @@ for (const { code, desktop, expected, found } of [
     await mkdir(join(fixture, "Vault"));
     const claudeCodeConfigPath = join(fixture, "claude.json");
     const claudeDesktopConfigPath = join(fixture, "DesktopApp", "claude_desktop_config.json");
-    if (desktop) { await mkdir(join(fixture, "DesktopApp")); await writeFile(join(fixture, "DesktopApp", "claude_desktop_config.json"), "{}", "utf8"); }
+    await mkdir(join(fixture, "DesktopApp"));
+    if (desktop) await writeFile(claudeDesktopConfigPath, "{}", "utf8");
     let cliAdds = 0;
 
     const io = scriptedTour([["Select a vault", ""], ["Daily notes directory", ""], ["save notes", ""], ["Select an option", ""]]);
@@ -1173,13 +1174,16 @@ for (const { code, desktop, expected, found } of [
       knownVaults: [{ id: "1", path: join(fixture, "Vault"), open: true, ts: 0 }],
       claudeCodeConfigPath,
       claudeDesktopConfigPath,
-      detectClaudeCode: () => ({ found: code }),
+      detectClaudeCode: () => code
+        ? { found: true }
+        : detectClaudeCode({ platform: "darwin", spawn: () => ({ status: 0, error: { code: "ETIMEDOUT" } }) }),
       configureClaudeCodeViaCli: async () => { cliAdds += 1; return { success: true, method: "cli" }; },
     });
 
     assert.equal(outcome.hostChoice, expected);
     assert.equal(io.text().includes(`${found}\n`) || io.text().includes(`${found}.`), true, io.text());
     assert.equal(io.text().includes(`Select an option [1-4] (default: ${expected}): `), true);
+    assert.equal(io.text().includes("Claude Code: command timed out (2s limit)"), !code);
     assert.equal(cliAdds, code ? 1 : 0);
     assert.equal(existsSync(claudeDesktopConfigPath), desktop);
     assert.equal(existsSync(claudeCodeConfigPath), false);
