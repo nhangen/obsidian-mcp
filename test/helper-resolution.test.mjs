@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHmac } from "node:crypto";
-import { copyFile, mkdir, mkdtemp, readdir, rm, symlink } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
@@ -135,7 +135,7 @@ function bearerToken() {
   return `${header}.${payload}.${signature}`;
 }
 
-function startHttp(entrypoint) {
+function startHttp(entrypoint, startupTimeout = 5000) {
   const env = {
     ...process.env,
     MCP_HTTP_BIND: "127.0.0.1",
@@ -153,23 +153,41 @@ function startHttp(entrypoint) {
     stdio: ["ignore", "pipe", "pipe"],
   });
   let stderr = "";
-  let readyResolve;
-  let readyReject;
+  let cleanup;
   const ready = new Promise((resolveReady, rejectReady) => {
-    readyResolve = resolveReady;
-    readyReject = rejectReady;
-  });
-  child.stderr.setEncoding("utf8");
-  child.stderr.on("data", (chunk) => {
-    stderr += chunk;
-    const match = stderr.match(/mcp-http-listening (http:\/\/[^\s]+)/);
-    if (match) readyResolve(match[1]);
-  });
-  child.once("error", readyReject);
-  child.once("exit", (code, signal) => {
-    if (code !== 0) readyReject(new Error(`HTTP server exited before listening: ${code ?? signal}`));
-  });
+    const timer = setTimeout(() => rejectReady(new Error("timed out waiting for HTTP readiness")), startupTimeout);
+    child.stderr.setEncoding("utf8");
+    const onStderr = (chunk) => {
+      stderr += chunk;
+      const match = stderr.match(/mcp-http-listening (http:\/\/[^\s]+)/);
+      if (match) resolveReady(match[1]);
+    };
+    child.stderr.on("data", onStderr);
+    child.once("error", rejectReady);
+    child.once("exit", (code, signal) => {
+      rejectReady(new Error(`HTTP server exited before listening: ${code ?? signal}`));
+    });
+    cleanup = () => {
+      clearTimeout(timer);
+      child.stderr.off("data", onStderr);
+    };
+  }).finally(() => cleanup());
   return { child, ready };
+}
+
+for (const [name, source, error] of [
+  ["exits successfully", "process.exit(0);", /exited before listening: 0/],
+  ["stalls", "setInterval(() => {}, 1000);", /timed out waiting for HTTP readiness/],
+]) {
+  test(`HTTP fixture rejects when its child ${name}`, { timeout: 2500 }, async (t) => {
+    const root = await mkdtemp(join(tmpdir(), "mcp-http-readiness-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const entrypoint = join(root, "http.mjs");
+    await writeFile(entrypoint, source);
+    const server = startHttp(entrypoint, 500);
+    t.after(() => stopChild(server.child, { graceful: (c) => c.kill("SIGTERM") }));
+    await assert.rejects(server.ready, error);
+  });
 }
 
 test("stdio initialize without --vault names missing resolve-config.sh", async (t) => {
