@@ -17,9 +17,19 @@ function startServer(configPath) {
   let stdout = "";
   let childError;
   let framingError;
+  let exitDiagnostic;
+  let wroteStderr = false;
   const messages = [];
   let messageWaiter;
 
+  function wakeWaiter() {
+    messageWaiter?.();
+    messageWaiter = undefined;
+  }
+
+  child.stderr.on("data", () => {
+    wroteStderr = true;
+  });
   child.stdout.setEncoding("utf8");
   child.stdout.on("data", (chunk) => {
     stdout += chunk;
@@ -34,33 +44,51 @@ function startServer(configPath) {
       } catch {
         framingError ??= new Error("MCP server wrote malformed JSON to stdout");
       }
-      messageWaiter?.();
-      messageWaiter = undefined;
+      wakeWaiter();
     }
   });
   child.on("error", (error) => {
     childError = error;
-    messageWaiter?.();
-    messageWaiter = undefined;
+    wakeWaiter();
+  });
+  child.stdin.on("error", (error) => {
+    if (error.code === "EPIPE") return;
+    childError ??= new Error("could not write MCP request");
+    wakeWaiter();
+  });
+  child.on("close", (code, signal) => {
+    const reason = signal ? "signal " + signal : "exit code " + code;
+    exitDiagnostic = reason + (wroteStderr ? ", stderr present" : "");
+    wakeWaiter();
   });
 
   return {
     child,
     async request(message, id) {
+      const closed = () => new Error("MCP server closed before response " + id + " (" + exitDiagnostic + ")");
+      if (childError) throw childError;
+      if (exitDiagnostic) throw closed();
       child.stdin.write(`${JSON.stringify(message)}\n`);
+      const deadline = performance.now() + 2000;
+      const timedOut = () => new Error("timed out waiting for MCP response " + id);
       for (;;) {
         if (framingError) throw framingError;
         if (childError) throw childError;
-        const response = messages.find((candidate) => candidate.id === id);
+        const response = messages.find((candidate) => candidate?.id === id);
         if (response) return response;
-        await Promise.race([
-          new Promise((resolveWait) => {
-            messageWaiter = resolveWait;
-          }),
-          new Promise((_, reject) => {
-            setTimeout(() => reject(new Error(`timed out waiting for MCP response ${id}`)), 2000);
-          }),
-        ]);
+        if (exitDiagnostic) throw closed();
+        const remaining = deadline - performance.now();
+        if (remaining <= 0) throw timedOut();
+        await new Promise((resolveWait, reject) => {
+          const timer = setTimeout(() => {
+            messageWaiter = undefined;
+            reject(timedOut());
+          }, remaining);
+          messageWaiter = () => {
+            clearTimeout(timer);
+            resolveWait();
+          };
+        });
       }
     },
     assertCleanFraming() {
