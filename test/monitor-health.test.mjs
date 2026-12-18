@@ -359,6 +359,19 @@ test("monitor health check reassembles chunked initialize responses", async (t) 
   assert.deepEqual(requests.map(({ method }) => method), ["POST", "DELETE"]);
 });
 
+test("monitor accepts initialize JSON with a split UTF-8 BOM", async (t) => {
+  const payload = JSON.stringify(validResponse());
+  const chunks = [Buffer.from([0xef]), Buffer.from([0xbb]), Buffer.concat([Buffer.from([0xbf]), Buffer.from(payload)])];
+  const { sessionId } = await startFixtureServer(t, validResponse(), {
+    async respond(req, res) {
+      res.writeHead(200, { "Content-Type": "application/json", "Mcp-Session-Id": sessionId });
+      await streamChunks(res, chunks);
+    },
+  });
+
+  assert.deepEqual(await checkHealth(), { version: "0.2.5", protocol_version: "2025-11-25" });
+});
+
 test("monitor health check rejects responses that exceed the byte budget while streaming", async (t) => {
   const cases = [
     { name: "streamed body over the limit", status: 200, totalBytes: MAX_RESPONSE_BYTES + SMALL_CHUNK_SIZE },

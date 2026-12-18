@@ -68,7 +68,7 @@ async function readBoundedBody(response, label, limit = MAX_RESPONSE_BYTES) {
   } finally {
     reader.releaseLock();
   }
-  return Buffer.concat(chunks).toString("utf8");
+  return new TextDecoder().decode(Buffer.concat(chunks));
 }
 
 async function discardBody(response, limit = MAX_RESPONSE_BYTES) {
