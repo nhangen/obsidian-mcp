@@ -145,17 +145,7 @@ async function createDailyFixture(t, dailyPathLine) {
   return server;
 }
 
-test("missing daily_path rejects obsidian://daily/{date} while other resources succeed", async (t) => {
-  const server = await createDailyFixture(t, undefined);
-
-  const daily = await server.request(
-    { jsonrpc: "2.0", id: 2, method: "resources/read", params: { uri: "obsidian://daily/2026-09-22" } },
-    2,
-  );
-  assert.ok(daily.error, "expected JSON-RPC error when daily_path is missing");
-  assert.equal(daily.result, undefined);
-  assert.match(daily.error.message, /daily_path is missing/i);
-
+async function assertStaticResources(server) {
   const taxonomy = await server.request(
     { jsonrpc: "2.0", id: 3, method: "resources/read", params: { uri: "obsidian://taxonomy" } },
     3,
@@ -173,6 +163,20 @@ test("missing daily_path rejects obsidian://daily/{date} while other resources s
     5,
   );
   assert.match(pending.result.contents[0].text, /A pending item/);
+}
+
+test("missing daily_path rejects obsidian://daily/{date} while other resources succeed", async (t) => {
+  const server = await createDailyFixture(t, undefined);
+
+  const daily = await server.request(
+    { jsonrpc: "2.0", id: 2, method: "resources/read", params: { uri: "obsidian://daily/2026-09-22" } },
+    2,
+  );
+  assert.ok(daily.error, "expected JSON-RPC error when daily_path is missing");
+  assert.equal(daily.result, undefined);
+  assert.match(daily.error.message, /daily_path is missing/i);
+
+  await assertStaticResources(server);
 });
 
 test("invalid daily_path values reject obsidian://daily/{date} instead of reading vault root", async (t) => {
@@ -189,6 +193,7 @@ test("invalid daily_path values reject obsidian://daily/{date} instead of readin
       assert.ok(daily.error, `expected JSON-RPC error for ${label}`);
       assert.equal(daily.result, undefined);
       assert.match(daily.error.message, expectedPattern);
+      await assertStaticResources(server);
     });
   }
 });
