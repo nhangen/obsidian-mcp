@@ -152,6 +152,11 @@ test("monitor health check rejects mismatched JSON-RPC envelopes and cleans up s
       pattern: /JSON-RPC error/,
     },
     {
+      name: "null error field alongside result",
+      payload: validResponse({ error: null }),
+      pattern: /JSON-RPC error/,
+    },
+    {
       name: "missing result object",
       payload: { jsonrpc: "2.0", id: 1, result: null },
       pattern: /missing result object/,
