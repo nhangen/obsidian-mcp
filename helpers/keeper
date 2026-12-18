@@ -214,9 +214,47 @@ keeper_idempotency_record() {
   keeper_prepare_target "$vault" ".obsidian/keeper-idempotency/$key_hash"
 }
 
+keeper_idempotency_stored_path() {
+  local record="$1" line line_no=0 candidate
+  [ -f "$record" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    line_no=$((line_no + 1))
+    [ "$line_no" -ge 3 ] || continue
+    case "$line" in
+      path:*)
+        candidate="${line#path:}"
+        [ -n "$candidate" ] || continue
+        case "$candidate" in
+          /*|*$'\r'*|*$'\t'*) continue ;;
+        esac
+        case "/$candidate/" in
+          *"/../"*) continue ;;
+        esac
+        printf '%s\n' "$candidate"
+        return 0
+        ;;
+    esac
+  done < "$record"
+  return 0
+}
+
+keeper_idempotency_conflict_text() {
+  local prefix="$1" stored_path="${2:-}" fallback candidate bytes
+  fallback="${prefix} already belongs to another save; to save this content as new, send it again with a new idempotency_key"
+  if [ -n "$stored_path" ]; then
+    candidate="${prefix} already belongs to another save (${stored_path}); to save this content as new, send it again with a new idempotency_key"
+    bytes="$(printf '%s' "$candidate" | LC_ALL=C wc -c | tr -d ' \t\r\n')"
+    if [ "$bytes" -le 240 ]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  fi
+  printf '%s\n' "$fallback"
+}
+
 keeper_idempotency_begin() {
   local vault="$1" payload_hash="$2" create_record="${3:-true}"
-  local record stored_hash stored_state stored_kind stored_preimage stored_postimage tmp
+  local record stored_hash stored_state stored_kind stored_preimage stored_postimage stored_path conflict_msg tmp
   [ -n "$KEEPER_IDEMPOTENCY_KEY" ] || return 0
   KEEPER_PENDING_KIND=""
   KEEPER_PENDING_PREIMAGE=""
@@ -226,8 +264,14 @@ keeper_idempotency_begin() {
     stored_hash="$(sed -n '1p' "$record")"
     stored_state="$(sed -n '2p' "$record")"
     if [ "$stored_hash" != "$payload_hash" ]; then
+      stored_path="$(keeper_idempotency_stored_path "$record")"
+      conflict_msg="$(keeper_idempotency_conflict_text "idempotency key" "$stored_path")"
       KEEPER_ERROR_CODE=IDEMPOTENCY_CONFLICT
-      keeper_conflict_locked "idempotency key was already used with a different payload"
+      KEEPER_RETRYABLE=false
+      KEEPER_RECOVERY_REQUIRED=true
+      KEEPER_RECOVERY_ACTION="$(keeper_idempotency_conflict_text "idempotency_key" "$stored_path")"
+      KEEPER_WARNINGS="$conflict_msg"
+      keeper_conflict_locked "$conflict_msg"
       return 3
     fi
     if [ "$stored_state" = committed ]; then
@@ -254,8 +298,13 @@ keeper_idempotency_begin() {
   fi
   [ "$create_record" = true ] || return 11
   tmp="$(mktemp "$(dirname "$record")/.keeper-idempotency-XXXXXX")" || return 1
-  printf '%s\npending\n' "$payload_hash" > "$tmp" \
-    || { rm -f "$tmp"; return 1; }
+  if [ -n "$KEEPER_PRIMARY_PATH" ]; then
+    printf '%s\npending\npath:%s\n' "$payload_hash" "$KEEPER_PRIMARY_PATH" > "$tmp" \
+      || { rm -f "$tmp"; return 1; }
+  else
+    printf '%s\npending\n' "$payload_hash" > "$tmp" \
+      || { rm -f "$tmp"; return 1; }
+  fi
   keeper_swap_or_clean "$tmp" "$record"
 }
 
@@ -264,8 +313,13 @@ keeper_idempotency_record_append_evidence() {
   [ -n "$KEEPER_IDEMPOTENCY_KEY" ] || return 0
   record="$(keeper_idempotency_record "$vault")" || return 1
   tmp="$(mktemp "$(dirname "$record")/.keeper-idempotency-XXXXXX")" || return 1
-  printf '%s\npending\nappend\n%s\n%s\n' "$payload_hash" "$preimage" "$postimage" > "$tmp" \
-    || { rm -f "$tmp"; return 1; }
+  if [ -n "$KEEPER_PRIMARY_PATH" ]; then
+    printf '%s\npending\nappend\n%s\n%s\npath:%s\n' "$payload_hash" "$preimage" "$postimage" "$KEEPER_PRIMARY_PATH" > "$tmp" \
+      || { rm -f "$tmp"; return 1; }
+  else
+    printf '%s\npending\nappend\n%s\n%s\n' "$payload_hash" "$preimage" "$postimage" > "$tmp" \
+      || { rm -f "$tmp"; return 1; }
+  fi
   keeper_swap_or_clean "$tmp" "$record"
 }
 
@@ -274,8 +328,13 @@ keeper_idempotency_commit() {
   [ -n "$KEEPER_IDEMPOTENCY_KEY" ] || return 0
   record="$(keeper_idempotency_record "$vault")" || return 1
   tmp="$(mktemp "$(dirname "$record")/.keeper-idempotency-XXXXXX")" || return 1
-  printf '%s\ncommitted\n' "$payload_hash" > "$tmp" \
-    || { rm -f "$tmp"; return 1; }
+  if [ -n "$KEEPER_PRIMARY_PATH" ]; then
+    printf '%s\ncommitted\npath:%s\n' "$payload_hash" "$KEEPER_PRIMARY_PATH" > "$tmp" \
+      || { rm -f "$tmp"; return 1; }
+  else
+    printf '%s\ncommitted\n' "$payload_hash" > "$tmp" \
+      || { rm -f "$tmp"; return 1; }
+  fi
   keeper_swap_or_clean "$tmp" "$record"
 }
 
