@@ -14,7 +14,7 @@ const issuer = "https://issuer.example";
 const audience = "claude-obsidian";
 
 async function createIsolatedLayout() {
-  const root = await mkdtemp(join(tmpdir(), "mcp-no-helpers-"));
+  const root = await mkdtemp(join(tmpdir(), `mcp-no-helpers-${"x".repeat(190)}-`));
   const serverDir = join(root, "server");
   const vaultDir = join(root, "vault");
   const repoDir = join(root, "repo");

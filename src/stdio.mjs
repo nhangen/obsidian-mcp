@@ -43,6 +43,8 @@ function helperPath(...segments) {
   return join(packagedHelperRoot, ...segments);
 }
 
+const helperDiagnostic = Symbol("helper diagnostic");
+
 function requireHelper(helperFile) {
   try {
     if (statSync(helperFile).isFile()) return helperFile;
@@ -50,7 +52,9 @@ function requireHelper(helperFile) {
     // Missing or inaccessible helper is reported below with the exact path.
   }
   const message = `Required helper script is missing: ${helperFile}`;
-  throw codedError("CONFIG_INVALID", message, undefined, message);
+  const error = codedError("CONFIG_INVALID", message, undefined, message);
+  error[helperDiagnostic] = message;
+  throw error;
 }
 
 const configResolver = helperPath("lib", "resolve-config.sh");
@@ -566,6 +570,7 @@ function writeErrorResult(error, fallback) {
     : failedWriteOutcome(fallback, code, detail);
   const resultError = codedError(code, detail, outcome, error?.publicDetail);
   if (typeof error?.inputDetail === "string") resultError.inputDetail = error.inputDetail;
+  if (error?.[helperDiagnostic]) resultError[helperDiagnostic] = error[helperDiagnostic];
   return errorResult(resultError);
 }
 
@@ -1052,9 +1057,9 @@ function errorResult(error) {
   }[code];
   const detail = code === "INVALID_INPUT" && typeof error?.inputDetail === "string"
     ? error.inputDetail.slice(0, 240)
-    : typeof error?.publicDetail === "string"
-    ? error.publicDetail.slice(0, 240)
-    : genericDetail;
+    : error?.[helperDiagnostic] ?? (typeof error?.publicDetail === "string"
+      ? error.publicDetail.slice(0, 240)
+      : genericDetail);
   const payload = error?.outcome ? { code, detail, ...error.outcome } : { code, detail };
   return { content: [{ type: "text", text: JSON.stringify(payload) }], isError: true, ...(error?.outcome ? { structuredContent: error.outcome } : {}) };
 }
