@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createHmac } from "node:crypto";
-import { copyFile, mkdir, mkdtemp, rm, symlink } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readdir, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
@@ -33,6 +33,14 @@ async function createIsolatedLayout() {
     repoDir,
     expectedHelper: (...segments) => join(root, "dist", "helpers", ...segments),
   };
+}
+
+async function installHelpers(layout, files) {
+  for (const file of files) {
+    const destination = layout.expectedHelper(file);
+    await mkdir(dirname(destination), { recursive: true });
+    await copyFile(join(distRoot, "helpers", file), destination);
+  }
 }
 
 function startStdio(entrypoint, args, envOverrides = {}) {
@@ -212,93 +220,105 @@ test("HTTP initialize without --vault names missing resolve-config.sh", async (t
   assert.ok(body.error?.data?.detail?.includes(expectedPath), `expected ${expectedPath} in ${body.error?.data?.detail}`);
 });
 
-test("obsidian_commit_meta with --vault names missing commit-meta.sh", async (t) => {
-  const layout = await createIsolatedLayout();
-  t.after(async () => {
-    await rm(layout.root, { recursive: true, force: true });
-  });
-  const server = startStdio(join(layout.serverDir, "stdio.mjs"), [
-    "--stdio",
-    "--vault",
-    layout.vaultDir,
-    "--repo-root",
-    layout.repoDir,
-  ]);
-  t.after(() => stopChild(server.child));
+for (const missing of ["commit-meta.sh", "lib/commit-capture-parse.sh"]) {
+  test(`obsidian_commit_meta names missing ${missing}`, async (t) => {
+    const layout = await createIsolatedLayout();
+    t.after(async () => {
+      await rm(layout.root, { recursive: true, force: true });
+    });
+    if (missing !== "commit-meta.sh") {
+      await installHelpers(layout, ["commit-meta.sh"]);
+      execFileSync("git", ["init", layout.repoDir], { stdio: "ignore" });
+    }
+    const server = startStdio(join(layout.serverDir, "stdio.mjs"), [
+      "--stdio",
+      "--vault",
+      layout.vaultDir,
+      "--repo-root",
+      layout.repoDir,
+    ]);
+    t.after(() => stopChild(server.child));
 
-  const initialized = await server.request(initializeMessage(1), 1);
-  assert.equal(initialized.result?.protocolVersion, "2025-11-25");
-  server.notification({ jsonrpc: "2.0", method: "notifications/initialized" });
+    const initialized = await server.request(initializeMessage(1), 1);
+    assert.equal(initialized.result?.protocolVersion, "2025-11-25");
+    server.notification({ jsonrpc: "2.0", method: "notifications/initialized" });
 
-  const response = await server.request({
-    jsonrpc: "2.0",
-    id: 2,
-    method: "tools/call",
-    params: {
-      name: "obsidian_commit_meta",
-      arguments: { repository: layout.repoDir },
-    },
-  }, 2);
-  assert.equal(response.result?.isError, true);
-  const payload = JSON.parse(response.result.content[0].text);
-  const expectedPath = layout.expectedHelper("commit-meta.sh");
-  assert.equal(payload.code, "CONFIG_INVALID");
-  assert.ok(payload.detail?.includes(expectedPath), `expected ${expectedPath} in ${payload.detail}`);
-});
-
-test("obsidian_keeper_save and obsidian_daily_append with --vault --write name missing keeper", async (t) => {
-  const layout = await createIsolatedLayout();
-  t.after(async () => {
-    await rm(layout.root, { recursive: true, force: true });
-  });
-  const server = startStdio(join(layout.serverDir, "stdio.mjs"), [
-    "--stdio",
-    "--vault",
-    layout.vaultDir,
-    "--write",
-  ]);
-  t.after(() => stopChild(server.child));
-
-  const initialized = await server.request(initializeMessage(1), 1);
-  assert.equal(initialized.result?.protocolVersion, "2025-11-25");
-  server.notification({ jsonrpc: "2.0", method: "notifications/initialized" });
-
-  const expectedPath = layout.expectedHelper("keeper");
-
-  const saveResponse = await server.request({
-    jsonrpc: "2.0",
-    id: 2,
-    method: "tools/call",
-    params: {
-      name: "obsidian_keeper_save",
-      arguments: {
-        title: "Missing Keeper Test",
-        body: "Body text",
-        folder_hint: "Inbox",
-        resolved: true,
+    const response = await server.request({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: {
+        name: "obsidian_commit_meta",
+        arguments: { repository: layout.repoDir },
       },
-    },
-  }, 2);
-  assert.equal(saveResponse.result?.isError, true);
-  const savePayload = JSON.parse(saveResponse.result.content[0].text);
-  assert.equal(savePayload.code, "CONFIG_INVALID");
-  assert.equal(savePayload.error_code, "CONFIG_INVALID");
-  assert.equal(saveResponse.result?.structuredContent?.error_code, "CONFIG_INVALID");
-  assert.ok(savePayload.detail?.includes(expectedPath), `expected ${expectedPath} in ${savePayload.detail}`);
+    }, 2);
+    assert.equal(response.result?.isError, true);
+    const payload = JSON.parse(response.result.content[0].text);
+    const expectedPath = layout.expectedHelper(missing);
+    assert.equal(payload.code, "CONFIG_INVALID");
+    assert.ok(payload.detail?.includes(expectedPath), `expected ${expectedPath} in ${payload.detail}`);
+  });
+}
 
-  const appendResponse = await server.request({
-    jsonrpc: "2.0",
-    id: 3,
-    method: "tools/call",
-    params: {
-      name: "obsidian_daily_append",
-      arguments: { content: "Daily note entry" },
-    },
-  }, 3);
-  assert.equal(appendResponse.result?.isError, true);
-  const appendPayload = JSON.parse(appendResponse.result.content[0].text);
-  assert.equal(appendPayload.code, "CONFIG_INVALID");
-  assert.equal(appendPayload.error_code, "CONFIG_INVALID");
-  assert.equal(appendResponse.result?.structuredContent?.error_code, "CONFIG_INVALID");
-  assert.ok(appendPayload.detail?.includes(expectedPath), `expected ${expectedPath} in ${appendPayload.detail}`);
-});
+const keeperFiles = ["keeper", "lib/note-hash.sh", "lib/vault-index.sh", "lib/resolve-config.sh"];
+for (const missing of keeperFiles) {
+  test(`write tools name missing ${missing}`, async (t) => {
+    const layout = await createIsolatedLayout();
+    t.after(async () => {
+      await rm(layout.root, { recursive: true, force: true });
+    });
+    if (missing !== "keeper") await installHelpers(layout, keeperFiles.filter((file) => file !== missing));
+    const server = startStdio(join(layout.serverDir, "stdio.mjs"), [
+      "--stdio",
+      "--vault",
+      layout.vaultDir,
+      "--write",
+    ]);
+    t.after(() => stopChild(server.child));
+
+    const initialized = await server.request(initializeMessage(1), 1);
+    assert.equal(initialized.result?.protocolVersion, "2025-11-25");
+    server.notification({ jsonrpc: "2.0", method: "notifications/initialized" });
+
+    const expectedPath = layout.expectedHelper(missing);
+
+    const saveResponse = await server.request({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: {
+        name: "obsidian_keeper_save",
+        arguments: {
+          title: "Missing Keeper Test",
+          body: "Body text",
+          folder_hint: "Inbox",
+          resolved: true,
+        },
+      },
+    }, 2);
+    assert.equal(saveResponse.result?.isError, true);
+    const savePayload = JSON.parse(saveResponse.result.content[0].text);
+    assert.equal(savePayload.code, "CONFIG_INVALID");
+    assert.equal(savePayload.error_code, "CONFIG_INVALID");
+    assert.equal(saveResponse.result?.structuredContent?.error_code, "CONFIG_INVALID");
+    assert.ok(savePayload.detail?.includes(expectedPath), `expected ${expectedPath} in ${savePayload.detail}`);
+
+    const appendResponse = await server.request({
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: {
+        name: "obsidian_daily_append",
+        arguments: { content: "Daily note entry" },
+      },
+    }, 3);
+    assert.equal(appendResponse.result?.isError, true);
+    const appendPayload = JSON.parse(appendResponse.result.content[0].text);
+    assert.equal(appendPayload.code, "CONFIG_INVALID");
+    assert.equal(appendPayload.error_code, "CONFIG_INVALID");
+    assert.equal(appendResponse.result?.structuredContent?.error_code, "CONFIG_INVALID");
+    assert.ok(appendPayload.detail?.includes(expectedPath), `expected ${expectedPath} in ${appendPayload.detail}`);
+    assert.deepEqual(await readdir(layout.vaultDir), ["Daily"]);
+    assert.deepEqual(await readdir(join(layout.vaultDir, "Daily")), []);
+  });
+}

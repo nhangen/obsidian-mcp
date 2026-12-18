@@ -392,6 +392,7 @@ function commitMetadata(repository, approvedRoots, signal) {
   }
   throwIfAborted(signal);
   requireHelper(metadataScript);
+  requireHelper(join(dirname(metadataScript), "lib", "commit-capture-parse.sh"));
   return new Promise((resolveResult, reject) => {
     const child = spawn("bash", [metadataScript, "-C", canonicalRepository], {
       cwd: canonicalRepository,
@@ -686,6 +687,9 @@ export function noteWrittenStopOutcome(fallback, errorCode, unfinished, capSetti
 async function executeKeeperWrite(args, bodyContent, signal, fallback, timeoutMs, capSetting) {
   throwIfAborted(signal);
   requireHelper(keeperScript);
+  for (const library of ["note-hash.sh", "vault-index.sh", "resolve-config.sh"]) {
+    requireHelper(join(dirname(keeperScript), "lib", library));
+  }
   const fullArgs = [...args, "--format", "json"];
   // A fresh token per run: only marker lines carrying it count as progress.
   const progressToken = randomUUID().replace(/-/g, "");
