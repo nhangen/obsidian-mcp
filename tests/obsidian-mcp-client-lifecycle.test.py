@@ -1174,6 +1174,57 @@ class ClientLifecycleTest(unittest.TestCase):
         finally:
             releases.chmod(0o755)
 
+    def test_dry_run_reports_managed_parent_inspection_errors(self) -> None:
+        self.prefix.mkdir(parents=True, mode=0o700)
+        bootstrap = """
+import errno, os, runpy, sys
+
+script, prefix, target, *arguments = sys.argv[1:]
+journal = os.path.join(prefix, ".transition.json")
+original = os.lstat
+inspecting_dry_run = False
+
+def lstat(path, *args, **kwargs):
+    global inspecting_dry_run
+    name = os.fspath(path)
+    if name == journal:
+        inspecting_dry_run = True
+    if inspecting_dry_run and name == target:
+        inspecting_dry_run = False
+        raise PermissionError(errno.EACCES, "injected inspection error", name)
+    return original(path, *args, **kwargs)
+
+os.lstat = lstat
+sys.argv = [script, "--prefix", prefix, "--dry-run", *arguments]
+runpy.run_path(script, run_name="__main__")
+"""
+        for target in (self.prefix, self.prefix / "releases"):
+            with self.subTest(target=target.name):
+                result = subprocess.run(
+                    [
+                        sys.executable,
+                        "-c",
+                        bootstrap,
+                        str(self.installer(self.bundle_a)),
+                        str(self.prefix),
+                        str(target),
+                        "--bundle",
+                        str(self.bundle_a),
+                        "--release-sha256",
+                        sha256(self.bundle_a / "release.json"),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    env={**os.environ, "HOME": str(self.home)},
+                )
+                self.assertEqual(result.returncode, 64, result.stderr)
+                self.assertEqual(
+                    result.stderr,
+                    f"obsidian-mcp-client: injected inspection error: {target}\n",
+                )
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(list(self.prefix.iterdir()), [])
+
     def test_unsearchable_prefix_parent_fails_dry_run(self) -> None:
         if os.geteuid() == 0:
             raise unittest.SkipTest("root ignores directory permissions")
