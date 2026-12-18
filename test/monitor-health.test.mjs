@@ -15,7 +15,7 @@ const MONITOR_ENV_KEYS = [
   "MCP_HTTP_JWT_AUDIENCE",
 ];
 
-async function startFixtureServer(t, handler, { sessionId = "fixture-session-1" } = {}) {
+async function startFixtureServer(t, handler, { sessionId = "fixture-session-1", cleanupStatus = 200, interruptCleanup = false } = {}) {
   const requests = [];
   const server = createServer(async (req, res) => {
     const chunks = [];
@@ -28,8 +28,11 @@ async function startFixtureServer(t, handler, { sessionId = "fixture-session-1" 
       body,
     });
     if (req.method === "DELETE") {
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end("");
+      const headers = { "Content-Type": "application/json" };
+      if (interruptCleanup) Object.assign(headers, { "Content-Length": "12", Connection: "close" });
+      res.writeHead(cleanupStatus, headers);
+      if (interruptCleanup) res.write("{");
+      res.end();
       return;
     }
     const payload = typeof handler === "function" ? handler(req, body) : handler;
@@ -243,6 +246,26 @@ test("monitor health check rejects invalid serverInfo or mismatched expected ver
       await assert.rejects(() => checkHealth(), testCase.pattern);
       assert.equal(requests.length, 2);
       assert.equal(requests[1].method, "DELETE");
+      assert.equal(requests[1].headers["mcp-session-id"], sessionId);
+    });
+  }
+});
+
+test("monitor preserves validation and cleanup failures", async (t) => {
+  const cases = [
+    { name: "cleanup failure alone", response: validResponse(), code: 500, pattern: /^health session cleanup HTTP 500$/ },
+    { name: "validation and cleanup fail", response: validResponse({ id: 2 }), code: 500, pattern: /^health response had invalid JSON-RPC envelope.*health session cleanup HTTP 500$/ },
+    { name: "interrupted cleanup retains HTTP status", response: validResponse(), code: 503, interruptCleanup: true, pattern: /^health session cleanup HTTP 503$/ },
+    { name: "interrupted cleanup and validation fail", response: validResponse({ id: 2 }), code: 503, interruptCleanup: true, pattern: /^health response had invalid JSON-RPC envelope.*health session cleanup HTTP 503$/ },
+    { name: "interrupted successful cleanup response", response: validResponse(), code: 200, interruptCleanup: true, pattern: /^health session cleanup response could not be read$/ },
+  ];
+  for (const { name, response, code, interruptCleanup, pattern } of cases) {
+    await t.test(name, async (subtest) => {
+      const { requests, sessionId } = await startFixtureServer(subtest, response, { cleanupStatus: code, interruptCleanup });
+      const state = await collectState({ usageReader: async () => ({ window_minutes: 15 }) });
+      assert.equal(state.status, "failed");
+      assert.match(state.error, pattern);
+      assert.deepEqual(requests.map(({ method }) => method), ["POST", "DELETE"]);
       assert.equal(requests[1].headers["mcp-session-id"], sessionId);
     });
   }

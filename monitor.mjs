@@ -129,21 +129,32 @@ async function checkHealth() {
   } finally {
     if (sessionId) {
       try {
-        const closed = await fetch(endpoint, {
-          method: "DELETE",
-          headers: {
-            Accept: "application/json, text/event-stream",
-            Authorization: `Bearer ${token}`,
-            Host: process.env.MCP_MONITOR_HOST?.trim() || parsed.host,
-            Origin: allowedOrigin,
-            "Mcp-Session-Id": sessionId,
-          },
-          signal: AbortSignal.timeout(5_000),
-        });
-        await closed.arrayBuffer();
+        let closed;
+        try {
+          closed = await fetch(endpoint, {
+            method: "DELETE",
+            headers: {
+              Accept: "application/json, text/event-stream",
+              Authorization: `Bearer ${token}`,
+              Host: process.env.MCP_MONITOR_HOST?.trim() || parsed.host,
+              Origin: allowedOrigin,
+              "Mcp-Session-Id": sessionId,
+            },
+            signal: AbortSignal.timeout(5_000),
+          });
+        } catch (error) {
+          throw new Error("health session cleanup request failed", { cause: error });
+        }
+        try {
+          await closed.arrayBuffer();
+        } catch (error) {
+          if (closed.ok) throw new Error("health session cleanup response could not be read", { cause: error });
+        }
         if (!closed.ok) throw new Error(`health session cleanup HTTP ${closed.status}`);
       } catch (cleanupError) {
         if (!primaryError) throw cleanupError;
+        const primaryMessage = primaryError instanceof Error ? primaryError.message : "health check failed";
+        throw new AggregateError([primaryError, cleanupError], `${primaryMessage}. ${cleanupError.message}`);
       }
     }
   }
