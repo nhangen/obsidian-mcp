@@ -600,8 +600,15 @@ cmd_append() {
       body_file="$staged_body"
     fi
     body_hash="$(sha256_of "$body_file")" || keeper_die "append: could not hash body"
-    payload_hash="$(keeper_sha256_fields append "$target" "$requested_section" "$skip_hash" "$body_hash")" \
-      || keeper_die "append: could not hash idempotency payload"
+    # Include init_file hash if provided, to account for seed content (#74)
+    if [ -n "$init_file" ] && [ -f "$init_file" ]; then
+      init_hash="$(sha256_of "$init_file")" || keeper_die "append: could not hash init file"
+      payload_hash="$(keeper_sha256_fields append "$target" "$requested_section" "$skip_hash" "$body_hash" "$init_hash")" \
+        || keeper_die "append: could not hash idempotency payload"
+    else
+      payload_hash="$(keeper_sha256_fields append "$target" "$requested_section" "$skip_hash" "$body_hash" "")" \
+        || keeper_die "append: could not hash idempotency payload"
+    fi
   fi
 
   local rc=0
