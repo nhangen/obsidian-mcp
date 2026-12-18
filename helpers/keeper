@@ -612,7 +612,7 @@ cmd_append() {
         || keeper_die "append: could not stage inputs"
     fi
     if [ -n "$init_file" ]; then
-      cat -- "$init_file" > "$append_stage/init" 2>/dev/null \
+      cat 2>/dev/null < "$init_file" > "$append_stage/init" \
         || keeper_die "append: could not read init file"
       init_file="$append_stage/init"
       init_hash="$(sha256_of "$init_file")" || keeper_die "append: could not hash staged init file"

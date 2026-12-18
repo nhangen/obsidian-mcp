@@ -250,3 +250,17 @@ test("a keyed append writes the same seed it recorded, even if the input file is
   assert.deepEqual(await readdir(staging), []);
   assert.equal(await readFile(note, "utf8"), "seed A\n## Log\n\nbody\n");
 });
+
+test("a keyed append reads a literal dash seed independently of stdin", async (t) => {
+  const vault = await mkdtemp(join(tmpdir(), "keeper-dash-seed-"));
+  t.after(() => rm(vault, { recursive: true, force: true }));
+  await writeFile(join(vault, "-"), "seed");
+  const reply = spawnSync("bash", [
+    join(packageRoot, "helpers", "keeper"), "append", "--vault", vault,
+    "--target", "Note.md", "--section", "Log", "--idempotency-key", "dash-seed",
+    "--request-id", "dash-seed-request", "--format", "json", "--init-file", "-",
+  ], { cwd: vault, encoding: "utf8", input: "body", timeout: 10_000 });
+  assert.equal(reply.status, 0, reply.stderr);
+  assert.equal(JSON.parse(reply.stdout).status, "committed");
+  assert.equal(await readFile(join(vault, "Note.md"), "utf8"), "seed\n## Log\n\nbody\n");
+});
