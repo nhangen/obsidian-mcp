@@ -140,3 +140,51 @@ test("retrying a refused keyed insert preserves the note, index and daily links"
     for (const [path, contents] of notes) assert.equal(await readFile(join(vault, path), "utf8"), contents);
   }
 });
+
+test("legacy append records report ambiguity without changing notes or recovery evidence", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "keeper-legacy-append-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  // Captured from the pre-seed keeper for Note.md, section Log, body "body".
+  const recordName = "27778783c3ce5761e437589ae620eb5cd3952fe4a65de5b4870c6f3530681847";
+  const legacyPayload = "d990bfee5405df53a74acbcf4865d86ccea4876a87f473338c8e9a97ab22178b";
+  const pending = "pending\nappend\nabsent\nsha256:1ead7e898831ba11e65ea89c3774379179d30820857b476aa4b3eb8f83f32809";
+  const seededNote = "seed\n## Log\n\nbody\n";
+  const seed = join(root, "seed");
+  await writeFile(seed, "seed");
+
+  for (const [name, state, contents] of [
+    ["seeded-committed", "committed", seededNote],
+    ["seedless-committed", "committed", "\n## Log\n\nbody\n"],
+    ["before-append", pending, null],
+    ["after-append", pending, seededNote],
+  ]) {
+    await t.test(name, async () => {
+      const vault = join(root, name);
+      const recordDir = join(vault, ".obsidian", "keeper-idempotency");
+      const record = join(recordDir, recordName);
+      const note = join(vault, "Note.md");
+      const evidence = `${legacyPayload}\n${state}\n`;
+      await mkdir(recordDir, { recursive: true });
+      await writeFile(record, evidence);
+      if (contents !== null) await writeFile(note, contents);
+
+      for (const seedArgs of [[], ["--init-file", seed]]) {
+        const reply = spawnSync("bash", [
+          join(packageRoot, "helpers", "keeper"), "append", "--vault", vault,
+          "--target", "Note.md", "--section", "Log", "--idempotency-key", "legacy-fixture",
+          "--request-id", "legacy-request", "--format", "json", ...seedArgs,
+        ], { encoding: "utf8", input: "body", timeout: 10_000 });
+        assert.equal(reply.status, 3, reply.stderr);
+        const outcome = JSON.parse(reply.stdout);
+        assertContract(outcome);
+        assert.equal(outcome.error_code, "IDEMPOTENCY_CONFLICT");
+        assert.match(outcome.warnings.join(" "), /does not record seed content/);
+        assert.equal(outcome.recovery.required, state === pending);
+        if (state === pending) assert.match(outcome.recovery.action, /reconcile.*do not reuse/i);
+        assert.equal(await readFile(record, "utf8"), evidence);
+        if (contents === null) await assert.rejects(readFile(note), { code: "ENOENT" });
+        else assert.equal(await readFile(note, "utf8"), contents);
+      }
+    });
+  }
+});

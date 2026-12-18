@@ -215,7 +215,7 @@ keeper_idempotency_record() {
 }
 
 keeper_idempotency_begin() {
-  local vault="$1" payload_hash="$2" create_record="${3:-true}"
+  local vault="$1" payload_hash="$2" create_record="${3:-true}" legacy_payload_hash="${4:-}"
   local record stored_hash stored_state stored_kind stored_preimage stored_postimage tmp
   [ -n "$KEEPER_IDEMPOTENCY_KEY" ] || return 0
   KEEPER_PENDING_KIND=""
@@ -227,6 +227,15 @@ keeper_idempotency_begin() {
     stored_state="$(sed -n '2p' "$record")"
     if [ "$stored_hash" != "$payload_hash" ]; then
       KEEPER_ERROR_CODE=IDEMPOTENCY_CONFLICT
+      if [ -n "$legacy_payload_hash" ] && [ "$stored_hash" = "$legacy_payload_hash" ]; then
+        KEEPER_WARNINGS="the earlier append record does not record seed content"
+        if [ "$stored_state" = pending ]; then
+          KEEPER_RECOVERY_REQUIRED=true
+          KEEPER_RECOVERY_ACTION="verify the note and reconcile the pending append manually; do not reuse or replace the key to retry this append"
+        fi
+        keeper_conflict_locked "$KEEPER_WARNINGS"
+        return 3
+      fi
       keeper_conflict_locked "idempotency key was already used with a different payload"
       return 3
     fi
@@ -405,8 +414,8 @@ keeper_heading_sha_relation() {
 _cmd_append_locked() {
   local vault_abs="$1" target="$2" section="$3" body_file="$4" init_file="$5"
   local skip_hash="$6" skip_given="$7" payload_hash="$8" full tmp fragment body
-  local preimage postimage current_state idem_rc=0 relation=1 create_idempotency=0
-  keeper_idempotency_begin "$vault_abs" "$payload_hash" false || idem_rc=$?
+  local legacy_payload_hash="$9" preimage postimage current_state idem_rc=0 relation=1 create_idempotency=0
+  keeper_idempotency_begin "$vault_abs" "$payload_hash" false "$legacy_payload_hash" || idem_rc=$?
   [ "$idem_rc" -ne 10 ] || return 0
   if [ "$idem_rc" -eq 11 ]; then
     create_idempotency=1
@@ -524,7 +533,7 @@ _cmd_append_locked() {
 
 cmd_append() {
   local vault="" target="" date="" section="" body_file="" init_file="" skip_hash="" skip_given=0 format="text"
-  local request_id="" idempotency_key="" body_hash payload_hash staged_body="" requested_section
+  local request_id="" idempotency_key="" body_hash payload_hash legacy_payload_hash="" staged_body="" requested_section
   keeper_select_format "$@"
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -600,7 +609,9 @@ cmd_append() {
       body_file="$staged_body"
     fi
     body_hash="$(sha256_of "$body_file")" || keeper_die "append: could not hash body"
-    # Include init_file hash if provided, to account for seed content (#74)
+    legacy_payload_hash="$(keeper_sha256_fields append "$target" "$requested_section" "$skip_hash" "$body_hash")" \
+      || keeper_die "append: could not hash legacy idempotency payload"
+    # Legacy records cannot establish whether a seed was supplied.
     if [ -n "$init_file" ] && [ -f "$init_file" ]; then
       init_hash="$(sha256_of "$init_file")" || keeper_die "append: could not hash init file"
       payload_hash="$(keeper_sha256_fields append "$target" "$requested_section" "$skip_hash" "$body_hash" "$init_hash")" \
@@ -614,7 +625,7 @@ cmd_append() {
   local rc=0
   KEEPER_OUTCOME_EMITTED=0
   keeper_with_lock "$vault_abs" _cmd_append_locked \
-    "$vault_abs" "$target" "$section" "$body_file" "$init_file" "$skip_hash" "$skip_given" "$payload_hash" || rc=$?
+    "$vault_abs" "$target" "$section" "$body_file" "$init_file" "$skip_hash" "$skip_given" "$payload_hash" "$legacy_payload_hash" || rc=$?
   if [ "$rc" -ne 0 ] && [ "$KEEPER_OUTCOME_EMITTED" = 0 ]; then
     printf 'keeper: append failed before an outcome was produced\n' >&2
     KEEPER_ERROR_CODE=WRITE_FAILED
