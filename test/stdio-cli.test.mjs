@@ -469,49 +469,51 @@ test("keeper save and daily append work against a vault configured purely via --
   assert.match(writtenDailyContent, /Daily note entry from pure CLI/);
 });
 
-test("daily append works with custom --daily-path configured via CLI", async (t) => {
-  const vault = await mkdtemp(join(tmpdir(), "mcp-cli-custom-daily-"));
+for (const [dailyPath, expectedFolder] of [["Journal/", "Journal"], [".", ""]]) {
+  test(`daily append works with --daily-path ${dailyPath} configured via CLI`, async (t) => {
+    const vault = await mkdtemp(join(tmpdir(), "mcp-cli-custom-daily-"));
 
-  const server = startCliServer(["--vault", vault, "--daily-path", "Journal/"], { MCP_STDIO_PROFILE: "write" });
-  t.after(async () => {
-    await stopChild(server.child);
-    await rm(vault, { recursive: true, force: true });
-  });
+    const server = startCliServer(["--vault", vault, "--daily-path", dailyPath], { MCP_STDIO_PROFILE: "write" });
+    t.after(async () => {
+      await stopChild(server.child);
+      await rm(vault, { recursive: true, force: true });
+    });
 
-  await server.request(
-    {
-      jsonrpc: "2.0",
-      id: 1,
-      method: "initialize",
-      params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "test", version: "1.0" } },
-    },
-    1,
-  );
-  server.notification({ jsonrpc: "2.0", method: "notifications/initialized" });
+    await server.request(
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "test", version: "1.0" } },
+      },
+      1,
+    );
+    server.notification({ jsonrpc: "2.0", method: "notifications/initialized" });
 
-  const appendResponse = await server.request(
-    {
-      jsonrpc: "2.0",
-      id: 2,
-      method: "tools/call",
-      params: {
-        name: "obsidian_daily_append",
-        arguments: {
-          content: "Journal entry via custom daily-path",
-          date: "2026-11-23",
-          idempotency_key: "custom-daily-1",
+    const appendResponse = await server.request(
+      {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "obsidian_daily_append",
+          arguments: {
+            content: "Entry via custom daily-path",
+            date: "2026-11-23",
+            idempotency_key: "custom-daily-1",
+          },
         },
       },
-    },
-    2,
-  );
-  assert.equal(appendResponse.result?.isError, false);
-  const appendData = JSON.parse(appendResponse.result.content[0].text);
-  assert.equal(appendData.status, "committed");
+      2,
+    );
+    assert.equal(appendResponse.result?.isError, false);
+    const appendData = JSON.parse(appendResponse.result.content[0].text);
+    assert.equal(appendData.status, "committed");
 
-  const writtenJournal = await readFile(join(vault, "Journal", "2026-11-23.md"), "utf8");
-  assert.match(writtenJournal, /Journal entry via custom daily-path/);
-});
+    const writtenDaily = await readFile(join(vault, expectedFolder, "2026-11-23.md"), "utf8");
+    assert.match(writtenDaily, /Entry via custom daily-path/);
+  });
+}
 
 test("supports repeatable and platform-delimited --repo-root", async (t) => {
   const vault = await mkdtemp(join(tmpdir(), "mcp-cli-repo-vault-"));
