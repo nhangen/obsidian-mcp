@@ -565,6 +565,124 @@ test("detectDailyNotesPath ignores a daily-notes folder that escapes the vault",
   assert.equal(detectDailyNotesPath(fixture), "Daily/");
 });
 
+test("detectDailyNotesPath reports every reason it ignored the vault daily-notes setting", async (t) => {
+  const fixture = await mkdtemp(join(tmpdir(), "mcp-tour-daily-notes-report-"));
+  t.after(() => rm(fixture, { recursive: true, force: true }));
+
+  const cases = [
+    {
+      label: "vault root folder",
+      content: JSON.stringify({ folder: "" }),
+      expected: /means the vault root in Obsidian and requires an explicit "\." here/,
+    },
+    {
+      label: "missing folder",
+      content: JSON.stringify({ format: "YYYY-MM-DD" }),
+      expected: /means the vault root in Obsidian and requires an explicit "\." here/,
+    },
+    {
+      label: "non-string folder",
+      content: JSON.stringify({ folder: 42 }),
+      expected: /ignoring the daily notes folder .* folder must be a string/,
+    },
+    {
+      label: "folder escaping the vault",
+      content: JSON.stringify({ folder: "../outside" }),
+      expected: /ignoring the daily notes folder .* must remain within the configured vault/,
+    },
+    {
+      label: "malformed json",
+      content: "{ not json",
+      expected: /it contains malformed JSON/,
+    },
+    {
+      label: "json that is not an object",
+      content: JSON.stringify(["Daily"]),
+      expected: /it must contain a JSON object/,
+    },
+  ];
+
+  for (const [index, { label, content, expected }] of cases.entries()) {
+    const vault = join(fixture, `case-${index}`);
+    await mkdir(join(vault, ".obsidian"), { recursive: true });
+    await writeFile(join(vault, ".obsidian", "daily-notes.json"), content, "utf8");
+    // Give each case a guessed candidate directory so the fallback is visible.
+    await mkdir(join(vault, "Journal"), { recursive: true });
+
+    const notes = [];
+    const detected = detectDailyNotesPath(vault, (message) => notes.push(message));
+    assert.equal(detected, "Journal/", label);
+    assert.equal(notes.length, 1, label);
+    assert.match(notes[0], expected, label);
+    assert.match(notes[0], /Choosing a subfolder instead\.$/, label);
+  }
+});
+
+test("detectDailyNotesPath warns when the daily-notes settings cannot be read", async (t) => {
+  const vault = await mkdtemp(join(tmpdir(), "mcp-tour-daily-unreadable-"));
+  t.after(() => rm(vault, { recursive: true, force: true }));
+  await mkdir(join(vault, ".obsidian"));
+  await mkdir(join(vault, "Journal"));
+  const config = join(vault, ".obsidian", "daily-notes.json");
+  await symlink(config, config);
+
+  const notes = [];
+  assert.equal(detectDailyNotesPath(vault, (message) => notes.push(message)), "Journal/");
+  assert.equal(notes.length, 1);
+  assert.match(notes[0], /could not read .*daily-notes\.json/);
+});
+
+test("detectDailyNotesPath stays silent when the vault daily-notes setting is honored or absent", async (t) => {
+  const fixture = await mkdtemp(join(tmpdir(), "mcp-tour-daily-quiet-"));
+  t.after(() => rm(fixture, { recursive: true, force: true }));
+
+  const honored = join(fixture, "honored");
+  await mkdir(join(honored, ".obsidian"), { recursive: true });
+  await writeFile(join(honored, ".obsidian", "daily-notes.json"), JSON.stringify({ folder: "Periodic/DailyNotes" }), "utf8");
+  const honoredNotes = [];
+  assert.equal(detectDailyNotesPath(honored, (message) => honoredNotes.push(message)), "Periodic/DailyNotes/");
+  assert.deepEqual(honoredNotes, []);
+
+  const rootNotes = [];
+  await writeFile(join(honored, ".obsidian", "daily-notes.json"), JSON.stringify({ folder: "." }), "utf8");
+  assert.equal(detectDailyNotesPath(honored, (message) => rootNotes.push(message)), "./");
+  assert.deepEqual(rootNotes, []);
+
+  const absent = join(fixture, "absent");
+  await mkdir(absent, { recursive: true });
+  const absentNotes = [];
+  assert.equal(detectDailyNotesPath(absent, (message) => absentNotes.push(message)), "Daily/");
+  assert.deepEqual(absentNotes, []);
+});
+
+test("runTour explains why it declined a vault-root daily notes folder", async (t) => {
+  const fixture = await mkdtemp(join(tmpdir(), "mcp-tour-daily-root-tour-"));
+  t.after(() => rm(fixture, { recursive: true, force: true }));
+  const vaultPath = join(fixture, "Vault");
+  await mkdir(join(vaultPath, ".obsidian"), { recursive: true });
+  await mkdir(join(vaultPath, "Journal"), { recursive: true });
+  await writeFile(
+    join(vaultPath, ".obsidian", "daily-notes.json"),
+    JSON.stringify({ folder: "" }),
+    "utf8",
+  );
+
+  const io = scriptedTour([["Select a vault", ""], ["Daily notes directory", ""], ["save notes", "n"], ["Select an option", "4"]]);
+  const outcome = await runTour({
+    input: io.input,
+    output: io.output,
+    knownVaults: [{ id: "1", path: vaultPath, open: true, ts: 0 }],
+    claudeCodeConfigPath: join(fixture, "claude.json"),
+    claudeDesktopConfigPath: join(fixture, "desktop.json"),
+    detectClaudeCode: () => false,
+  });
+
+  assert.equal(outcome.dailyPath, "Journal/");
+  const text = io.text();
+  assert.match(text, /means the vault root in Obsidian and requires an explicit "\." here/);
+  assert.match(text, /Choosing a subfolder instead\./);
+});
+
 test("upsertJsonMcpServerConfig rejects non-object configs and mcpServers without touching the file", async (t) => {
   const fixture = await mkdtemp(join(tmpdir(), "mcp-tour-shape-"));
   t.after(() => rm(fixture, { recursive: true, force: true }));

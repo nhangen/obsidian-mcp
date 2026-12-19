@@ -76,6 +76,10 @@ function isDirectory(path) {
   }
 }
 
+function isPlainObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
 export function suggestVaultPath(home, cwd) {
   if (isDirectory(join(cwd, ".obsidian"))) return { path: resolve(cwd), exists: true };
   const candidates = [join(home, "Documents", "Obsidian"), join(home, "Obsidian")];
@@ -83,22 +87,46 @@ export function suggestVaultPath(home, cwd) {
   return found ? { path: found, exists: true } : { path: candidates[0], exists: false };
 }
 
-export function detectDailyNotesPath(vaultPath) {
+function configuredDailyNotesPath(vaultPath, logger) {
+  const configPath = join(vaultPath, ".obsidian", "daily-notes.json");
+  const note = (reason) => logger(`Note: ${reason}. Choosing a subfolder instead.`);
+  let content;
   try {
-    const dailyNotesConfig = join(vaultPath, ".obsidian", "daily-notes.json");
-    if (existsSync(dailyNotesConfig)) {
-      const data = JSON.parse(readFileSync(dailyNotesConfig, "utf8"));
-      if (typeof data.folder === "string" && data.folder.trim() !== "") {
-        try {
-          return validateDailyPath(data.folder, vaultPath);
-        } catch {
-          // Ignore invalid configured daily-notes folder and fall back to defaults.
-        }
-      }
-    }
-  } catch {
-    // Ignore unreadable or malformed daily-notes.json.
+    content = readFileSync(configPath, "utf8");
+  } catch (err) {
+    if (err.code !== "ENOENT") note(`could not read ${configPath} (${err.code})`);
+    return;
   }
+
+  let data;
+  try {
+    data = JSON.parse(content);
+  } catch {
+    note(`ignoring ${configPath} because it contains malformed JSON`);
+    return;
+  }
+
+  if (!isPlainObject(data)) {
+    note(`ignoring ${configPath} because it must contain a JSON object`);
+    return;
+  }
+
+  if (!Object.hasOwn(data, "folder") || (typeof data.folder === "string" && data.folder.trim() === "")) {
+    note(`the empty daily notes folder in ${configPath} means the vault root in Obsidian and requires an explicit "." here`);
+    return;
+  }
+
+  try {
+    if (typeof data.folder !== "string") throw new Error("folder must be a string");
+    return validateDailyPath(data.folder, vaultPath);
+  } catch (err) {
+    note(`ignoring the daily notes folder in ${configPath} because ${err.message}`);
+  }
+}
+
+export function detectDailyNotesPath(vaultPath, logger = () => {}) {
+  const configuredPath = configuredDailyNotesPath(vaultPath, logger);
+  if (configuredPath) return configuredPath;
 
   for (const candidate of ["Daily", "Journal", "Dailies", "Notes"]) {
     try {
@@ -583,7 +611,7 @@ export async function runTour(options = {}) {
     let selectedDaily = "";
     const detectedDaily = options.initialDailyPath
       ? options.initialDailyPath
-      : detectDailyNotesPath(selectedVault);
+      : detectDailyNotesPath(selectedVault, print);
 
     while (!selectedDaily) {
       const dailyPrompt = (await ask(`Daily notes directory (default: ${detectedDaily || "Daily/"}): `)).trim();

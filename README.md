@@ -595,6 +595,12 @@ writes require `idempotency_key`; local stdio calls retain keyless compatibility
 writes that use `daily_path` (daily appends without `target_path`, and `session_link_date`) fail with `CONFIG_INVALID` when it is absent or invalid; the
 adapter never silently substitutes `Daily/`.
 
+`daily_path` names a directory within the vault. Use `daily_path: "."` or
+`--daily-path .` for daily notes at the vault root. Obsidian's Daily notes
+plugin uses an empty or omitted folder to mean the vault root. The setup tour
+explains that setting and suggests a subfolder since this server requires an
+explicit path. Enter `.` in the tour to select the vault root.
+
 Both tools return `status`, `request_id`, `idempotency_key`, `path`,
 `affected_paths`, `warnings`, `recovery`, `error_code`, and `retryable`.
 `committed` and `skipped` are successful. `conflict`, `partial`, and `failed`
