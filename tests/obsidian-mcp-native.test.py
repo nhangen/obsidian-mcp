@@ -852,12 +852,52 @@ class NativeCaptureTest(NativeCaptureFixture):
         shutil.copytree(self.bundle / "bin", bundle / "bin")
         native.BUNDLE = bundle
         arguments = {"idempotency_key": "fixture-key"}
-        for contract in ('{"tools": {}}', "not-json", None):
-            with self.subTest(contract=contract):
+        valid_receipt = {
+            "status": "committed",
+            "request_id": "req-1",
+            "idempotency_key": "fixture-key",
+            "path": "Projects/note.md",
+            "affected_paths": ["Projects/note.md"],
+            "warnings": [],
+            "recovery": {"required": False, "action": ""},
+            "error_code": None,
+            "retryable": False,
+        }
+        digit_limit = sys.int_info.default_max_str_digits
+        self.addCleanup(sys.set_int_max_str_digits, sys.get_int_max_str_digits())
+        sys.set_int_max_str_digits(digit_limit)
+        oversized_integer = '{"limit": ' + "1" * (digit_limit + 1) + "}"
+        nesting_depth = 10_000
+        deeply_nested = '{"nested": ' + "[" * nesting_depth + "0" + "]" * nesting_depth + "}"
+        with self.assertRaises(ValueError):
+            json.loads(oversized_integer)
+        load_json = json.loads
+
+        def decode_contract(data, *args, **kwargs):
+            value = load_json(data, *args, **kwargs)
+            if data == deeply_nested.encode():
+                raise RecursionError("fixture decoder nesting limit")
+            return value
+
+        broken_contracts = {
+            "missing": None,
+            "invalid JSON": "not-json",
+            "array": "[]",
+            "missing tool": '{"tools": {}}',
+            "string error codes": json.dumps({"tools": {"obsidian_daily_append": {"errors": "RECEIPT_INVALID"}}}),
+            "empty error codes": json.dumps({"tools": {"obsidian_daily_append": {"errors": []}}}),
+            "non-string code": json.dumps({"tools": {"obsidian_daily_append": {"errors": [123]}}}),
+            "invalid code": json.dumps({"tools": {"obsidian_daily_append": {"errors": ["not-upper"]}}}),
+            "integer digit limit": oversized_integer,
+            "decoder recursion limit": deeply_nested,
+        }
+        for name, contract in broken_contracts.items():
+            with self.subTest(contract=name):
+                contract_path = bundle / "contract.json"
                 if contract is None:
-                    (bundle / "contract.json").unlink()
+                    contract_path.unlink(missing_ok=True)
                 else:
-                    (bundle / "contract.json").write_text(contract)
+                    contract_path.write_text(contract)
                 pending = dict(
                     path="Projects/note.md",
                     native_arguments=arguments,
@@ -868,15 +908,41 @@ class NativeCaptureTest(NativeCaptureFixture):
                     hook_event_name="PostToolUse",
                     tool_use_id="call-1",
                     tool_input=arguments,
-                    tool_response={},
+                    tool_response={"structuredContent": valid_receipt, "isError": False},
                 )
-                with mock.patch.object(
-                    native, "matching_commits", return_value=[pending]
+                with (
+                    mock.patch.object(native, "matching_commits", return_value=[pending]),
+                    mock.patch.object(json, "loads", side_effect=decode_contract),
                 ):
                     native.observe_commit({}, event)
-                self.assertEqual(pending["recovery"]["client_error"], "RECEIPT_INVALID")
+                self.assertEqual(pending["recovery"]["client_error"], "BUNDLE_INVALID")
                 self.assertEqual(pending["status"], "pending")
                 self.assertFalse(pending["in_flight"])
+
+    def test_valid_contract_with_invalid_receipt_records_receipt_invalid(self):
+        native = self.load_native()
+        bundle = Path(tempfile.mkdtemp(dir=self.directory))
+        shutil.copytree(self.bundle / "bin", bundle / "bin")
+        shutil.copyfile(self.bundle / "contract.json", bundle / "contract.json")
+        native.BUNDLE = bundle
+        arguments = {"idempotency_key": "fixture-key"}
+        pending = dict(
+            path="Projects/note.md",
+            native_arguments=arguments,
+            in_flight="call-1",
+            status="pending",
+        )
+        event = dict(
+            hook_event_name="PostToolUse",
+            tool_use_id="call-1",
+            tool_input=arguments,
+            tool_response={},
+        )
+        with mock.patch.object(native, "matching_commits", return_value=[pending]):
+            native.observe_commit({}, event)
+        self.assertEqual(pending["recovery"]["client_error"], "RECEIPT_INVALID")
+        self.assertEqual(pending["status"], "pending")
+        self.assertFalse(pending["in_flight"])
 
     def test_partial_commit_outcome_stays_visible_and_blocks_automatic_retry(self):
         self.configure()
