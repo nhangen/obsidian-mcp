@@ -3838,9 +3838,12 @@ def watch_git_history(home, session, state, path, profile, routes, *, verify_onl
             state.update(updated)
             return note
     fingerprint = digest(encode(["git-watch", before, current]))
+    updated = dict(state, git_watch=current)
+    if isinstance(state.get("watch_misses"), list):
+        updated["watch_misses"] = list(state["watch_misses"])
     record_watch_miss(
         home,
-        state,
+        updated,
         fingerprint,
         dict(
             call="",
@@ -3854,8 +3857,8 @@ def watch_git_history(home, session, state, path, profile, routes, *, verify_onl
         ),
         current["head"] or None,
     )
-    state["git_watch"] = current
-    atomic_write(path, encode(state))
+    atomic_write(path, encode(updated))
+    state.update(updated)
     return WATCH_MISSED + failure
 
 
