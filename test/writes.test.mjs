@@ -1945,3 +1945,46 @@ for (const [zone, offsetHours] of [["Etc/GMT+12", -12], ["Pacific/Kiritimati", 1
     assert.ok(expected.includes(failed.path), `${failed.path} is not in ${expected}`);
   });
 }
+
+test("keyed daily append distinguishes changed, removed, and newly supplied seeds", async (t) => {
+  const { root, vaultPath, configPath } = await createFixtureVault();
+  const server = startStdioServer(configPath);
+  t.after(async () => {
+    await stopChild(server.child);
+    await rm(root, { recursive: true, force: true });
+  });
+  await server.request({
+    jsonrpc: "2.0", id: 1, method: "initialize",
+    params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "test", version: "1.0" } },
+  }, 1);
+  server.notification({ jsonrpc: "2.0", method: "notifications/initialized" });
+
+  for (const [index, initial, changes] of [
+    [0, { init_content: "seed A" }, [{ init_content: "seed B" }, {}]],
+    [1, {}, [{ init_content: "seed A" }]],
+  ]) {
+    const target = `Seed-${index}.md`;
+    const append = (id, seed) => server.request({
+      jsonrpc: "2.0", id, method: "tools/call",
+      params: {
+        name: "obsidian_daily_append",
+        arguments: {
+          content: "body", section: "Log", target_path: target,
+          idempotency_key: `seed-${index}`, ...seed,
+        },
+      },
+    }, id);
+    const id = 10 + index * 10;
+    assert.equal((await append(id, initial)).result.structuredContent.status, "committed");
+    const note = join(vaultPath, target);
+    const contents = await readFile(note, "utf8");
+    assert.equal(contents, `${initial.init_content ?? ""}\n## Log\n\nbody\n`);
+    assert.equal((await append(id + 1, initial)).result.structuredContent.status, "skipped");
+    for (const [offset, change] of changes.entries()) {
+      const conflict = (await append(id + 2 + offset, change)).result.structuredContent;
+      assert.equal(conflict.status, "conflict");
+      assert.equal(conflict.error_code, "IDEMPOTENCY_CONFLICT");
+      assert.equal(await readFile(note, "utf8"), contents);
+    }
+  }
+});
