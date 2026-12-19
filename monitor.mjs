@@ -32,6 +32,66 @@ function issueToken({ secret, issuer, audience, subject = "mcp-monitor" }) {
   return `${header}.${payload}.${signature}`;
 }
 
+const MAX_RESPONSE_BYTES = 64 * 1024;
+
+function isPlainObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+async function readBoundedBody(response, label, limit = MAX_RESPONSE_BYTES) {
+  if (!response.body) {
+    const body = await response.text();
+    if (Buffer.byteLength(body, "utf8") > limit) throw new Error(`${label} response too large`);
+    return body;
+  }
+  const reader = response.body.getReader();
+  const chunks = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > limit) {
+        // Stop consuming at the limit so an oversized or unbounded stream
+        // cannot keep the server busy, then report the budget violation.
+        await reader.cancel().catch(() => {});
+        throw new Error(`${label} response too large`);
+      }
+      chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+    }
+  } catch (error) {
+    // Release the lock on every exit so an oversized or interrupted body
+    // cannot hold the connection open.
+    await reader.cancel().catch(() => {});
+    throw error;
+  } finally {
+    reader.releaseLock();
+  }
+  return new TextDecoder().decode(Buffer.concat(chunks));
+}
+
+async function discardBody(response, limit = MAX_RESPONSE_BYTES) {
+  if (!response.body) return;
+  const reader = response.body.getReader();
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > limit) {
+        // Nothing downstream consumes a cleanup body, so stop draining it and
+        // drop the connection instead of buffering the full payload.
+        await reader.cancel();
+        return;
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
 function initializeRequest() {
   return {
     jsonrpc: "2.0",
@@ -56,6 +116,7 @@ async function checkHealth() {
     issuer: required("MCP_HTTP_JWT_ISSUER"),
     audience: required("MCP_HTTP_JWT_AUDIENCE"),
   });
+  const request = initializeRequest();
   let response;
   let sessionId;
   for (let attempt = 0; attempt < 3; attempt += 1) {
@@ -69,7 +130,7 @@ async function checkHealth() {
           Host: process.env.MCP_MONITOR_HOST?.trim() || parsed.host,
           Origin: allowedOrigin,
         },
-        body: JSON.stringify(initializeRequest()),
+        body: JSON.stringify(request),
         signal: AbortSignal.timeout(5_000),
       });
       sessionId = response.headers.get("mcp-session-id");
@@ -79,40 +140,80 @@ async function checkHealth() {
       await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)));
     }
   }
+  let primaryError;
   try {
-    const body = await response.text();
+    const body = await readBoundedBody(response, "health");
     if (!response.ok) throw new Error(`health HTTP ${response.status}`);
-    if (Buffer.byteLength(body, "utf8") > 64 * 1024) throw new Error("health response too large");
     let parsedBody;
     try {
       parsedBody = JSON.parse(body);
     } catch {
       throw new Error("health response was not JSON");
     }
-    const serverInfo = parsedBody?.result?.serverInfo;
-    if (serverInfo?.name !== "claude-obsidian-mcp" || typeof serverInfo.version !== "string") {
+    if (!isPlainObject(parsedBody)) {
+      throw new Error("health response must be a JSON object");
+    }
+    if (parsedBody.jsonrpc !== "2.0" || parsedBody.id !== request.id) {
+      throw new Error("health response had invalid JSON-RPC envelope");
+    }
+    if (parsedBody.error !== undefined) {
+      throw new Error("health response returned JSON-RPC error");
+    }
+    const result = parsedBody.result;
+    if (!isPlainObject(result)) {
+      throw new Error("health response missing result object");
+    }
+    if (typeof result.protocolVersion !== "string") {
+      throw new Error("health response protocolVersion must be a string");
+    }
+    if (result.protocolVersion !== request.params.protocolVersion) {
+      throw new Error(`health response protocolVersion does not match requested version ${request.params.protocolVersion}`);
+    }
+    if (!isPlainObject(result.capabilities)) {
+      throw new Error("health response had invalid capabilities");
+    }
+    const serverInfo = result.serverInfo;
+    if (!isPlainObject(serverInfo) || serverInfo.name !== "claude-obsidian-mcp" || typeof serverInfo.version !== "string" || !serverInfo.version.trim()) {
       throw new Error("health response missing server identity");
     }
     const expectedVersion = process.env.MCP_MONITOR_EXPECTED_VERSION?.trim();
     if (expectedVersion && serverInfo.version !== expectedVersion) {
       throw new Error(`server version ${serverInfo.version} != ${expectedVersion}`);
     }
-    return { version: serverInfo.version, protocol_version: parsedBody.result.protocolVersion };
+    return { version: serverInfo.version, protocol_version: result.protocolVersion };
+  } catch (error) {
+    primaryError = error;
+    throw error;
   } finally {
     if (sessionId) {
-      const closed = await fetch(endpoint, {
-        method: "DELETE",
-        headers: {
-          Accept: "application/json, text/event-stream",
-          Authorization: `Bearer ${token}`,
-          Host: process.env.MCP_MONITOR_HOST?.trim() || parsed.host,
-          Origin: allowedOrigin,
-          "Mcp-Session-Id": sessionId,
-        },
-        signal: AbortSignal.timeout(5_000),
-      });
-      await closed.arrayBuffer();
-      if (!closed.ok) throw new Error(`health session cleanup HTTP ${closed.status}`);
+      try {
+        let closed;
+        try {
+          closed = await fetch(endpoint, {
+            method: "DELETE",
+            headers: {
+              Accept: "application/json, text/event-stream",
+              Authorization: `Bearer ${token}`,
+              Host: process.env.MCP_MONITOR_HOST?.trim() || parsed.host,
+              Origin: allowedOrigin,
+              "Mcp-Session-Id": sessionId,
+            },
+            signal: AbortSignal.timeout(5_000),
+          });
+        } catch (error) {
+          throw new Error("health session cleanup request failed", { cause: error });
+        }
+        try {
+          await discardBody(closed);
+        } catch (error) {
+          if (closed.ok) throw new Error("health session cleanup response could not be read", { cause: error });
+        }
+        if (!closed.ok) throw new Error(`health session cleanup HTTP ${closed.status}`);
+      } catch (cleanupError) {
+        if (!primaryError) throw cleanupError;
+        const primaryMessage = primaryError instanceof Error ? primaryError.message : "health check failed";
+        throw new AggregateError([primaryError, cleanupError], `${primaryMessage}. ${cleanupError.message}`);
+      }
     }
   }
 }
