@@ -87,42 +87,46 @@ export function suggestVaultPath(home, cwd) {
   return found ? { path: found, exists: true } : { path: candidates[0], exists: false };
 }
 
-export function detectDailyNotesPath(vaultPath, logger = () => {}) {
+function configuredDailyNotesPath(vaultPath, logger) {
+  const configPath = join(vaultPath, ".obsidian", "daily-notes.json");
+  const note = (reason) => logger(`Note: ${reason}. Choosing a subfolder instead.`);
+  let content;
   try {
-    const dailyNotesConfig = join(vaultPath, ".obsidian", "daily-notes.json");
-    if (existsSync(dailyNotesConfig)) {
-      try {
-        const data = JSON.parse(readFileSync(dailyNotesConfig, "utf8"));
-        if (!isPlainObject(data)) throw new Error("daily-notes.json is not a JSON object");
-        if (typeof data.folder !== "string" || data.folder.trim() === "") {
-          // A missing folder is indistinguishable from `folder: ""`, and Obsidian
-          // uses both for daily notes kept at the vault root, which this server
-          // cannot represent.
-          logger(
-            `Note: ${dailyNotesConfig} sets daily notes in the vault root, which this server cannot represent. `
-              + "Choosing a subfolder instead.",
-          );
-        } else {
-          try {
-            return validateDailyPath(data.folder, vaultPath);
-          } catch (err) {
-            logger(
-              `Note: ignoring the daily notes folder in ${dailyNotesConfig} because ${err.message}. `
-                + "Choosing a subfolder instead.",
-            );
-          }
-        }
-      } catch {
-        // Ignore unreadable or malformed daily-notes.json.
-        logger(
-          `Note: could not read ${dailyNotesConfig}; it is unreadable, malformed, or not a JSON object. `
-            + "Choosing a subfolder instead.",
-        );
-      }
-    }
-  } catch {
-    // Ignore an uninspectable .obsidian directory.
+    content = readFileSync(configPath, "utf8");
+  } catch (err) {
+    if (err.code !== "ENOENT") note(`could not read ${configPath} (${err.code})`);
+    return;
   }
+
+  let data;
+  try {
+    data = JSON.parse(content);
+  } catch {
+    note(`ignoring ${configPath} because it contains malformed JSON`);
+    return;
+  }
+
+  if (!isPlainObject(data)) {
+    note(`ignoring ${configPath} because it must contain a JSON object`);
+    return;
+  }
+
+  if (!Object.hasOwn(data, "folder") || (typeof data.folder === "string" && data.folder.trim() === "")) {
+    note(`the empty daily notes folder in ${configPath} means the vault root in Obsidian and requires an explicit "." here`);
+    return;
+  }
+
+  try {
+    if (typeof data.folder !== "string") throw new Error("folder must be a string");
+    return validateDailyPath(data.folder, vaultPath);
+  } catch (err) {
+    note(`ignoring the daily notes folder in ${configPath} because ${err.message}`);
+  }
+}
+
+export function detectDailyNotesPath(vaultPath, logger = () => {}) {
+  const configuredPath = configuredDailyNotesPath(vaultPath, logger);
+  if (configuredPath) return configuredPath;
 
   for (const candidate of ["Daily", "Journal", "Dailies", "Notes"]) {
     try {
