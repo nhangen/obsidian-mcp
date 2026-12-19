@@ -930,18 +930,20 @@ runpy.run_path(script, run_name='__main__')
             json.dumps(self.hook("UserPromptSubmit", turn_id="next", prompt="New work")),
         )
 
-        consumer = runpy.run_path(str(self.bundle / "bin/obsidian-mcp-capture-commit"))
         context = ["Implemented fixture change", "Verified production entry point"]
-        _, expected = consumer["capture_arguments"](
-            pending["metadata"], context, target_path=pending["capture_path"]
-        )
         prepared = self.prepare(path, commit, {"context": context})
         self.assertEqual(prepared.returncode, 0, prepared.stderr)
-        self.assertEqual(json.loads(prepared.stdout)["arguments"], expected)
+        arguments = json.loads(prepared.stdout)["arguments"]
+        self.assertEqual(arguments["target_path"], pending["capture_path"])
+        self.assertEqual(arguments["skip_if_hash"], pending["metadata"]["hash"])
+        self.assertEqual(
+            arguments["content"],
+            '- Branch: "native-fixture"\n- Implemented fixture change\n- Verified production entry point',
+        )
         replay = self.prepare(path, commit, {"context": context})
         self.assertEqual(replay.returncode, 0, replay.stderr)
         self.assertEqual(json.loads(replay.stdout), json.loads(prepared.stdout))
-        self.append_event(expected)
+        self.append_event(arguments)
         self.assertEqual(
             json.loads(path.read_bytes())["commits"][commit]["status"], "committed"
         )
@@ -950,6 +952,60 @@ runpy.run_path(script, run_name='__main__')
             json.dumps(self.hook("UserPromptSubmit", turn_id="next", prompt="New work")),
         )
         self.save(path, turn_id="next")
+
+    def test_prepare_settles_proven_commit_on_unborn_branch(self):
+        self.start()
+        path, state, commit = self.pending_commit()
+        self.save(path)
+        original_hash = state["commits"][commit]["metadata"]["hash"]
+        self.git("switch", "--orphan", "new-root")
+        self.assertEqual(self.git("cat-file", "-t", original_hash).stdout.strip(), "commit")
+        prepared = self.prepare(path, commit)
+        self.assertEqual(prepared.returncode, 0, prepared.stderr)
+        arguments = json.loads(prepared.stdout)["arguments"]
+        self.assertEqual(arguments["skip_if_hash"], original_hash)
+        self.append_event(arguments)
+        self.assertEqual(
+            json.loads(path.read_bytes())["commits"][commit]["status"], "committed"
+        )
+        self.assertIn(
+            "obsidian_keeper_save",
+            json.dumps(self.hook("UserPromptSubmit", turn_id="next", prompt="New work")),
+        )
+
+    def test_prepare_preserves_verified_source_commit_after_managed_rebind(self):
+        self.start()
+        _, state, commit = self.pending_commit()
+        self.move_to_sibling("session-1")
+        (rebound,) = self.state_paths()
+        prepared = self.prepare(rebound, commit)
+        self.assertEqual(prepared.returncode, 0, prepared.stderr)
+        arguments = json.loads(prepared.stdout)["arguments"]
+        self.assertEqual(
+            arguments["skip_if_hash"], state["commits"][commit]["metadata"]["hash"]
+        )
+        hook = self.hook
+        with mock.patch.object(
+            self, "hook", side_effect=lambda name, **kwargs: hook(
+                name, cwd=str(self.directory / "sibling"), **kwargs
+            )
+        ):
+            self.append_event(arguments)
+        self.assertEqual(
+            json.loads(rebound.read_bytes())["commits"][commit]["status"], "committed"
+        )
+
+    def test_prepare_rejects_malformed_retained_event_without_writing_state(self):
+        self.start()
+        path, state, commit = self.pending_commit()
+        state["commits"][commit]["event"] = None
+        before = json.dumps(state).encode()
+        path.write_bytes(before)
+        rejected = self.prepare(path, commit)
+        self.assertEqual(rejected.returncode, 64)
+        self.assertIn("COMMIT_EVENT_REJECTED", rejected.stderr)
+        self.assertNotIn("Traceback", rejected.stderr)
+        self.assertEqual(path.read_bytes(), before)
 
     def test_prepare_preserves_pending_commit_if_repository_identity_changes(self):
         self.git("remote", "add", "origin", "https://github.com/fixture/original")

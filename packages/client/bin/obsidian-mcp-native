@@ -5322,10 +5322,10 @@ def engine_hook(home, profile, event):
 def revalidate_retained_commit(pending, consumer, timeout):
     event = pending["event"]
     recorded = pending["metadata"]
-    consumer["validate_metadata"](recorded, event)
     current = consumer["run_producer"](
-        BUNDLE, dict(event, registration="agent"), sys.executable, timeout=timeout
+        BUNDLE, dict(event, registration="retained"), sys.executable, timeout=timeout
     )
+    consumer["validate_metadata"](recorded, event)
     # Branch and ticket describe the checkout when the commit was captured.
     if dict(current, branch=recorded["branch"], ticket=recorded["ticket"]) != recorded:
         raise consumer["CaptureError"]("EVENT_REJECTED")
@@ -5426,13 +5426,15 @@ def prepare_commit(home, profile, args):
             and attached_profile(profile)
         )
         if retained:
-            event = pending["event"]
+            event = pending.get("event")
             if (
-                event.get("repository") != profile["project"]
+                not isinstance(event, dict)
                 or "registration" in event
                 or digest(encode(event)) != args.commit
             ):
                 raise NativeError("COMMIT_EVENT_REJECTED; retained event does not match")
+            # A managed rebind retains the source checkout for existing evidence.
+            retained = event.get("repository") == profile["project"]
         result = prepare_pending(
             pending,
             payload,
