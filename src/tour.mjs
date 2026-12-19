@@ -1,8 +1,8 @@
 import { spawnSync } from "node:child_process";
-import { constants, existsSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { copyFile, lstat, mkdir, readdir, readFile, readlink, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { chmod, link, lstat, mkdir, mkdtemp, readdir, readFile, readlink, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import * as readline from "node:readline/promises";
 import { fileURLToPath } from "node:url";
 import { validateDailyPath } from "./stdio.mjs";
@@ -294,27 +294,58 @@ async function resolveWritableConfigPath(requestedPath) {
   throw Object.assign(new Error(`Too many levels of symbolic links: ${requestedPath}`), { code: "ELOOP" });
 }
 
-// Backups belong beside the link the user configured, not inside the dotfiles
-// repo the link points into, so an untracked copy of the config (which can hold
-// MCP `env` secrets) is never written into tracked history.
 async function resolveBackupDirectory(requestedPath, configPath) {
-  const linkDirectory = dirname(resolve(requestedPath));
-  if (configPath !== resolve(requestedPath) && linkDirectory !== dirname(configPath)) {
-    try {
-      const st = await stat(linkDirectory);
-      if (st.isDirectory()) {
-        return linkDirectory;
-      }
-    } catch {
-      // Fall through to the target directory.
+  let directory = dirname(requestedPath);
+  let path = requestedPath;
+  let linked = false;
+  while (true) {
+    if ((await lstat(path)).isSymbolicLink()) {
+      directory = dirname(path);
+      linked = true;
+    }
+    const parent = dirname(path);
+    if (parent === path) break;
+    path = parent;
+  }
+
+  const backupDirectory = await realpath(directory);
+  const backupStat = await stat(backupDirectory);
+  if (!backupStat.isDirectory()) {
+    throw new Error(`Backup path is not a directory: ${backupDirectory}`);
+  }
+  if (linked) {
+    const targetDirectory = dirname(configPath);
+    const targetStat = await stat(targetDirectory);
+    const fromTarget = relative(targetDirectory, backupDirectory);
+    const insideTarget = !isAbsolute(fromTarget) && fromTarget !== ".." && !fromTarget.startsWith(`..${sep}`);
+    if (insideTarget || (backupStat.dev === targetStat.dev && backupStat.ino === targetStat.ino)) {
+      throw new Error(`Cannot back up ${requestedPath} outside its linked target directory`);
     }
   }
-  return dirname(configPath);
+  return backupDirectory;
+}
+
+async function publishBackup(path, content) {
+  const stagingDirectory = await mkdtemp(join(dirname(path), ".obsidian-mcp-backup-"));
+  try {
+    const staged = join(stagingDirectory, basename(path));
+    await writeFile(staged, content, { mode: 0o600, flag: "wx" });
+    await link(staged, path);
+  } finally {
+    await rm(stagingDirectory, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+async function writeReplacementBackup(directory, configPath, content) {
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  const backupPath = join(directory, `${basename(configPath)}.replaced-${stamp}.bak`);
+  await publishBackup(backupPath, content);
+  return backupPath;
 }
 
 export async function upsertJsonMcpServerConfig(requestedPath, serverEntry, options = {}) {
   const configPath = await resolveWritableConfigPath(requestedPath);
-  const backupDirectory = await resolveBackupDirectory(requestedPath, configPath);
+  let backupDirectory;
   let config = {};
   let content;
   let originalMode = 0o600;
@@ -328,13 +359,13 @@ export async function upsertJsonMcpServerConfig(requestedPath, serverEntry, opti
     }
 
     try {
-      content = await readFile(configPath, "utf8");
+      content = await readFile(configPath);
     } catch (err) {
       throw new Error(`Failed to read configuration file: ${configPath}: ${err.message}`);
     }
 
     try {
-      config = JSON.parse(content);
+      config = JSON.parse(content.toString("utf8"));
     } catch (err) {
       throw new Error(`Configuration file contains invalid JSON: ${configPath}: ${err.message}`);
     }
@@ -343,11 +374,14 @@ export async function upsertJsonMcpServerConfig(requestedPath, serverEntry, opti
       throw new Error(`Configuration file must contain a JSON object: ${configPath}`);
     }
 
+    backupDirectory = await resolveBackupDirectory(requestedPath, configPath);
     const backupPath = join(backupDirectory, `${basename(configPath)}.bak`);
-    if (!existsSync(backupPath)) {
-      try {
-        await copyFile(configPath, backupPath);
-      } catch (err) {
+    try {
+      if (!existsSync(backupPath) || !(await lstat(backupPath)).isFile()) {
+        await publishBackup(backupPath, content);
+      }
+    } catch (err) {
+      if (err.code !== "EEXIST" || !(await lstat(backupPath)).isFile()) {
         throw new Error(`Failed to create backup at ${backupPath}: ${err.message}`);
       }
     }
@@ -373,12 +407,10 @@ export async function upsertJsonMcpServerConfig(requestedPath, serverEntry, opti
   // the user edited since then needs a copy of its own.
   let replacedBackupPath;
   if (existed) {
-    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-    replacedBackupPath = join(backupDirectory, `${basename(configPath)}.replaced-${stamp}.bak`);
     try {
-      await writeFile(replacedBackupPath, content, { encoding: "utf8", mode: originalMode, flag: "wx" });
+      replacedBackupPath = await writeReplacementBackup(backupDirectory, configPath, content);
     } catch (err) {
-      throw new Error(`Failed to back up the existing obsidian entry at ${replacedBackupPath}: ${err.message}`);
+      throw new Error(`Failed to back up the existing obsidian entry: ${err.message}`);
     }
   }
 
@@ -389,8 +421,9 @@ export async function upsertJsonMcpServerConfig(requestedPath, serverEntry, opti
   try {
     await writeFile(tmpFile, `${JSON.stringify(config, null, 2)}\n`, {
       encoding: "utf8",
-      mode: originalMode,
+      mode: 0o600,
     });
+    if (content !== undefined) await chmod(tmpFile, originalMode);
     await rename(tmpFile, configPath);
   } catch (err) {
     try {
@@ -439,13 +472,14 @@ export async function removeClaudeCodeViaCli({ spawn = spawnSync } = {}) {
 }
 
 // Throws unless the saved copy holds the entry that is about to be removed.
-async function backupBeforeReplace(configPath) {
-  if (!JSON.parse(await readFile(configPath, "utf8"))?.mcpServers?.obsidian) {
-    throw new Error(`${configPath} has no "obsidian" entry`);
+async function backupBeforeReplace(requestedPath) {
+  const configPath = await realpath(requestedPath);
+  const content = await readFile(configPath);
+  if (!JSON.parse(content.toString("utf8"))?.mcpServers?.obsidian) {
+    throw new Error(`${requestedPath} has no "obsidian" entry`);
   }
-  const backupPath = `${configPath}.replaced-${new Date().toISOString().replace(/[:.]/g, "-")}.bak`;
-  await copyFile(configPath, backupPath, constants.COPYFILE_EXCL);
-  return backupPath;
+  const directory = await resolveBackupDirectory(requestedPath, configPath);
+  return writeReplacementBackup(directory, configPath, content);
 }
 
 // Entries the tour does not manage can still decide whether a session can write.

@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { existsSync, lstatSync, realpathSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, readdir, readFile, readlink, rm, stat, symlink, writeFile } from "node:fs/promises";
-import { homedir, tmpdir } from "node:os";
+import fsPromises, { chmod, mkdir, mkdtemp, readdir, readFile, readlink, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+import { homedir, tmpdir as osTmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { PassThrough, Writable } from "node:stream";
 import { test } from "node:test";
@@ -21,6 +22,8 @@ import {
   runTour,
   upsertJsonMcpServerConfig,
 } from "../src/tour.mjs";
+
+const tmpdir = () => realpathSync(osTmpdir());
 
 test("findKnownVaults parses registry and sorts active vaults first", async (t) => {
   const rawFixture = await mkdtemp(join(tmpdir(), "mcp-tour-known-"));
@@ -791,7 +794,9 @@ test("runTour resolves a symlinked preselected vault to its real path", async (t
 test("upsertJsonMcpServerConfig writes through a symlinked config instead of replacing the link", async (t) => {
   const fixture = await mkdtemp(join(tmpdir(), "mcp-tour-symlink-"));
   t.after(() => rm(fixture, { recursive: true, force: true }));
-  const target = join(fixture, "dotfiles-claude.json");
+  const targetDir = join(fixture, "dotfiles");
+  await mkdir(targetDir);
+  const target = join(targetDir, "claude.json");
   const link = join(fixture, ".claude.json");
   await writeFile(target, JSON.stringify({ keep: true }), { mode: 0o600 });
   await symlink(target, link);
@@ -852,6 +857,138 @@ test("upsertJsonMcpServerConfig keeps the .bak beside the link for a nested dotf
 
   assert.deepEqual(JSON.parse(await readFile(`${fixture}/claude.json.bak`, "utf8")), original);
   assert.deepEqual(await readdir(join(fixture, "dotfiles", "home")), ["claude.json"]);
+});
+
+test("upsertJsonMcpServerConfig keeps both backups outside a linked ancestor", async (t) => {
+  const fixture = realpathSync(await mkdtemp(join(tmpdir(), "mcp-tour-backup-ancestor-")));
+  t.after(() => rm(fixture, { recursive: true, force: true }));
+  const repo = join(fixture, "dotfiles");
+  const targetDir = join(repo, "application");
+  await mkdir(targetDir, { recursive: true });
+  await symlink(repo, join(fixture, "config"), "dir");
+  const target = join(targetDir, "claude.json");
+  const requestedPath = join(fixture, "config", "application", "claude.json");
+  const content = JSON.stringify({ mcpServers: { obsidian: { command: "old" } } });
+  await writeFile(target, content, { mode: 0o644 });
+  await chmod(target, 0o644);
+
+  const previousUmask = process.umask(0o022);
+  let result;
+  try {
+    result = await upsertJsonMcpServerConfig(requestedPath, { command: "node" }, { overwrite: true });
+  } finally {
+    process.umask(previousUmask);
+  }
+
+  const originalBackup = join(fixture, "claude.json.bak");
+  assert.equal(await readFile(originalBackup, "utf8"), content);
+  assert.equal(dirname(result.replacedBackupPath), fixture);
+  assert.equal(await readFile(result.replacedBackupPath, "utf8"), content);
+  const modes = await Promise.all([originalBackup, result.replacedBackupPath, target].map(async (path) => (await stat(path)).mode & 0o777));
+  assert.deepEqual(modes, [0o600, 0o600, 0o644]);
+  assert.deepEqual(await readdir(targetDir), ["claude.json"]);
+  assert.deepEqual(await readdir(repo), ["application"]);
+  assert.equal(JSON.parse(await readFile(target, "utf8")).mcpServers.obsidian.command, "node");
+});
+
+for (const replacement of [false, true]) {
+  test(`upsertJsonMcpServerConfig retries after an interrupted ${replacement ? "replacement" : "original"} backup`, async (t) => {
+    const fixture = await mkdtemp(join(tmpdir(), "mcp-tour-backup-retry-"));
+    t.after(() => rm(fixture, { recursive: true, force: true }));
+    const repo = join(fixture, "dotfiles");
+    await mkdir(repo);
+    await symlink(repo, join(fixture, "config"), "dir");
+    const requestedPath = join(fixture, "config", "claude.json");
+    const target = join(repo, "claude.json");
+    const content = JSON.stringify({ mcpServers: { obsidian: { command: "old" } } });
+    await writeFile(target, content);
+    const originalBackupPath = join(fixture, "claude.json.bak");
+    if (replacement) await writeFile(originalBackupPath, "previous original", { mode: 0o600 });
+    const before = (await readdir(fixture)).sort();
+
+    const realWriteFile = fsPromises.writeFile;
+    const injectedWrite = t.mock.method(fsPromises, "writeFile", async (path, bytes, options) => {
+      const name = basename(path);
+      const abort = replacement ? name.startsWith("claude.json.replaced-") : name === "claude.json.bak";
+      if (!abort) return realWriteFile(path, bytes, options);
+      await realWriteFile(path, bytes.subarray(0, 1), options);
+      throw Object.assign(new Error("backup write interrupted"), { code: "ENOSPC" });
+    });
+    syncBuiltinESMExports();
+    const update = () => upsertJsonMcpServerConfig(requestedPath, { command: "node" }, { overwrite: true });
+    try {
+      await assert.rejects(update(), /backup write interrupted/);
+    } finally {
+      injectedWrite.mock.restore();
+      syncBuiltinESMExports();
+    }
+
+    assert.equal(await readFile(target, "utf8"), content);
+    assert.deepEqual((await readdir(fixture)).sort(), before);
+
+    const result = await update();
+    const retryBackup = replacement ? result.replacedBackupPath : originalBackupPath;
+    assert.equal(await readFile(retryBackup, "utf8"), content);
+    if (replacement) assert.equal(await readFile(originalBackupPath, "utf8"), "previous original");
+    assert.equal(JSON.parse(await readFile(target, "utf8")).mcpServers.obsidian.command, "node");
+  });
+}
+
+test("upsertJsonMcpServerConfig refuses a backup beside a link within its target directory", async (t) => {
+  const fixture = await mkdtemp(join(tmpdir(), "mcp-tour-backup-inside-target-"));
+  t.after(() => rm(fixture, { recursive: true, force: true }));
+  const target = join(fixture, "claude.json");
+  const linkDirectory = join(fixture, "config");
+  await mkdir(linkDirectory);
+  const link = join(linkDirectory, ".claude.json");
+  const content = JSON.stringify({ mcpServers: { obsidian: { command: "old" } } });
+  await writeFile(target, content);
+  await symlink(target, link);
+
+  await assert.rejects(upsertJsonMcpServerConfig(link, { command: "node" }, { overwrite: true }), /outside its linked target directory/);
+  assert.equal(await readFile(target, "utf8"), content);
+  assert.deepEqual(await readdir(linkDirectory), [".claude.json"]);
+});
+
+test("JSON and CLI replacement keep a linked config when its backup destination cannot be inspected", async (t) => {
+  const fixture = realpathSync(await mkdtemp(join(tmpdir(), "mcp-tour-backup-inspect-")));
+  t.after(() => rm(fixture, { recursive: true, force: true }));
+  const repo = join(fixture, "dotfiles");
+  await mkdir(repo);
+  const target = join(repo, "claude.json");
+  const link = join(fixture, ".claude.json");
+  const content = JSON.stringify({ mcpServers: { obsidian: { command: "old" } } });
+  await writeFile(target, content);
+  await symlink(target, link);
+  const realStat = fsPromises.stat;
+  const injectedStat = t.mock.method(fsPromises, "stat", async (path, ...args) => {
+    if (path === fixture) throw Object.assign(new Error("backup lookup denied"), { code: "EACCES" });
+    return realStat(path, ...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(upsertJsonMcpServerConfig(link, { command: "node" }, { overwrite: true }), /backup lookup denied/);
+    let removed = false;
+    const io = scriptedTour([["Daily notes directory", ""], ["save notes", ""], ["Select an option", "1"], ["Replace the existing", ""]]);
+    await assert.rejects(runTour({
+      input: io.input,
+      output: io.output,
+      initialVault: fixture,
+      knownVaults: [],
+      claudeCodeConfigPath: link,
+      detectClaudeCode: () => ({ found: true }),
+      configureClaudeCodeViaCli: async () => ({ success: false, method: "cli", error: "server obsidian already exists" }),
+      removeClaudeCodeViaCli: async () => { removed = true; return { success: true }; },
+    }), /1 of 1/);
+    assert.equal(removed, false);
+    assert.match(io.text(), /could not be backed up: backup lookup denied/);
+    assert.match(io.text(), /claude mcp remove obsidian -s user/);
+    assert.equal(await readFile(target, "utf8"), content);
+    assert.deepEqual(await readdir(repo), ["claude.json"]);
+  } finally {
+    injectedStat.mock.restore();
+    syncBuiltinESMExports();
+  }
 });
 
 test("upsertJsonMcpServerConfig writes through a dangling absolute symlink without replacing the link", async (t) => {
@@ -1077,11 +1214,15 @@ for (const [label, replies, writable] of [
 
 for (const [reply, replaced] of [["", true], ["n", false]]) {
   test(`runTour existing Claude Code entry, replace answer ${JSON.stringify(reply)}`, { timeout: 15_000 }, async (t) => {
-    const fixture = await mkdtemp(join(tmpdir(), "mcp-tour-cli-replace-"));
+    const fixture = realpathSync(await mkdtemp(join(tmpdir(), "mcp-tour-cli-replace-")));
     t.after(() => rm(fixture, { recursive: true, force: true }));
     const vaultPath = join(fixture, "Vault");
     await mkdir(vaultPath, { recursive: true });
-    const claudeCodeConfigPath = join(fixture, "claude.json");
+    const repo = join(fixture, "dotfiles");
+    await mkdir(repo);
+    const target = join(repo, "claude.json");
+    await symlink(repo, join(fixture, "config"), "dir");
+    const claudeCodeConfigPath = join(fixture, "config", "claude.json");
     const original = JSON.stringify({ mcpServers: { obsidian: { command: "old" } } });
     await writeFile(claudeCodeConfigPath, original);
     const calls = [];
@@ -1110,12 +1251,15 @@ for (const [reply, replaced] of [["", true], ["n", false]]) {
       assert.deepEqual(calls, [["add", { write: true }], ["remove"], ["add", { write: true }]]);
       assert.deepEqual(outcome.results, [{ host: "Claude Code", success: true, method: "cli" }]);
       const backup = io.text().match(/previous config is saved at (.+)/)[1].trim();
+      assert.equal(dirname(backup), fixture);
       assert.equal(await readFile(backup, "utf8"), original);
+      assert.equal((await stat(backup)).mode & 0o777, 0o600);
     } else {
       await assert.rejects(run, /1 of 1/);
       assert.deepEqual(calls, [["add", { write: true }]]);
       assert.match(io.text(), /claude mcp remove obsidian -s user/);
     }
+    assert.deepEqual(await readdir(repo), [basename(target)]);
   });
 }
 
