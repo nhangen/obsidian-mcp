@@ -337,6 +337,7 @@ class PackerHelperValidationTest(unittest.TestCase):
         manifest["bundledServer"] = {
             "sha256": "a" * 64,
             "sourceCommit": "f" * 40,
+            "sourceTreeDirty": False,
         }
         files["manifest.json"] = (json.dumps(manifest, indent=2) + "\n").encode()
         files["release.json"] = packer.release_metadata(files)
@@ -359,8 +360,18 @@ class PackerHelperValidationTest(unittest.TestCase):
             shutil.copytree(ROOT / "helpers", fixture / "helpers")
             for name in ("contract.json", "LICENSE"):
                 shutil.copy2(ROOT / name, fixture)
-            (fixture / "dist").mkdir()
-            (fixture / "dist/stdio.mjs").write_text("export {};\n", encoding="utf-8")
+            dist = fixture / "dist"
+            dist.mkdir()
+            stdio = b"export {};\n"
+            (dist / "stdio.mjs").write_bytes(stdio)
+            (dist / "stdio-build-provenance.json").write_text(
+                json.dumps({
+                    "sha256": hashlib.sha256(stdio).hexdigest(),
+                    "sourceCommit": "f" * 40,
+                    "sourceTreeDirty": False,
+                }),
+                encoding="utf-8",
+            )
 
             def pack(output):
                 return subprocess.run(
