@@ -213,12 +213,14 @@ def validate_helper_vendor(files: dict[str, bytes]) -> dict:
     symlinks (by refusal of non-regular-nlink-1 bytes), and mismatches."""
     if HELPER_PROVENANCE not in files:
         fail(f"bundle is missing {HELPER_PROVENANCE}")
-    provenance = json.loads(files[HELPER_PROVENANCE])
+    provenance = read_json_object(files[HELPER_PROVENANCE], HELPER_PROVENANCE)
     if provenance.get("formatVersion") != 1:
         fail("helper provenance formatVersion is missing")
     if provenance.get("helper") != "shell-capture-parser":
         fail("helper provenance names a different helper")
     module = provenance.get("module", {})
+    if not isinstance(module, dict):
+        fail(f"{HELPER_PROVENANCE} must carry a module object")
     if (
         module.get("name") != HELPER_MODULE
         or module.get("version") != HELPER_MODULE_VERSION
@@ -227,7 +229,10 @@ def validate_helper_vendor(files: dict[str, bytes]) -> dict:
             f"helper provenance does not pin {HELPER_MODULE} "
             f"{HELPER_MODULE_VERSION}"
         )
-    if provenance.get("toolchain", {}).get("goVersion") != HELPER_GO_VERSION:
+    toolchain = provenance.get("toolchain", {})
+    if not isinstance(toolchain, dict):
+        fail(f"{HELPER_PROVENANCE} must carry a toolchain object")
+    if toolchain.get("goVersion") != HELPER_GO_VERSION:
         fail(f"helper provenance does not pin {HELPER_GO_VERSION}")
     go_sum = regular_file_bytes(HELPER_SOURCE / "go.sum", "helper go.sum")
     if module.get("goSum") not in go_sum.decode().splitlines():
@@ -253,7 +258,10 @@ def validate_helper_vendor(files: dict[str, bytes]) -> dict:
                 f"helper source has changed since the pinned build: "
                 f"{relative}; rebuild the helper before packing"
             )
-    artifacts = provenance.get("build", {}).get("platforms")
+    build = provenance.get("build", {})
+    if not isinstance(build, dict):
+        fail(f"{HELPER_PROVENANCE} must carry a build object")
+    artifacts = build.get("platforms")
     if not isinstance(artifacts, list):
         fail("helper provenance does not list build platforms")
     listed = {}
@@ -295,9 +303,16 @@ def validate_helper_vendor(files: dict[str, bytes]) -> dict:
         ]
         if int.from_bytes(contents[offset : offset + width], "little") != cpu:
             fail(f"helper artifact has the wrong CPU type: {platform_path}")
+    license_items = provenance.get("licenses", [])
+    if (
+        not isinstance(license_items, list)
+        or not all(isinstance(item, dict) and isinstance(item.get("path"), str)
+                   for item in license_items)
+    ):
+        fail(f"{HELPER_PROVENANCE} must carry a licenses array of objects")
     licenses = {
-        f"{HELPER_VENDOR}/{item.get('path')}": item
-        for item in provenance.get("licenses", [])
+        f"{HELPER_VENDOR}/{item['path']}": item
+        for item in license_items
     }
     expected_licenses = {
         f"{HELPER_VENDOR}/LICENSE-go-runtime.txt",
@@ -323,12 +338,14 @@ def source_files(catalog_path: Path, contract_path: Path) -> dict[str, bytes]:
     for relative in FILES:
         path = SOURCE / relative
         files[relative] = regular_file_bytes(path, f"bundle source {relative}")
-    manifest = json.loads(files["manifest.json"])
+    manifest = read_json_object(files["manifest.json"], "manifest.json")
     verifier_path = SOURCE / "lib/verify-read-bridge.py"
     spec = importlib.util.spec_from_file_location("obsidian_read_bridge", verifier_path)
     verifier = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(verifier)
     bridge_pin = manifest.get("readBridge")
+    if not isinstance(bridge_pin, dict):
+        fail("manifest.json must carry a readBridge object")
     server = catalog.get("server")
     server_bridge = (
         server.get("readHttpBridge") if isinstance(server, dict) else None
@@ -376,8 +393,13 @@ def release_metadata(files: dict[str, bytes]) -> bytes:
         inventory, sort_keys=True, separators=(",", ":")
     ).encode()
     release_id = hashlib.sha256(inventory_bytes).hexdigest()
-    manifest = json.loads(files["manifest.json"])
+    manifest = read_json_object(files["manifest.json"], "manifest.json")
     capture = manifest.get("commitCapture", {})
+    if not isinstance(capture, dict):
+        fail("manifest.json must carry a commitCapture object")
+    read_bridge = manifest.get("readBridge")
+    if not isinstance(read_bridge, dict):
+        fail("manifest.json must carry a readBridge object")
     capture_defaults = {
         "automaticHistoricalBackfill": capture.get("automaticHistoricalBackfill"),
         "defaultActivated": capture.get("defaultActivated"),
@@ -392,7 +414,7 @@ def release_metadata(files: dict[str, bytes]) -> bytes:
         "pinnedServer": manifest["pinnedServer"],
         "bundledServer": manifest["bundledServer"],
         "readBridge": {
-            "provenanceSha256": manifest["readBridge"]["provenanceSha256"],
+            "provenanceSha256": read_bridge["provenanceSha256"],
         },
         "captureDefaults": capture_defaults,
     }

@@ -126,8 +126,12 @@ vault and write setting.
 - Codex and OpenCode: see their guides under
   [`integrations`](https://github.com/nhangen/obsidian-mcp/tree/master/integrations).
 
-The tour's backups (`.bak` and `.replaced-*.bak`) sit next to each config. Delete
-them when you no longer need them. These steps don't touch your vault.
+The tour saves backups (`.bak` and `.replaced-*.bak`) beside the config file,
+or beside the outermost symlink when the config path passes through one. If the
+tour cannot verify a backup location outside the linked target directory, it
+keeps the existing config. The tour creates backups with owner-only permissions
+because they can contain MCP `env` secrets. Delete them when you no longer need
+them. These steps don't touch your vault.
 
 ## HTTP server and portable client quickstart
 
@@ -594,6 +598,12 @@ writes require `idempotency_key`; local stdio calls retain keyless compatibility
 `daily_path`, and results report the vault-relative path actually written. MCP
 writes that use `daily_path` (daily appends without `target_path`, and `session_link_date`) fail with `CONFIG_INVALID` when it is absent or invalid; the
 adapter never silently substitutes `Daily/`.
+
+`daily_path` names a directory within the vault. Use `daily_path: "."` or
+`--daily-path .` for daily notes at the vault root. Obsidian's Daily notes
+plugin uses an empty or omitted folder to mean the vault root. The setup tour
+explains that setting and suggests a subfolder since this server requires an
+explicit path. Enter `.` in the tour to select the vault root.
 
 Both tools return `status`, `request_id`, `idempotency_key`, `path`,
 `affected_paths`, `warnings`, `recovery`, `error_code`, and `retryable`.
