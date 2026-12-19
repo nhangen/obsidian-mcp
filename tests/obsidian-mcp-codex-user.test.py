@@ -917,6 +917,52 @@ runpy.run_path(script, run_name='__main__')
         self.save(path)
         self.assertTrue(self.drain()["quiescent"])
 
+    def test_prepare_settles_proven_commit_after_head_moves(self):
+        self.git("commit", "--allow-empty", "-m", "initial")
+        self.git("branch", "other")
+        self.start()
+        path, state, commit = self.pending_commit()
+        self.save(path)
+        pending = state["commits"][commit]
+        self.git("switch", "other")
+        self.assertIn(
+            "PREVIOUS_CAPTURE_UNRESOLVED",
+            json.dumps(self.hook("UserPromptSubmit", turn_id="next", prompt="New work")),
+        )
+
+        consumer = runpy.run_path(str(self.bundle / "bin/obsidian-mcp-capture-commit"))
+        context = ["Implemented fixture change", "Verified production entry point"]
+        _, expected = consumer["capture_arguments"](
+            pending["metadata"], context, target_path=pending["capture_path"]
+        )
+        prepared = self.prepare(path, commit, {"context": context})
+        self.assertEqual(prepared.returncode, 0, prepared.stderr)
+        self.assertEqual(json.loads(prepared.stdout)["arguments"], expected)
+        replay = self.prepare(path, commit, {"context": context})
+        self.assertEqual(replay.returncode, 0, replay.stderr)
+        self.assertEqual(json.loads(replay.stdout), json.loads(prepared.stdout))
+        self.append_event(expected)
+        self.assertEqual(
+            json.loads(path.read_bytes())["commits"][commit]["status"], "committed"
+        )
+        self.assertIn(
+            "obsidian_keeper_save",
+            json.dumps(self.hook("UserPromptSubmit", turn_id="next", prompt="New work")),
+        )
+        self.save(path, turn_id="next")
+
+    def test_prepare_preserves_pending_commit_if_repository_identity_changes(self):
+        self.git("remote", "add", "origin", "https://github.com/fixture/original")
+        self.start()
+        path, _, commit = self.pending_commit()
+        self.git("commit", "--allow-empty", "-m", "later")
+        self.git("remote", "set-url", "origin", "https://github.com/fixture/different")
+        before = path.read_bytes()
+        rejected = self.prepare(path, commit)
+        self.assertEqual(rejected.returncode, 64)
+        self.assertIn("COMMIT_EVENT_REJECTED", rejected.stderr)
+        self.assertEqual(path.read_bytes(), before)
+
     def test_tampered_archived_capture_refuses_restore_and_fresh_enrollment(self):
         path = self.start()
         self.save(path)
