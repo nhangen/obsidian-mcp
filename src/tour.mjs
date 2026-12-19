@@ -508,7 +508,7 @@ export function otherEntryWarnings(configPath, write) {
 }
 
 export async function configureClaudeDesktop(vaultPath, dailyPath = "Daily/", configPath = getClaudeDesktopConfigPath(), options = {}) {
-  const launcher = resolveServerLauncher();
+  const launcher = options.launcher ?? resolveServerLauncher();
   const serverEntry = {
     command: launcher.command,
     args: serverArgs(launcher, vaultPath, dailyPath, options.write),
@@ -542,8 +542,11 @@ export function getClaudeCodeConfigPath() {
   return join(process.env.CLAUDE_CONFIG_DIR || homedir(), ".claude.json");
 }
 
-export async function configureClaudeCodeViaCli(vaultPath, dailyPath = "Daily/", { spawn = spawnSync, write = false } = {}) {
-  const launcher = resolveServerLauncher();
+export async function configureClaudeCodeViaCli(vaultPath, dailyPath = "Daily/", {
+  spawn = spawnSync,
+  write = false,
+  launcher = resolveServerLauncher(),
+} = {}) {
   const args = [
     "mcp",
     "add",
@@ -572,7 +575,7 @@ export async function configureClaudeCodeViaCli(vaultPath, dailyPath = "Daily/",
 }
 
 export async function configureClaudeCodeViaFile(vaultPath, dailyPath = "Daily/", configPath = getClaudeCodeConfigPath(), options = {}) {
-  const launcher = resolveServerLauncher();
+  const launcher = options.launcher ?? resolveServerLauncher();
   const serverEntry = {
     command: launcher.command,
     args: serverArgs(launcher, vaultPath, dailyPath, options.write),
@@ -755,12 +758,13 @@ export async function runTour(options = {}) {
 
     print();
     const results = [];
+    const launcher = resolveServerLauncher();
 
     if (hostChoice === 1 || hostChoice === 3) {
       let codeConfigured = false;
       if (hasClaudeCli && !options.forceFileConfig) {
         print("Configuring Claude Code via `claude mcp add`...");
-        const addViaCli = () => (options.configureClaudeCodeViaCli || configureClaudeCodeViaCli)(selectedVault, selectedDaily, { write });
+        const addViaCli = () => (options.configureClaudeCodeViaCli || configureClaudeCodeViaCli)(selectedVault, selectedDaily, { write, launcher });
         let cliRes = await addViaCli();
         if (!cliRes.success && /already exists/i.test(cliRes.error)) {
           const reply = (await ask('Replace the existing "obsidian" entry? [Y/n]: ')).trim().toLowerCase();
@@ -802,7 +806,7 @@ export async function runTour(options = {}) {
       if (!codeConfigured) {
         try {
           print(`Configuring Claude Code in ${claudeCodeConfigPath}...`);
-          const fileRes = await configureClaudeCodeViaFile(selectedVault, selectedDaily, claudeCodeConfigPath, { overwrite: true, write });
+          const fileRes = await configureClaudeCodeViaFile(selectedVault, selectedDaily, claudeCodeConfigPath, { overwrite: true, write, launcher });
           print(fileRes.updated ? `✓ Updated ${fileRes.configPath}` : `✓ Already configured in ${fileRes.configPath}`);
           if (fileRes.replacedBackupPath) print(`  Replaced an existing "obsidian" entry; the previous config is saved at ${fileRes.replacedBackupPath}`);
           results.push({ host: "Claude Code", success: true, method: "file" });
@@ -816,7 +820,7 @@ export async function runTour(options = {}) {
     if (hostChoice === 2 || hostChoice === 3) {
       try {
         print(`Configuring Claude Desktop in ${claudeDesktopConfigPath}...`);
-        const desktopRes = await configureClaudeDesktop(selectedVault, selectedDaily, claudeDesktopConfigPath, { overwrite: true, write });
+        const desktopRes = await configureClaudeDesktop(selectedVault, selectedDaily, claudeDesktopConfigPath, { overwrite: true, write, launcher });
         print(desktopRes.updated ? `✓ Updated ${desktopRes.configPath}` : `✓ Already configured in ${desktopRes.configPath}`);
         if (desktopRes.replacedBackupPath) print(`  Replaced an existing "obsidian" entry; the previous config is saved at ${desktopRes.replacedBackupPath}`);
         results.push({ host: "Claude Desktop", success: true });
@@ -834,10 +838,12 @@ export async function runTour(options = {}) {
       for (const warning of otherEntryWarnings(configPath, write)) print(`⚠️ ${warning}`);
     }
 
-    if (hostChoice === 4) {
-      const launcher = resolveServerLauncher();
+    if (hostChoice === 4 || results.some((result) => result.success)) {
       const warning = nodePinWarning(launcher.command);
       if (warning) print(warning);
+    }
+
+    if (hostChoice === 4) {
       print("Configuration snippet for Claude Desktop or Claude Code:");
       print(JSON.stringify({
         mcpServers: {

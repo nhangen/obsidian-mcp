@@ -1235,7 +1235,7 @@ for (const [reply, replaced] of [["", true], ["n", false]]) {
       claudeCodeConfigPath,
       detectClaudeCode: () => ({ found: true }),
       configureClaudeCodeViaCli: async (vault, daily, options) => {
-        calls.push(["add", options]);
+        calls.push(["add", options.write]);
         return calls.length === 1
           ? { success: false, method: "cli", error: "MCP server obsidian already exists in user config", spawnFailure: false }
           : { success: true, method: "cli" };
@@ -1248,7 +1248,7 @@ for (const [reply, replaced] of [["", true], ["n", false]]) {
 
     if (replaced) {
       const outcome = await run;
-      assert.deepEqual(calls, [["add", { write: true }], ["remove"], ["add", { write: true }]]);
+      assert.deepEqual(calls, [["add", true], ["remove"], ["add", true]]);
       assert.deepEqual(outcome.results, [{ host: "Claude Code", success: true, method: "cli" }]);
       const backup = io.text().match(/previous config is saved at (.+)/)[1].trim();
       assert.equal(dirname(backup), fixture);
@@ -1256,7 +1256,7 @@ for (const [reply, replaced] of [["", true], ["n", false]]) {
       assert.equal((await stat(backup)).mode & 0o777, 0o600);
     } else {
       await assert.rejects(run, /1 of 1/);
-      assert.deepEqual(calls, [["add", { write: true }]]);
+      assert.deepEqual(calls, [["add", true]]);
       assert.match(io.text(), /claude mcp remove obsidian -s user/);
     }
     assert.deepEqual(await readdir(repo), [basename(target)]);
@@ -1311,12 +1311,57 @@ for (const [reply, writable] of [["", true], ["n", false]]) {
     const text = io.text();
     const snippet = JSON.parse(text.slice(text.indexOf("{", text.indexOf("Configuration snippet")), text.indexOf("Verifying vault notes")));
     assert.equal(snippet.mcpServers.obsidian.args.at(-1), writable ? "--write" : "--read");
-    // The pin warning (when present) appears before "Configuration snippet", so it is
-    // outside the JSON slice; check that it does not break parsing or appear inside.
-    if (text.includes("Node version manager")) {
-      assert.ok(text.indexOf("Node version manager") < text.indexOf("Configuration snippet"));
-    }
   });
+}
+
+for (const [choice, cliAvailable] of [[1, true], [1, false], [2, false], [3, true], [4, false]]) {
+  for (const managed of [true, false]) {
+    test(`runTour choice ${choice} with CLI ${cliAvailable} reports pinned Node only when managed (${managed})`, async (t) => {
+      const fixture = realpathSync(await mkdtemp(join(tmpdir(), "mcp-tour-node-pin-")));
+      t.after(() => rm(fixture, { recursive: true, force: true }));
+      const originalExecPath = process.execPath;
+      t.after(() => { process.execPath = originalExecPath; });
+      const command = join(fixture, managed ? ".nvm/versions/node/v22.22.3/bin/node" : "bin/node");
+      process.execPath = command;
+      const claudeCodeConfigPath = join(fixture, "claude.json");
+      const claudeDesktopConfigPath = join(fixture, "desktop.json");
+      const io = scriptedTour([["Daily notes directory", ""], ["save notes", "n"], ["Select an option", String(choice)]]);
+      let cliCommand;
+
+      await runTour({
+        input: io.input,
+        output: io.output,
+        initialVault: fixture,
+        knownVaults: [],
+        claudeCodeConfigPath,
+        claudeDesktopConfigPath,
+        detectClaudeCode: () => ({ found: cliAvailable }),
+        configureClaudeCodeViaCli: (vault, daily, options) => configureClaudeCodeViaCli(vault, daily, {
+          ...options,
+          spawn: (_command, args) => {
+            cliCommand = args[6];
+            return { status: 0 };
+          },
+        }),
+      });
+
+      const output = io.text();
+      assert.equal((output.match(/Node version manager/g) ?? []).length, managed ? 1 : 0);
+      if (managed) assert.ok(output.includes(`server command is pinned to ${command}`));
+      if (cliAvailable) assert.equal(cliCommand, command);
+      if (choice === 1 && !cliAvailable) {
+        assert.equal(JSON.parse(await readFile(claudeCodeConfigPath, "utf8")).mcpServers.obsidian.command, command);
+      }
+      if (choice === 2 || choice === 3) {
+        assert.equal(JSON.parse(await readFile(claudeDesktopConfigPath, "utf8")).mcpServers.obsidian.command, command);
+      }
+      if (choice === 4) {
+        const snippetStart = output.indexOf("{", output.indexOf("Configuration snippet"));
+        const snippetEnd = output.indexOf("Verifying vault notes");
+        assert.equal(JSON.parse(output.slice(snippetStart, snippetEnd)).mcpServers.obsidian.command, command);
+      }
+    });
+  }
 }
 
 for (const [reply, writable] of [["", true], ["n", false]]) {
