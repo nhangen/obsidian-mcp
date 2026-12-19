@@ -139,6 +139,23 @@ def read_json_object(data: bytes, label: str) -> dict:
     return value
 
 
+def bundled_server_provenance(contents: bytes) -> dict:
+    path = ROOT / "dist/stdio-build-provenance.json"
+    label = "bundled server build provenance"
+    provenance = read_json_object(regular_file_bytes(path, label), label)
+    commit = provenance.get("sourceCommit")
+    if (
+        set(provenance) != {"sha256", "sourceCommit", "sourceTreeDirty"}
+        or not isinstance(commit, str)
+        or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", commit)
+        or not isinstance(provenance.get("sourceTreeDirty"), bool)
+    ):
+        fail(f"{label} is invalid")
+    if provenance.get("sha256") != hashlib.sha256(contents).hexdigest():
+        fail("bundled server does not match build provenance; run npm run build")
+    return provenance
+
+
 def server_reference(catalog: dict, contract_bytes: bytes) -> dict[str, str]:
     if not isinstance(catalog, dict):
         fail("catalog input must be a JSON object")
@@ -361,10 +378,11 @@ def source_files(catalog_path: Path, contract_path: Path) -> dict[str, bytes]:
             fail(f"bundle source changed during verification: {relative}")
     files.update(verified_vendor)
     manifest["pinnedServer"] = server_reference(catalog, contract_bytes)
-    files["manifest.json"] = (json.dumps(manifest, indent=2) + "\n").encode()
     files["contract.json"] = contract_bytes
     files["LICENSE"] = regular_file_bytes(ROOT / "LICENSE", "project license input")
     files["server/stdio.mjs"] = bundled_server_bytes(ROOT / "dist/stdio.mjs")
+    manifest["bundledServer"] = bundled_server_provenance(files["server/stdio.mjs"])
+    files["manifest.json"] = (json.dumps(manifest, indent=2) + "\n").encode()
     for relative in SERVER_HELPERS:
         files[f"server/helpers/{relative}"] = regular_file_bytes(
             ROOT / "helpers" / relative, f"server helper {relative}"
@@ -406,6 +424,7 @@ def release_metadata(files: dict[str, bytes]) -> bytes:
         "inventorySha256": release_id,
         "files": inventory,
         "pinnedServer": manifest["pinnedServer"],
+        "bundledServer": manifest["bundledServer"],
         "readBridge": {
             "provenanceSha256": read_bridge["provenanceSha256"],
         },

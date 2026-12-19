@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Usage: npm run release:client
-# Installs the server release pinned in the catalog, not whatever server is running.
+# Installs the portable client with its local stdio build and catalog server pin.
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/obsidian-mcp-client.XXXXXX")
