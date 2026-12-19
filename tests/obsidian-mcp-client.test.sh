@@ -1143,18 +1143,45 @@ def extract_stdio_args_from_command(tokens, default_host=None):
     return None
 
 
-def extract_fenced_stdio_snippets(markdown, source, default_host=None):
+def is_stdio_config_candidate(lang, block):
+    section = r"\[\s*mcp_servers\s*\." if lang == "toml" else r'"(?:mcpServers|mcp)"\s*:'
+    if not re.search(section, block):
+        return False
+    field_pattern = r'''(?:"(command|args)"\s*:|\b(command|args)\s*=)\s*(\[[^\]}]*|"[^"\n]*"|'[^'\n]*')'''
+    separator = r"(?m)^\s*\[" if lang == "toml" else r"}"
+    fields = {}
+    end = 0
+    for assignment in re.finditer(field_pattern, block):
+        if re.search(separator, block[end:assignment.start()]):
+            fields.clear()
+        name = assignment[1] or assignment[2]
+        fields[name] = re.findall(r'''["']([^"'\n]*)["']''', assignment[3])
+        command = fields.get("command")
+        if command and extract_stdio_args_from_command(command + fields.get("args", [])) is not None:
+            return True
+        end = assignment.end()
+    return False
+
+
+def extract_fenced_stdio_snippets(markdown, source, default_host=None, default_setup=""):
     snippets = []
+    default_blocks = set(extract_fenced_blocks_with_lang(default_setup))
     for lang, block in extract_fenced_blocks_with_lang(markdown):
+        in_default_setup = (lang, block) in default_blocks
         if lang in {"bash", "sh"}:
             joined = re.sub(r"\\\n\s*", " ", block)
             for line in joined.splitlines():
                 stripped = line.strip()
                 if not stripped or stripped.startswith("#"):
                     continue
+                lexer = shlex.shlex(stripped, posix=True)
+                lexer.whitespace_split = True
+                tokens = []
                 try:
-                    tokens = shlex.split(stripped, comments=True)
-                except ValueError:
+                    tokens.extend(lexer)
+                except ValueError as exc:
+                    if extract_stdio_args_from_command(tokens) is not None:
+                        raise AssertionError(f"malformed fenced-{lang} stdio snippet in {source}: {exc}") from None
                     continue
                 parsed = extract_stdio_args_from_command(tokens, default_host=default_host)
                 if parsed is not None:
@@ -1164,19 +1191,32 @@ def extract_fenced_stdio_snippets(markdown, source, default_host=None):
                         "kind": "fenced-bash",
                         "host": host,
                         "args": args,
+                        "expect_read_only": (
+                            in_default_setup
+                            and tokens[:3] in (["claude", "mcp", "add"], ["codex", "mcp", "add"])
+                            and tokens[tokens.index("--") - 1] == "obsidian"
+                        ),
                         "expect_tour": (tokens == ["obsidian-mcp"] or "--tour" in args),
                     })
         elif lang in {"json", "jsonc"}:
-            cleaned = re.sub(r"(?<!:)//.*$", "", block, flags=re.MULTILINE) if lang == "jsonc" else block
+            cleaned = block
+            if lang == "jsonc":
+                cleaned = re.sub(
+                    r'"(?:[^"\\]|\\.)*"|//[^\n]*|/\*[\s\S]*?\*/',
+                    lambda match: re.sub(r"[^\n]", " ", match[0]) if match[0].startswith("/") else match[0],
+                    block,
+                )
             try:
                 data = json.loads(cleaned)
-            except json.JSONDecodeError:
+            except json.JSONDecodeError as exc:
+                if is_stdio_config_candidate(lang, cleaned):
+                    raise AssertionError(f"malformed fenced-{lang} stdio snippet in {source}: {exc}") from None
                 continue
             if not isinstance(data, dict):
                 continue
             mcp_servers = data.get("mcpServers")
             if isinstance(mcp_servers, dict):
-                for srv in mcp_servers.values():
+                for name, srv in mcp_servers.items():
                     if isinstance(srv, dict) and isinstance(srv.get("command"), str) and isinstance(srv.get("args", []), list):
                         cmd = [srv["command"], *[str(a) for a in srv.get("args", [])]]
                         parsed = extract_stdio_args_from_command(cmd, default_host=default_host)
@@ -1187,11 +1227,12 @@ def extract_fenced_stdio_snippets(markdown, source, default_host=None):
                                 "kind": f"fenced-{lang}",
                                 "host": host,
                                 "args": args,
+                                "expect_read_only": in_default_setup and name == "obsidian",
                                 "expect_tour": False,
                             })
             mcp = data.get("mcp")
             if isinstance(mcp, dict):
-                for srv in mcp.values():
+                for name, srv in mcp.items():
                     if isinstance(srv, dict) and isinstance(srv.get("command"), list):
                         cmd = [str(a) for a in srv["command"]]
                         parsed = extract_stdio_args_from_command(cmd, default_host="opencode")
@@ -1202,16 +1243,19 @@ def extract_fenced_stdio_snippets(markdown, source, default_host=None):
                                 "kind": f"fenced-{lang}",
                                 "host": host or "opencode",
                                 "args": args,
+                                "expect_read_only": in_default_setup and name == "obsidian",
                                 "expect_tour": False,
                             })
         elif lang == "toml":
             try:
                 data = tomllib.loads(block)
-            except tomllib.TOMLDecodeError:
+            except tomllib.TOMLDecodeError as exc:
+                if is_stdio_config_candidate(lang, block):
+                    raise AssertionError(f"malformed fenced-{lang} stdio snippet in {source}: {exc}") from None
                 continue
             mcp_servers = data.get("mcp_servers")
             if isinstance(mcp_servers, dict):
-                for srv in mcp_servers.values():
+                for name, srv in mcp_servers.items():
                     if isinstance(srv, dict) and isinstance(srv.get("command"), str) and isinstance(srv.get("args", []), list):
                         cmd = [srv["command"], *[str(a) for a in srv.get("args", [])]]
                         parsed = extract_stdio_args_from_command(cmd, default_host="codex")
@@ -1222,6 +1266,7 @@ def extract_fenced_stdio_snippets(markdown, source, default_host=None):
                                 "kind": "fenced-toml",
                                 "host": host or "codex",
                                 "args": args,
+                                "expect_read_only": in_default_setup and name == "obsidian",
                                 "expect_tour": False,
                             })
     return snippets
@@ -1334,21 +1379,27 @@ opencode_stdio_section = extract_section(opencode_readme, r"^(###)\s+Local stdio
 opencode_auth_section = extract_section(opencode_readme, r"^(##)\s+Scoped Host Authorization\b")
 
 snippets = []
-snippets.extend(extract_fenced_stdio_snippets(root_readme, "README.md"))
+snippets.extend(extract_fenced_stdio_snippets(root_readme, "README.md", default_setup=install_npm_pre_update))
 snippets.extend(extract_inline_stdio_snippets(install_npm_pre_update, "README.md", allow_flag_only=True))
 snippets.extend(extract_inline_stdio_snippets(build_cfg_section, "README.md", allow_flag_only=False))
 
-claude_fenced = extract_fenced_stdio_snippets(claude_readme, "integrations/claude/README.md", default_host="claude")
+claude_fenced = extract_fenced_stdio_snippets(
+    claude_readme, "integrations/claude/README.md", default_host="claude", default_setup=claude_stdio_section,
+)
 claude_inline = extract_inline_stdio_snippets(claude_stdio_section, "integrations/claude/README.md", host="claude", allow_flag_only=True)
 snippets.extend(claude_fenced)
 snippets.extend(claude_inline)
 
-codex_fenced = extract_fenced_stdio_snippets(codex_readme, "integrations/codex/README.md", default_host="codex")
+codex_fenced = extract_fenced_stdio_snippets(
+    codex_readme, "integrations/codex/README.md", default_host="codex", default_setup=codex_stdio_section,
+)
 codex_inline = extract_inline_stdio_snippets(codex_stdio_section, "integrations/codex/README.md", host="codex", allow_flag_only=True)
 snippets.extend(codex_fenced)
 snippets.extend(codex_inline)
 
-opencode_fenced = extract_fenced_stdio_snippets(opencode_readme, "integrations/opencode/README.md", default_host="opencode")
+opencode_fenced = extract_fenced_stdio_snippets(
+    opencode_readme, "integrations/opencode/README.md", default_host="opencode", default_setup=opencode_stdio_section,
+)
 opencode_inline = (
     extract_inline_stdio_snippets(opencode_stdio_section, "integrations/opencode/README.md", host="opencode", allow_flag_only=True)
     + extract_inline_stdio_snippets(opencode_auth_section, "integrations/opencode/README.md", host="opencode", allow_flag_only=True)
@@ -1392,6 +1443,8 @@ with tempfile.TemporaryDirectory() as td:
         args = case["args"]
         assert res["ok"], f"stdio doc snippet failed in {snippet['source']} ({snippet['kind']}): {args!r} -> {res.get('error')}"
         cli = res["cli"]
+        if snippet.get("expect_read_only"):
+            assert cli["read"] and not cli["write"], f"expected read-only default stdio snippet in {snippet['source']} ({snippet['kind']}): {args!r}"
         expect_help = ("--help" in args or "-h" in args)
         assert cli["help"] is expect_help, f"help mismatch for {args!r}: {cli}"
         if expect_help:
