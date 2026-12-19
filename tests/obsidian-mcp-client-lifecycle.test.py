@@ -1117,6 +1117,138 @@ class ClientLifecycleTest(unittest.TestCase):
         self.assertIn("Permission denied", result.stderr)
         self.assertIn(str(parent), result.stderr)
 
+    def test_unsearchable_releases_directory_fails_dry_run_and_live_install(
+        self,
+    ) -> None:
+        if os.geteuid() == 0:
+            raise unittest.SkipTest("root ignores directory permissions")
+        self.prefix.mkdir(parents=True, mode=0o700)
+        releases = self.prefix / "releases"
+        releases.mkdir(mode=0o755)
+        digest_b = sha256(self.bundle_b / "release.json")
+        releases.chmod(0o000)
+        try:
+            for mode in (("--dry-run",), ()):
+                with self.subTest(mode=mode):
+                    result = self.run_installer(
+                        self.bundle_b,
+                        "--bundle",
+                        str(self.bundle_b),
+                        *mode,
+                        expected=digest_b,
+                        check=False,
+                    )
+                    self.assertEqual(result.returncode, 64, result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
+                    self.assertTrue(result.stderr.startswith("obsidian-mcp-client: "))
+                    self.assertIn("Permission denied", result.stderr)
+                    self.assertIn(str(releases), result.stderr)
+        finally:
+            releases.chmod(0o755)
+
+    def test_unsearchable_releases_directory_with_current_slot_fails_dry_run_and_live_install(
+        self,
+    ) -> None:
+        if os.geteuid() == 0:
+            raise unittest.SkipTest("root ignores directory permissions")
+        self.install(self.bundle_a)
+        releases = self.prefix / "releases"
+        digest_b = sha256(self.bundle_b / "release.json")
+        releases.chmod(0o000)
+        try:
+            for mode in (("--dry-run",), ()):
+                with self.subTest(mode=mode):
+                    result = self.run_installer(
+                        self.bundle_b,
+                        "--bundle",
+                        str(self.bundle_b),
+                        *mode,
+                        expected=digest_b,
+                        check=False,
+                    )
+                    self.assertEqual(result.returncode, 64, result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
+                    self.assertTrue(result.stderr.startswith("obsidian-mcp-client: "))
+                    self.assertIn("Permission denied", result.stderr)
+                    self.assertIn(str(releases), result.stderr)
+        finally:
+            releases.chmod(0o755)
+
+    def test_dry_run_reports_managed_parent_inspection_errors(self) -> None:
+        self.prefix.mkdir(parents=True, mode=0o700)
+        bootstrap = """
+import errno, os, runpy, sys
+
+script, prefix, target, *arguments = sys.argv[1:]
+journal = os.path.join(prefix, ".transition.json")
+original = os.lstat
+inspecting_dry_run = False
+
+def lstat(path, *args, **kwargs):
+    global inspecting_dry_run
+    name = os.fspath(path)
+    if name == journal:
+        inspecting_dry_run = True
+    if inspecting_dry_run and name == target:
+        inspecting_dry_run = False
+        raise PermissionError(errno.EACCES, "injected inspection error", name)
+    return original(path, *args, **kwargs)
+
+os.lstat = lstat
+sys.argv = [script, "--prefix", prefix, "--dry-run", *arguments]
+runpy.run_path(script, run_name="__main__")
+"""
+        for target in (self.prefix, self.prefix / "releases"):
+            with self.subTest(target=target.name):
+                result = subprocess.run(
+                    [
+                        sys.executable,
+                        "-c",
+                        bootstrap,
+                        str(self.installer(self.bundle_a)),
+                        str(self.prefix),
+                        str(target),
+                        "--bundle",
+                        str(self.bundle_a),
+                        "--release-sha256",
+                        sha256(self.bundle_a / "release.json"),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    env={**os.environ, "HOME": str(self.home)},
+                )
+                self.assertEqual(result.returncode, 64, result.stderr)
+                self.assertEqual(
+                    result.stderr,
+                    f"obsidian-mcp-client: injected inspection error: {target}\n",
+                )
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(list(self.prefix.iterdir()), [])
+
+    def test_unsearchable_prefix_parent_fails_dry_run(self) -> None:
+        if os.geteuid() == 0:
+            raise unittest.SkipTest("root ignores directory permissions")
+        parent = self.home / "unsearchable"
+        parent.mkdir()
+        self.prefix = parent / "client"
+        parent.chmod(0o000)
+        try:
+            result = self.run_installer(
+                self.bundle_a,
+                "--bundle",
+                str(self.bundle_a),
+                "--dry-run",
+                expected=sha256(self.bundle_a / "release.json"),
+                check=False,
+            )
+        finally:
+            parent.chmod(0o755)
+        self.assertEqual(result.returncode, 64, result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertTrue(result.stderr.startswith("obsidian-mcp-client: "))
+        self.assertIn("Permission denied", result.stderr)
+        self.assertIn(str(parent), result.stderr)
+
     def test_release_capture_defaults_must_be_literal_false(self) -> None:
         for name, value in (("zero", 0), ("null", None), ("omitted", "omitted")):
             with self.subTest(name=name):
