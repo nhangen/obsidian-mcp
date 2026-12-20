@@ -118,12 +118,10 @@ test("countVaultNotes recursively counts markdown notes and ignores metadata dir
   await writeFile(join(vault, ".git", "HEAD"), "ref: refs/heads/master");
 
   const result = await countVaultNotes(vault, 10);
-  assert.equal(result.count, 3);
-  assert.equal(result.hasMore, false);
+  assert.deepEqual(result, { count: 3, hasMore: false, skippedFolders: 0 });
 
   const capped = await countVaultNotes(vault, 2);
-  assert.equal(capped.count, 2);
-  assert.equal(capped.hasMore, true);
+  assert.deepEqual(capped, { count: 2, hasMore: true, skippedFolders: 0 });
 });
 
 test("countVaultNotes throws when vault directory cannot be read", async () => {
@@ -304,7 +302,8 @@ test("runTour completes interactive walkthrough with isolated config overrides",
 
   assert.match(outputText, /Obsidian MCP Server Setup/);
   assert.match(outputText, /Found Obsidian vault\(s\) on this machine/);
-  assert.match(outputText, /Found 1 Markdown note\(s\) in vault/);
+  assert.match(outputText, /Found 1 Markdown note\(s\) in vault\./);
+  assert.doesNotMatch(outputText, /unreadable folder/);
   assert.match(outputText, /Setup complete!/);
 
   for (const configPath of [claudeCodeConfig, claudeDesktopConfig]) {
@@ -1588,3 +1587,192 @@ for (const { code, desktop, expected, found } of [
     assert.equal(existsSync(claudeCodeConfigPath), false);
   });
 }
+
+test("findKnownVaults logs skipped entries with path and reason", async (t) => {
+  const fixture = realpathSync(await mkdtemp(join(tmpdir(), "mcp-tour-skip-logs-")));
+  t.after(() => rm(fixture, { recursive: true, force: true }));
+
+  const validVault = join(fixture, "ValidVault");
+  const missingVault = join(fixture, "MissingVault");
+  const fileNotDir = join(fixture, "NotADir.txt");
+  const brokenLink = join(fixture, "BrokenLink");
+
+  await mkdir(validVault, { recursive: true });
+  await writeFile(fileNotDir, "not a directory", "utf8");
+  await symlink(join(fixture, "MissingTarget"), brokenLink);
+
+  const configPath = join(fixture, "obsidian.json");
+  await writeFile(
+    configPath,
+    JSON.stringify({
+      vaults: {
+        valid: { path: validVault, ts: 200, open: true },
+        missing: { path: missingVault, ts: 300, open: false },
+        file: { path: fileNotDir, ts: 400, open: false },
+        broken: { path: brokenLink, ts: 500, open: false },
+        malformed: { ts: 600 },
+      },
+    }),
+    "utf8",
+  );
+
+  const warnings = [];
+  const vaults = findKnownVaults(configPath, (msg) => warnings.push(msg));
+
+  assert.equal(vaults.length, 1);
+  assert.equal(vaults[0].path, validVault);
+  assert.equal(warnings.length, 3);
+
+  const missingWarning = warnings.find((w) => w.includes(missingVault));
+  assert.ok(missingWarning, `expected warning for ${missingVault}`);
+  assert.match(missingWarning, /ENOENT/i);
+
+  const fileWarning = warnings.find((w) => w.includes(fileNotDir));
+  assert.ok(fileWarning, `expected warning for ${fileNotDir}`);
+  assert.match(fileWarning, /not a directory/i);
+
+  const brokenWarning = warnings.find((w) => w.includes(brokenLink));
+  assert.ok(brokenWarning, `expected warning for ${brokenLink}`);
+  assert.match(brokenWarning, /ENOENT/i);
+});
+
+test("findKnownVaults logs EACCES for inaccessible vault paths", async (t) => {
+  if (process.platform === "win32" || process.getuid?.() === 0) {
+    t.skip("POSIX non-root directory permissions required");
+    return;
+  }
+
+  const fixture = realpathSync(await mkdtemp(join(tmpdir(), "mcp-tour-vault-eacces-")));
+  const lockedParent = join(fixture, "locked");
+  const lockedVault = join(lockedParent, "Vault");
+  await mkdir(lockedVault, { recursive: true });
+  t.after(async () => {
+    await chmod(lockedParent, 0o700).catch(() => {});
+    await rm(fixture, { recursive: true, force: true });
+  });
+
+  await chmod(lockedParent, 0o000);
+  const configPath = join(fixture, "obsidian.json");
+  await writeFile(configPath, JSON.stringify({ vaults: { locked: { path: lockedVault, ts: 100 } } }), "utf8");
+
+  const warnings = [];
+  const vaults = findKnownVaults(configPath, (msg) => warnings.push(msg));
+
+  assert.deepEqual(vaults, []);
+  assert.equal(warnings.length, 1);
+  assert.ok(warnings[0].includes(lockedVault));
+  assert.match(warnings[0], /EACCES/i);
+});
+
+test("runTour prints warnings when registry vaults are skipped during discovery", { timeout: 15_000 }, async (t) => {
+  const fixture = realpathSync(await mkdtemp(join(tmpdir(), "mcp-tour-discovery-warn-")));
+  t.after(() => rm(fixture, { recursive: true, force: true }));
+
+  const validVault = join(fixture, "ValidVault");
+  const missingVault = join(fixture, "MissingVault");
+  await mkdir(validVault, { recursive: true });
+
+  const obsidianConfigPath = join(fixture, "obsidian.json");
+  await writeFile(
+    obsidianConfigPath,
+    JSON.stringify({
+      vaults: {
+        valid: { path: validVault, ts: 100, open: true },
+        missing: { path: missingVault, ts: 200, open: false },
+      },
+    }),
+    "utf8",
+  );
+
+  const io = scriptedTour([["Select a vault", ""], ["Daily notes directory", ""], ["save notes", ""], ["Select an option", "4"]]);
+  const outcome = await runTour({
+    input: io.input,
+    output: io.output,
+    obsidianConfigPath,
+    detectClaudeCode: () => false,
+  });
+
+  assert.equal(outcome.vault, validVault);
+  assert.ok(io.text().includes(missingVault));
+  assert.match(io.text(), /ENOENT/);
+});
+
+test("countVaultNotes counts unreadable subdirectories in skippedFolders", async (t) => {
+  if (process.platform === "win32" || process.getuid?.() === 0) {
+    t.skip("POSIX non-root directory permissions required");
+    return;
+  }
+
+  const vault = realpathSync(await mkdtemp(join(tmpdir(), "mcp-tour-skipped-folders-")));
+  const locked1 = join(vault, "Locked1");
+  const locked2 = join(vault, "Nested", "Locked2");
+  await mkdir(locked1, { recursive: true });
+  await mkdir(locked2, { recursive: true });
+  t.after(async () => {
+    await chmod(locked1, 0o700).catch(() => {});
+    await chmod(locked2, 0o700).catch(() => {});
+    await rm(vault, { recursive: true, force: true });
+  });
+
+  await writeFile(join(vault, "visible.md"), "# Visible\n");
+  await writeFile(join(vault, "Nested", "readable.md"), "# Readable\n");
+  await writeFile(join(locked1, "hidden1.md"), "# Hidden 1\n");
+  await writeFile(join(locked2, "hidden2.md"), "# Hidden 2\n");
+
+  await chmod(locked1, 0o000);
+  await chmod(locked2, 0o000);
+
+  const result = await countVaultNotes(vault);
+  assert.deepEqual(result, { count: 2, hasMore: false, skippedFolders: 2 });
+});
+
+test("runTour reports skipped unreadable folders when count is zero and when count is positive", { timeout: 15_000 }, async (t) => {
+  if (process.platform === "win32" || process.getuid?.() === 0) {
+    t.skip("POSIX non-root directory permissions required");
+    return;
+  }
+
+  const fixture = realpathSync(await mkdtemp(join(tmpdir(), "mcp-tour-skipped-output-")));
+  const zeroVault = join(fixture, "ZeroVault");
+  const zeroLocked = join(zeroVault, "Locked");
+  const posVault = join(fixture, "PosVault");
+  const posLocked1 = join(posVault, "Locked1");
+  const posLocked2 = join(posVault, "Locked2");
+
+  await mkdir(zeroLocked, { recursive: true });
+  await mkdir(posLocked1, { recursive: true });
+  await mkdir(posLocked2, { recursive: true });
+  t.after(async () => {
+    await chmod(zeroLocked, 0o700).catch(() => {});
+    await chmod(posLocked1, 0o700).catch(() => {});
+    await chmod(posLocked2, 0o700).catch(() => {});
+    await rm(fixture, { recursive: true, force: true });
+  });
+
+  await writeFile(join(zeroLocked, "hidden.md"), "# Hidden\n");
+  await chmod(zeroLocked, 0o000);
+
+  const zeroIo = scriptedTour([["Select a vault", ""], ["Daily notes directory", ""], ["save notes", ""], ["Select an option", "4"]]);
+  await runTour({
+    input: zeroIo.input,
+    output: zeroIo.output,
+    knownVaults: [{ id: "1", path: zeroVault, open: true, ts: 0 }],
+    detectClaudeCode: () => false,
+  });
+  assert.match(zeroIo.text(), /Warning: No Markdown \(\.md\) notes found in .* \(skipped 1 unreadable folder\)\./);
+
+  await writeFile(join(posVault, "note.md"), "# Visible\n");
+  await writeFile(join(posLocked1, "h1.md"), "# H1\n");
+  await writeFile(join(posLocked2, "h2.md"), "# H2\n");
+  await chmod(posLocked1, 0o000);
+  await chmod(posLocked2, 0o000);
+
+  const posIo = scriptedTour([["Select a vault", ""], ["Daily notes directory", ""], ["save notes", ""], ["Select an option", "4"]]);
+  await runTour({
+    input: posIo.input,
+    output: posIo.output,
+    knownVaults: [{ id: "1", path: posVault, open: true, ts: 0 }],
+    detectClaudeCode: () => false,
+  });
+  assert.match(posIo.text(), /Found 1 Markdown note\(s\) in vault \(skipped 2 unreadable folders\)\./);
+});

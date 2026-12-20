@@ -42,19 +42,20 @@ export function findKnownVaults(configPath = getObsidianConfigPath(), logger = (
     if (!data || typeof data.vaults !== "object" || data.vaults === null) return [];
     const vaults = [];
     for (const [id, entry] of Object.entries(data.vaults)) {
-      if (entry && typeof entry.path === "string" && existsSync(entry.path)) {
-        try {
-          if (statSync(entry.path).isDirectory()) {
-            vaults.push({
-              id,
-              path: realpathSync(entry.path),
-              open: Boolean(entry.open),
-              ts: typeof entry.ts === "number" ? entry.ts : 0,
-            });
-          }
-        } catch {
-          // Skip inaccessible or broken vault entries.
+      if (!entry || typeof entry.path !== "string") continue;
+      try {
+        if (!statSync(entry.path).isDirectory()) {
+          logger(`Warning: skipping Obsidian vault at ${entry.path}: not a directory`);
+          continue;
         }
+        vaults.push({
+          id,
+          path: realpathSync(entry.path),
+          open: Boolean(entry.open),
+          ts: typeof entry.ts === "number" ? entry.ts : 0,
+        });
+      } catch (err) {
+        logger(`Warning: skipping Obsidian vault at ${entry.path}: ${err.message}`);
       }
     }
     vaults.sort((a, b) => {
@@ -144,6 +145,7 @@ export function detectDailyNotesPath(vaultPath, logger = () => {}) {
 export async function countVaultNotes(vaultPath, maxCount = 500) {
   let count = 0;
   let hasMore = false;
+  let skippedFolders = 0;
   const ignored = new Set([".obsidian", ".git", "node_modules", ".trash"]);
 
   let rootEntries;
@@ -165,13 +167,15 @@ export async function countVaultNotes(vaultPath, maxCount = 500) {
       }
       if (entry.isDirectory()) {
         if (!ignored.has(entry.name)) {
+          const subDir = join(dir, entry.name);
           let subEntries;
           try {
-            subEntries = await readdir(join(dir, entry.name), { withFileTypes: true });
-            await scan(join(dir, entry.name), subEntries);
+            subEntries = await readdir(subDir, { withFileTypes: true });
           } catch {
-            // Skip unreadable subdirectories when counting notes.
+            skippedFolders++;
+            continue;
           }
+          await scan(subDir, subEntries);
         }
       } else if (entry.isFile() && entry.name.endsWith(".md")) {
         count++;
@@ -180,7 +184,7 @@ export async function countVaultNotes(vaultPath, maxCount = 500) {
   }
 
   await scan(vaultPath, rootEntries);
-  return { count, hasMore };
+  return { count, hasMore, skippedFolders };
 }
 
 export function resolveServerLauncher(currentFile = fileURLToPath(import.meta.url)) {
@@ -858,11 +862,14 @@ export async function runTour(options = {}) {
     print();
     print("Verifying vault notes...");
     try {
-      const { count, hasMore } = await countVaultNotes(selectedVault);
+      const { count, hasMore, skippedFolders } = await countVaultNotes(selectedVault);
+      const skippedNote = skippedFolders > 0
+        ? ` (skipped ${skippedFolders} unreadable folder${skippedFolders === 1 ? "" : "s"})`
+        : "";
       if (count === 0) {
-        print(`⚠️ Warning: No Markdown (.md) notes found in ${selectedVault}.`);
+        print(`⚠️ Warning: No Markdown (.md) notes found in ${selectedVault}${skippedNote}.`);
       } else {
-        print(`✓ Found ${count}${hasMore ? "+" : ""} Markdown note(s) in vault.`);
+        print(`✓ Found ${count}${hasMore ? "+" : ""} Markdown note(s) in vault${skippedNote}.`);
       }
     } catch (err) {
       print(`⚠️ Vault verification warning: ${err.message}`);
