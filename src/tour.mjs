@@ -1,8 +1,8 @@
 import { spawnSync } from "node:child_process";
-import { constants, existsSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { copyFile, lstat, mkdir, readdir, readFile, readlink, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { chmod, link, lstat, mkdir, mkdtemp, readdir, readFile, readlink, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import * as readline from "node:readline/promises";
 import { fileURLToPath } from "node:url";
 import { validateDailyPath } from "./stdio.mjs";
@@ -77,6 +77,10 @@ function isDirectory(path) {
   }
 }
 
+function isPlainObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
 export function suggestVaultPath(home, cwd) {
   if (isDirectory(join(cwd, ".obsidian"))) return { path: resolve(cwd), exists: true };
   const candidates = [join(home, "Documents", "Obsidian"), join(home, "Obsidian")];
@@ -84,22 +88,46 @@ export function suggestVaultPath(home, cwd) {
   return found ? { path: found, exists: true } : { path: candidates[0], exists: false };
 }
 
-export function detectDailyNotesPath(vaultPath) {
+function configuredDailyNotesPath(vaultPath, logger) {
+  const configPath = join(vaultPath, ".obsidian", "daily-notes.json");
+  const note = (reason) => logger(`Note: ${reason}. Choosing a subfolder instead.`);
+  let content;
   try {
-    const dailyNotesConfig = join(vaultPath, ".obsidian", "daily-notes.json");
-    if (existsSync(dailyNotesConfig)) {
-      const data = JSON.parse(readFileSync(dailyNotesConfig, "utf8"));
-      if (typeof data.folder === "string" && data.folder.trim() !== "") {
-        try {
-          return validateDailyPath(data.folder, vaultPath);
-        } catch {
-          // Ignore invalid configured daily-notes folder and fall back to defaults.
-        }
-      }
-    }
-  } catch {
-    // Ignore unreadable or malformed daily-notes.json.
+    content = readFileSync(configPath, "utf8");
+  } catch (err) {
+    if (err.code !== "ENOENT") note(`could not read ${configPath} (${err.code})`);
+    return;
   }
+
+  let data;
+  try {
+    data = JSON.parse(content);
+  } catch {
+    note(`ignoring ${configPath} because it contains malformed JSON`);
+    return;
+  }
+
+  if (!isPlainObject(data)) {
+    note(`ignoring ${configPath} because it must contain a JSON object`);
+    return;
+  }
+
+  if (!Object.hasOwn(data, "folder") || (typeof data.folder === "string" && data.folder.trim() === "")) {
+    note(`the empty daily notes folder in ${configPath} means the vault root in Obsidian and requires an explicit "." here`);
+    return;
+  }
+
+  try {
+    if (typeof data.folder !== "string") throw new Error("folder must be a string");
+    return validateDailyPath(data.folder, vaultPath);
+  } catch (err) {
+    note(`ignoring the daily notes folder in ${configPath} because ${err.message}`);
+  }
+}
+
+export function detectDailyNotesPath(vaultPath, logger = () => {}) {
+  const configuredPath = configuredDailyNotesPath(vaultPath, logger);
+  if (configuredPath) return configuredPath;
 
   for (const candidate of ["Daily", "Journal", "Dailies", "Notes"]) {
     try {
@@ -180,6 +208,38 @@ export function resolveServerLauncher(currentFile = fileURLToPath(import.meta.ur
   return npx;
 }
 
+// Version managers keep each Node install under a versioned directory
+// (`~/.nvm/versions/node/v22.22.3/bin/node`, `.../fnm/node-v22.22.3/...`,
+// `~/.volta/tools/image/node/22.22.3/...`), so a config that pins that path
+// breaks when the install is removed.
+const VERSIONED_NODE_MARKER = /^v\d+(\d*\.\d*\.\d*|\.\*)?$|^node-v\d/;
+const BARE_VERSION_MARKER = /^\d+\.\d+\.\d+$/;
+const VERSION_MANAGER_MARKER = /^\.nvm$|^\.volta$|^\.fnm$|^\.asdf$|^fnm$|^fnm_multishells$|^versions$|^image$/;
+
+// Version-managed installs differ in layout: nvm and fnm nest a `vX.Y.Z`
+// directory, Volta and asdf name the install directory after the bare version.
+function isVersionManagerNodePath(path) {
+  const segments = path.split(/[\\/]/).filter((segment) => segment !== "" && segment !== ".");
+  // A versioned directory alone is not enough (`/opt/v22.22.3/bin/node` is a
+  // normal install), so require a version-manager directory alongside it.
+  const managed = segments.some((segment) => VERSION_MANAGER_MARKER.test(segment));
+  return managed && segments.some(
+    (segment) => VERSIONED_NODE_MARKER.test(segment) || BARE_VERSION_MARKER.test(segment),
+  );
+}
+
+// Pinned configs name the running interpreter so a GUI client can start the
+// server without a PATH; warn only when that path is one a Node version manager
+// can remove out from under the config.
+export function nodePinWarning(command = process.execPath, platform = process.platform) {
+  if (command === "npx" || !isVersionManagerNodePath(command)) return "";
+  const tip = platform === "win32"
+    ? "Install Node from nodejs.org, or keep this Node version installed."
+    : "Install Node from nodejs.org (or keep `node` on PATH after the upgrade), or keep this Node version installed.";
+  return `Note: the server command is pinned to ${command}, which a Node version manager can remove when you upgrade `
+    + `Node. ${tip} Run this tour again afterwards to update the pinned path.`;
+}
+
 const MAX_SYMLINK_HOPS = 40;
 
 // resolve() and join() collapse ".." as text, but the OS applies it after
@@ -238,8 +298,58 @@ async function resolveWritableConfigPath(requestedPath) {
   throw Object.assign(new Error(`Too many levels of symbolic links: ${requestedPath}`), { code: "ELOOP" });
 }
 
+async function resolveBackupDirectory(requestedPath, configPath) {
+  let directory = dirname(requestedPath);
+  let path = requestedPath;
+  let linked = false;
+  while (true) {
+    if ((await lstat(path)).isSymbolicLink()) {
+      directory = dirname(path);
+      linked = true;
+    }
+    const parent = dirname(path);
+    if (parent === path) break;
+    path = parent;
+  }
+
+  const backupDirectory = await realpath(directory);
+  const backupStat = await stat(backupDirectory);
+  if (!backupStat.isDirectory()) {
+    throw new Error(`Backup path is not a directory: ${backupDirectory}`);
+  }
+  if (linked) {
+    const targetDirectory = dirname(configPath);
+    const targetStat = await stat(targetDirectory);
+    const fromTarget = relative(targetDirectory, backupDirectory);
+    const insideTarget = !isAbsolute(fromTarget) && fromTarget !== ".." && !fromTarget.startsWith(`..${sep}`);
+    if (insideTarget || (backupStat.dev === targetStat.dev && backupStat.ino === targetStat.ino)) {
+      throw new Error(`Cannot back up ${requestedPath} outside its linked target directory`);
+    }
+  }
+  return backupDirectory;
+}
+
+async function publishBackup(path, content) {
+  const stagingDirectory = await mkdtemp(join(dirname(path), ".obsidian-mcp-backup-"));
+  try {
+    const staged = join(stagingDirectory, basename(path));
+    await writeFile(staged, content, { mode: 0o600, flag: "wx" });
+    await link(staged, path);
+  } finally {
+    await rm(stagingDirectory, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+async function writeReplacementBackup(directory, configPath, content) {
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  const backupPath = join(directory, `${basename(configPath)}.replaced-${stamp}.bak`);
+  await publishBackup(backupPath, content);
+  return backupPath;
+}
+
 export async function upsertJsonMcpServerConfig(requestedPath, serverEntry, options = {}) {
   const configPath = await resolveWritableConfigPath(requestedPath);
+  let backupDirectory;
   let config = {};
   let content;
   let originalMode = 0o600;
@@ -253,13 +363,13 @@ export async function upsertJsonMcpServerConfig(requestedPath, serverEntry, opti
     }
 
     try {
-      content = await readFile(configPath, "utf8");
+      content = await readFile(configPath);
     } catch (err) {
       throw new Error(`Failed to read configuration file: ${configPath}: ${err.message}`);
     }
 
     try {
-      config = JSON.parse(content);
+      config = JSON.parse(content.toString("utf8"));
     } catch (err) {
       throw new Error(`Configuration file contains invalid JSON: ${configPath}: ${err.message}`);
     }
@@ -268,11 +378,14 @@ export async function upsertJsonMcpServerConfig(requestedPath, serverEntry, opti
       throw new Error(`Configuration file must contain a JSON object: ${configPath}`);
     }
 
-    const backupPath = `${configPath}.bak`;
-    if (!existsSync(backupPath)) {
-      try {
-        await copyFile(configPath, backupPath);
-      } catch (err) {
+    backupDirectory = await resolveBackupDirectory(requestedPath, configPath);
+    const backupPath = join(backupDirectory, `${basename(configPath)}.bak`);
+    try {
+      if (!existsSync(backupPath) || !(await lstat(backupPath)).isFile()) {
+        await publishBackup(backupPath, content);
+      }
+    } catch (err) {
+      if (err.code !== "EEXIST" || !(await lstat(backupPath)).isFile()) {
         throw new Error(`Failed to create backup at ${backupPath}: ${err.message}`);
       }
     }
@@ -298,12 +411,10 @@ export async function upsertJsonMcpServerConfig(requestedPath, serverEntry, opti
   // the user edited since then needs a copy of its own.
   let replacedBackupPath;
   if (existed) {
-    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-    replacedBackupPath = `${configPath}.replaced-${stamp}.bak`;
     try {
-      await writeFile(replacedBackupPath, content, { encoding: "utf8", mode: originalMode, flag: "wx" });
+      replacedBackupPath = await writeReplacementBackup(backupDirectory, configPath, content);
     } catch (err) {
-      throw new Error(`Failed to back up the existing obsidian entry at ${replacedBackupPath}: ${err.message}`);
+      throw new Error(`Failed to back up the existing obsidian entry: ${err.message}`);
     }
   }
 
@@ -314,8 +425,9 @@ export async function upsertJsonMcpServerConfig(requestedPath, serverEntry, opti
   try {
     await writeFile(tmpFile, `${JSON.stringify(config, null, 2)}\n`, {
       encoding: "utf8",
-      mode: originalMode,
+      mode: 0o600,
     });
+    if (content !== undefined) await chmod(tmpFile, originalMode);
     await rename(tmpFile, configPath);
   } catch (err) {
     try {
@@ -364,13 +476,14 @@ export async function removeClaudeCodeViaCli({ spawn = spawnSync } = {}) {
 }
 
 // Throws unless the saved copy holds the entry that is about to be removed.
-async function backupBeforeReplace(configPath) {
-  if (!JSON.parse(await readFile(configPath, "utf8"))?.mcpServers?.obsidian) {
-    throw new Error(`${configPath} has no "obsidian" entry`);
+async function backupBeforeReplace(requestedPath) {
+  const configPath = await realpath(requestedPath);
+  const content = await readFile(configPath);
+  if (!JSON.parse(content.toString("utf8"))?.mcpServers?.obsidian) {
+    throw new Error(`${requestedPath} has no "obsidian" entry`);
   }
-  const backupPath = `${configPath}.replaced-${new Date().toISOString().replace(/[:.]/g, "-")}.bak`;
-  await copyFile(configPath, backupPath, constants.COPYFILE_EXCL);
-  return backupPath;
+  const directory = await resolveBackupDirectory(requestedPath, configPath);
+  return writeReplacementBackup(directory, configPath, content);
 }
 
 // Entries the tour does not manage can still decide whether a session can write.
@@ -399,7 +512,7 @@ export function otherEntryWarnings(configPath, write) {
 }
 
 export async function configureClaudeDesktop(vaultPath, dailyPath = "Daily/", configPath = getClaudeDesktopConfigPath(), options = {}) {
-  const launcher = resolveServerLauncher();
+  const launcher = options.launcher ?? resolveServerLauncher();
   const serverEntry = {
     command: launcher.command,
     args: serverArgs(launcher, vaultPath, dailyPath, options.write),
@@ -411,16 +524,21 @@ export function detectClaudeCode({ platform = process.platform, spawn = spawnSyn
   // npm installs claude.cmd on Windows, which spawnSync can only reach through
   // cmd.exe, and cmd.exe re-splits unquoted paths such as C:\Program Files.
   // The file writer is the safe path there.
-  if (platform === "win32") return false;
+  if (platform === "win32") return { found: false, reason: "skipped (Windows uses file-based setup)" };
   try {
     const res = spawn("claude", ["--version"], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
       timeout: 2000,
     });
-    return res.status === 0;
-  } catch {
-    return false;
+    if (res.error?.code === "ETIMEDOUT") return { found: false, reason: "command timed out (2s limit)" };
+    if (res.error?.code === "ENOENT") return { found: false, reason: "command not found" };
+    if (res.error) return { found: false, reason: res.error.code ? `spawn failed (${res.error.code})` : "spawn failed" };
+    if (res.signal) return { found: false, reason: `command terminated by ${res.signal}` };
+    if (res.status === 0) return { found: true };
+    return { found: false, reason: `command exited with status ${res.status}` };
+  } catch (err) {
+    return { found: false, reason: `spawn failed: ${err.message}` };
   }
 }
 
@@ -428,8 +546,11 @@ export function getClaudeCodeConfigPath() {
   return join(process.env.CLAUDE_CONFIG_DIR || homedir(), ".claude.json");
 }
 
-export async function configureClaudeCodeViaCli(vaultPath, dailyPath = "Daily/", { spawn = spawnSync, write = false } = {}) {
-  const launcher = resolveServerLauncher();
+export async function configureClaudeCodeViaCli(vaultPath, dailyPath = "Daily/", {
+  spawn = spawnSync,
+  write = false,
+  launcher = resolveServerLauncher(),
+} = {}) {
   const args = [
     "mcp",
     "add",
@@ -458,7 +579,7 @@ export async function configureClaudeCodeViaCli(vaultPath, dailyPath = "Daily/",
 }
 
 export async function configureClaudeCodeViaFile(vaultPath, dailyPath = "Daily/", configPath = getClaudeCodeConfigPath(), options = {}) {
-  const launcher = resolveServerLauncher();
+  const launcher = options.launcher ?? resolveServerLauncher();
   const serverEntry = {
     command: launcher.command,
     args: serverArgs(launcher, vaultPath, dailyPath, options.write),
@@ -582,7 +703,7 @@ export async function runTour(options = {}) {
     let selectedDaily = "";
     const detectedDaily = options.initialDailyPath
       ? options.initialDailyPath
-      : detectDailyNotesPath(selectedVault);
+      : detectDailyNotesPath(selectedVault, print);
 
     while (!selectedDaily) {
       const dailyPrompt = (await ask(`Daily notes directory (default: ${detectedDaily || "Daily/"}): `)).trim();
@@ -614,14 +735,18 @@ export async function runTour(options = {}) {
     print("  [4] Skip automatic configuration (display snippet only)");
     print();
 
-    const hasClaudeCli = options.detectClaudeCode ? options.detectClaudeCode() : detectClaudeCode();
+    const cliDetection = options.detectClaudeCode ? options.detectClaudeCode() : detectClaudeCode();
+    const hasClaudeCli = cliDetection.found;
     const claudeCodeConfigPath = options.claudeCodeConfigPath || getClaudeCodeConfigPath();
     const claudeDesktopConfigPath = options.claudeDesktopConfigPath || getClaudeDesktopConfigPath();
-    // The desktop app creates its config directory the first time it runs.
-    const hasClaudeDesktop = existsSync(dirname(claudeDesktopConfigPath));
+    // The desktop app must have its config file present, not just the directory.
+    const hasClaudeDesktop = existsSync(claudeDesktopConfigPath);
     const detected = [hasClaudeCli && "Claude Code", hasClaudeDesktop && "Claude Desktop"].filter(Boolean);
     const defaultChoice = hasClaudeCli ? (hasClaudeDesktop ? 3 : 1) : (hasClaudeDesktop ? 2 : 4);
     print(detected.length > 0 ? `Found: ${detected.join(", ")}` : "Found no Claude app.");
+    if (!hasClaudeCli && cliDetection.reason) {
+      print(`Claude Code: ${cliDetection.reason}`);
+    }
     print();
 
     let hostChoice = 0;
@@ -637,12 +762,13 @@ export async function runTour(options = {}) {
 
     print();
     const results = [];
+    const launcher = resolveServerLauncher();
 
     if (hostChoice === 1 || hostChoice === 3) {
       let codeConfigured = false;
       if (hasClaudeCli && !options.forceFileConfig) {
         print("Configuring Claude Code via `claude mcp add`...");
-        const addViaCli = () => (options.configureClaudeCodeViaCli || configureClaudeCodeViaCli)(selectedVault, selectedDaily, { write });
+        const addViaCli = () => (options.configureClaudeCodeViaCli || configureClaudeCodeViaCli)(selectedVault, selectedDaily, { write, launcher });
         let cliRes = await addViaCli();
         if (!cliRes.success && /already exists/i.test(cliRes.error)) {
           const reply = (await ask('Replace the existing "obsidian" entry? [Y/n]: ')).trim().toLowerCase();
@@ -684,7 +810,7 @@ export async function runTour(options = {}) {
       if (!codeConfigured) {
         try {
           print(`Configuring Claude Code in ${claudeCodeConfigPath}...`);
-          const fileRes = await configureClaudeCodeViaFile(selectedVault, selectedDaily, claudeCodeConfigPath, { overwrite: true, write });
+          const fileRes = await configureClaudeCodeViaFile(selectedVault, selectedDaily, claudeCodeConfigPath, { overwrite: true, write, launcher });
           print(fileRes.updated ? `✓ Updated ${fileRes.configPath}` : `✓ Already configured in ${fileRes.configPath}`);
           if (fileRes.replacedBackupPath) print(`  Replaced an existing "obsidian" entry; the previous config is saved at ${fileRes.replacedBackupPath}`);
           results.push({ host: "Claude Code", success: true, method: "file" });
@@ -698,7 +824,7 @@ export async function runTour(options = {}) {
     if (hostChoice === 2 || hostChoice === 3) {
       try {
         print(`Configuring Claude Desktop in ${claudeDesktopConfigPath}...`);
-        const desktopRes = await configureClaudeDesktop(selectedVault, selectedDaily, claudeDesktopConfigPath, { overwrite: true, write });
+        const desktopRes = await configureClaudeDesktop(selectedVault, selectedDaily, claudeDesktopConfigPath, { overwrite: true, write, launcher });
         print(desktopRes.updated ? `✓ Updated ${desktopRes.configPath}` : `✓ Already configured in ${desktopRes.configPath}`);
         if (desktopRes.replacedBackupPath) print(`  Replaced an existing "obsidian" entry; the previous config is saved at ${desktopRes.replacedBackupPath}`);
         results.push({ host: "Claude Desktop", success: true });
@@ -716,8 +842,12 @@ export async function runTour(options = {}) {
       for (const warning of otherEntryWarnings(configPath, write)) print(`⚠️ ${warning}`);
     }
 
+    if (hostChoice === 4 || results.some((result) => result.success)) {
+      const warning = nodePinWarning(launcher.command);
+      if (warning) print(warning);
+    }
+
     if (hostChoice === 4) {
-      const launcher = resolveServerLauncher();
       print("Configuration snippet for Claude Desktop or Claude Code:");
       print(JSON.stringify({
         mcpServers: {
