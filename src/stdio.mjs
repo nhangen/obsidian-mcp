@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { delimiter, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import { McpServer, ResourceTemplate } from "@modelcontextprotocol/server";
-import { serveStdio } from "@modelcontextprotocol/server/stdio";
+import { StdioServerTransport, serveStdio } from "@modelcontextprotocol/server/stdio";
 import { z } from "zod";
 import { integerSetting } from "./settings.mjs";
 import { runTour } from "./tour.mjs";
@@ -41,6 +41,26 @@ function helperPath(...segments) {
   if (existsSync(join(localHelperRoot, "keeper"))) return join(localHelperRoot, ...segments);
   if (isSourceCheckout) return join(sourceRepositoryRoot, "scripts", ...segments);
   return join(packagedHelperRoot, ...segments);
+}
+
+const helperDiagnostic = Symbol("helper diagnostic");
+
+function unavailableHelper(helperFile, reason) {
+  const message = `Required helper script ${reason}: ${helperFile}`;
+  const error = codedError("CONFIG_INVALID", message, undefined, message);
+  error[helperDiagnostic] = message;
+  return error;
+}
+
+function requireHelper(helperFile) {
+  let stat;
+  try {
+    stat = statSync(helperFile);
+  } catch (error) {
+    const reason = error?.code === "ENOENT" ? "is missing" : "could not be inspected";
+    throw unavailableHelper(helperFile, reason);
+  }
+  if (!stat.isFile()) throw unavailableHelper(helperFile, "is not a file");
 }
 
 const configResolver = helperPath("lib", "resolve-config.sh");
@@ -121,6 +141,18 @@ function throwIfAborted(signal) {
 }
 
 function resolveConfigPath() {
+  const explicit = process.env.OBSIDIAN_LOCAL_MD;
+  if (explicit) {
+    try {
+      if (statSync(explicit).isFile()) {
+        const configPath = explicit.trim();
+        if (configPath) return configPath;
+      }
+    } catch {
+      // Fall through to resolve-config.sh if the explicit path is missing.
+    }
+  }
+  requireHelper(configResolver);
   const result = spawnSync("bash", [configResolver], {
     encoding: "utf8",
     env: childEnvironment(),
@@ -368,6 +400,8 @@ function commitMetadata(repository, approvedRoots, signal) {
     return Promise.reject(outsideRoots());
   }
   throwIfAborted(signal);
+  requireHelper(metadataScript);
+  requireHelper(join(dirname(metadataScript), "lib", "commit-capture-parse.sh"));
   return new Promise((resolveResult, reject) => {
     const child = spawn("bash", [metadataScript, "-C", canonicalRepository], {
       cwd: canonicalRepository,
@@ -544,8 +578,9 @@ function writeErrorResult(error, fallback) {
   const outcome = code === "INVALID_INPUT"
     ? { ...emptyWriteOutcome(fallback.request_id, fallback.idempotency_key, "", []), error_code: code }
     : failedWriteOutcome(fallback, code, detail);
-  const resultError = codedError(code, detail, outcome);
+  const resultError = codedError(code, detail, outcome, error?.publicDetail);
   if (typeof error?.inputDetail === "string") resultError.inputDetail = error.inputDetail;
+  if (error?.[helperDiagnostic]) resultError[helperDiagnostic] = error[helperDiagnostic];
   return errorResult(resultError);
 }
 
@@ -660,6 +695,10 @@ export function noteWrittenStopOutcome(fallback, errorCode, unfinished, capSetti
 
 async function executeKeeperWrite(args, bodyContent, signal, fallback, timeoutMs, capSetting) {
   throwIfAborted(signal);
+  requireHelper(keeperScript);
+  for (const library of ["note-hash.sh", "vault-index.sh", "resolve-config.sh"]) {
+    requireHelper(join(dirname(keeperScript), "lib", library));
+  }
   const fullArgs = [...args, "--format", "json"];
   // A fresh token per run: only marker lines carrying it count as progress.
   const progressToken = randomUUID().replace(/-/g, "");
@@ -994,6 +1033,7 @@ async function readResource(uri, variables, configuration, signal) {
   }
   const date = variables?.date;
   if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date)) throw codedError("PATH_INVALID", "daily resource date is invalid");
+  requireDailyWriteConfiguration(configuration);
   const path = containedFile(configuration.vaultPath, join(configuration.dailyPath, `${date}.md`));
   return resourceResult(uri, await readBounded(path, signal), "text/markdown");
 }
@@ -1030,9 +1070,9 @@ function errorResult(error) {
   }[code];
   const detail = code === "INVALID_INPUT" && typeof error?.inputDetail === "string"
     ? error.inputDetail.slice(0, 240)
-    : typeof error?.publicDetail === "string"
-    ? error.publicDetail.slice(0, 240)
-    : genericDetail;
+    : error?.[helperDiagnostic] ?? (typeof error?.publicDetail === "string"
+      ? error.publicDetail.slice(0, 240)
+      : genericDetail);
   const payload = error?.outcome ? { code, detail, ...error.outcome } : { code, detail };
   return { content: [{ type: "text", text: JSON.stringify(payload) }], isError: true, ...(error?.outcome ? { structuredContent: error.outcome } : {}) };
 }
@@ -1633,7 +1673,52 @@ export function startStdio(argv = process.argv.slice(2)) {
     setupSyntheticConfig(resolvedVault, effectiveDailyPath);
   }
 
-  const handle = serveStdio(() => createServer({ scopes: stdioScopes(cli) }), { onerror: (error) => stderr(error instanceof Error ? error.message : String(error)) });
+  const transport = new StdioServerTransport();
+  let lastFactoryError = null;
+  const originalSend = transport.send.bind(transport);
+  transport.send = (message, ...rest) => {
+    if (
+      lastFactoryError
+      && message
+      && typeof message === "object"
+      && "error" in message
+      && message.error?.code === -32603
+      && message.error?.message === "Internal server error"
+    ) {
+      const error = lastFactoryError;
+      lastFactoryError = null;
+      const detail = typeof error.publicDetail === "string" ? error.publicDetail : "Obsidian configuration is invalid";
+      return originalSend({
+        ...message,
+        error: {
+          code: -32603,
+          message: detail,
+          data: { code: error.code, detail },
+        },
+      }, ...rest);
+    }
+    return originalSend(message, ...rest);
+  };
+  const handle = serveStdio(
+    () => {
+      lastFactoryError = null;
+      try {
+        return createServer({ scopes: stdioScopes(cli) });
+      } catch (error) {
+        if (error?.code === "CONFIG_INVALID" && typeof error?.publicDetail === "string") {
+          lastFactoryError = error;
+        }
+        throw error;
+      }
+    },
+    {
+      transport,
+      onerror: (error) => {
+        lastFactoryError = null;
+        stderr(error instanceof Error ? error.message : String(error));
+      },
+    },
+  );
   let shuttingDown = false;
   async function shutdown(exit = false) {
     if (shuttingDown) return;
