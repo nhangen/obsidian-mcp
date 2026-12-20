@@ -3866,9 +3866,12 @@ def watch_git_history(home, session, state, path, profile, routes, *, verify_onl
             state.update(updated)
             return note
     fingerprint = digest(encode(["git-watch", before, current]))
+    updated = dict(state, git_watch=current)
+    if isinstance(state.get("watch_misses"), list):
+        updated["watch_misses"] = list(state["watch_misses"])
     record_watch_miss(
         home,
-        state,
+        updated,
         fingerprint,
         dict(
             call="",
@@ -3882,8 +3885,8 @@ def watch_git_history(home, session, state, path, profile, routes, *, verify_onl
         ),
         current["head"] or None,
     )
-    state["git_watch"] = current
-    atomic_write(path, encode(state))
+    atomic_write(path, encode(updated))
+    state.update(updated)
     return WATCH_MISSED + failure
 
 
@@ -5347,7 +5350,21 @@ def engine_hook(home, profile, event):
         )
 
 
-def prepare_pending(pending, payload, consumer, *, producer_timeout=None, routes=None):
+def revalidate_retained_commit(pending, consumer, timeout):
+    event = pending["event"]
+    recorded = pending["metadata"]
+    current = consumer["run_producer"](
+        BUNDLE, dict(event, registration="retained"), sys.executable, timeout=timeout
+    )
+    consumer["validate_metadata"](recorded, event)
+    # Branch and ticket describe the checkout when the commit was captured.
+    if dict(current, branch=recorded["branch"], ticket=recorded["ticket"]) != recorded:
+        raise consumer["CaptureError"]("EVENT_REJECTED")
+
+
+def prepare_pending(
+    pending, payload, consumer, *, producer_timeout=None, routes=None, retained=False
+):
     target = pending_target(pending, consumer, routes)
     items = payload.get("context")
     if (
@@ -5371,18 +5388,21 @@ def prepare_pending(pending, payload, consumer, *, producer_timeout=None, routes
         return {"status": "skipped", "path": pending.get("path")}
     if pending.get("in_flight") or pending.get("recovery"):
         raise NativeError("COMMIT_RECOVERY_REQUIRED")
+    timeout = (
+        consumer["PRODUCER_TIMEOUT"] if producer_timeout is None else producer_timeout
+    )
     try:
-        consumer["run_producer"](
-            BUNDLE,
-            pending["event"],
-            sys.executable,
-            timeout=(
-                consumer["PRODUCER_TIMEOUT"]
-                if producer_timeout is None
-                else producer_timeout
-            ),
-        )
+        if retained:
+            revalidate_retained_commit(pending, consumer, timeout)
+        else:
+            consumer["run_producer"](
+                BUNDLE, pending["event"], sys.executable, timeout=timeout
+            )
     except consumer["CaptureError"]:
+        if retained:
+            raise NativeError(
+                "COMMIT_EVENT_REJECTED; retained commit or repository could not be verified"
+            ) from None
         raise NativeError(
             "COMMIT_EVENT_REJECTED; the repository or commit can no longer be read;"
             " skip the entry if it is gone"
@@ -5427,17 +5447,31 @@ def prepare_commit(home, profile, args):
     consumer = runpy.run_path(str(BUNDLE / "bin/obsidian-mcp-capture-commit"))
     payload = input_json()
     with state_lock(home, args.session) as (state, path):
-        pending = state and (
-            state["commits"].get(args.commit)
-            or outside_entries(state).get(args.commit)
-        )
+        project_commit = state and state["commits"].get(args.commit)
+        pending = project_commit or (state and outside_entries(state).get(args.commit))
         if not pending:
             raise NativeError("COMMIT_EVENT_UNAVAILABLE")
+        retained = (
+            bool(project_commit)
+            and profile["host"] == "codex"
+            and attached_profile(profile)
+        )
+        if retained:
+            event = pending.get("event")
+            if (
+                not isinstance(event, dict)
+                or "registration" in event
+                or digest(encode(event)) != args.commit
+            ):
+                raise NativeError("COMMIT_EVENT_REJECTED; retained event does not match")
+            # A managed rebind retains the source checkout for existing evidence.
+            retained = event.get("repository") == profile["project"]
         result = prepare_pending(
             pending,
             payload,
             consumer,
             routes=commit_routes(profile),
+            retained=retained,
         )
         atomic_write(path, encode(state))
     return result
@@ -5618,15 +5652,15 @@ def observe_commit(state, event, *, attached=False, routes=None):
         str(BUNDLE / "bin/obsidian-mcp-capture-commit")
     )
     try:
-        contract = json.loads((BUNDLE / "contract.json").read_bytes())
-        errors = frozenset(contract["tools"]["obsidian_daily_append"]["errors"])
+        errors = consumer["load_contract_errors"](BUNDLE)
         result = normalized_result(event)
         status = consumer["validate_outcome"](
             result, pending["path"], arguments, errors
         )
     except consumer["CaptureError"] as error:
+        code = error.code if error.code == "BUNDLE_INVALID" else "RECEIPT_INVALID"
         pending["recovery"] = error.envelope or consumer["unknown_outcome"](
-            "RECEIPT_INVALID", pending["path"], arguments
+            code, pending["path"], arguments
         )
     except (NativeError, OSError, ValueError, TypeError, KeyError):
         pending["recovery"] = consumer["unknown_outcome"](
