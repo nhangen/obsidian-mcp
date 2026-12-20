@@ -100,7 +100,7 @@ function spawnChildWithStderrGrandchild(grandchildCode) {
   });
 }
 
-test("stopChild escalates to SIGKILL and writes a forced-kill notice to stderr when stdin EOF is ignored", async (t) => {
+test("stopChild escalates to SIGKILL and writes a forced-kill notice to stderr when stdin EOF is ignored", { timeout: 15_000 }, async (t) => {
   const child = spawn(
     process.execPath,
     ["-e", "process.stdout.write('ready\\n'); setInterval(() => {}, 10_000);"],
@@ -163,7 +163,7 @@ test("stopChild skips the forced-kill stderr warning when the graceful step alre
   assert.equal(stderr, "");
 });
 
-test("stopChild rejects when a grandchild keeps stderr open past killWaitMs", async (t) => {
+test("stopChild rejects when a grandchild keeps stderr open past killWaitMs", { timeout: 15_000 }, async (t) => {
   const child = spawnChildWithStderrGrandchild(
     "process.stdout.write('ready\\n'); setInterval(() => {}, 10_000);",
   );
@@ -241,7 +241,7 @@ test("stopChild and closeWithin return immediately when the child has already ex
   assert.deepEqual(await closeWithin(signaledChild, 5_000, "already signaled"), [null, "SIGKILL"]);
 });
 
-test("closeWithin rejects with a descriptive error and kills a child that stays alive", async (t) => {
+test("closeWithin rejects with a descriptive error and kills a child that stays alive", { timeout: 15_000 }, async (t) => {
   const child = spawn(
     process.execPath,
     ["-e", "process.stdout.write('ready\\n'); setInterval(() => {}, 10_000);"],
