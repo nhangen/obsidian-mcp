@@ -166,11 +166,7 @@ export async function closeWithin(child, waitMs, label) {
         return;
       }
       child.kill("SIGKILL");
-      try {
-        assert.fail(`${label}: still running after ${waitMs} ms`);
-      } catch (error) {
-        reject(error);
-      }
+      reject(new assert.AssertionError({ message: `${label}: still running after ${waitMs} ms` }));
     }, waitMs);
   });
 }
