@@ -3527,6 +3527,7 @@ def producer_event(root, before):
 
 
 WATCH_ERRORS = (NativeError, OSError, subprocess.SubprocessError)
+WATCH_RETRY_CAUSES = ("EVENT_TIMEOUT", "GIT_TIMEOUT", "INPUT_TIMEOUT", "SPAWN_FAILED")
 
 
 def git_position(root):
@@ -3634,7 +3635,20 @@ def accounted_commits(state):
     commits.update(
         record.get("observed_head") for record in state.get("snapshot_resolutions", [])
     )
+    commits.update((state.get("git_watch") or {}).get("accounted", ()))
     return commits
+
+
+def held_watch(state):
+    """Return an unresolved position for the next turn to retry from.
+
+    The next turn drops this turn's commits, so the position keeps their
+    hashes. Otherwise the retry would capture them again.
+    """
+    before = state.get("git_watch")
+    if before is None:
+        return None
+    return dict(before, accounted=sorted(filter(None, accounted_commits(state))))
 
 
 def append_watch_resolution(home, record):
@@ -3763,12 +3777,8 @@ def retire_other_watcher_gate(home, session):
 
 
 def _format_watch_error(error, limit=200):
-    code = getattr(error, "code", None)
-    if isinstance(code, str) and code:
-        extra = getattr(error, "detail", None)
-        raw_detail = f"{code}: {extra}" if isinstance(extra, str) and extra else code
-    else:
-        raw_detail = str(error)
+    cause = getattr(error, "cause", None)
+    raw_detail = f"{error}: {cause}" if cause else str(error)
     detail = " ".join(
         "".join(" " if ord(c) < 32 or ord(c) == 127 else c for c in raw_detail).split()
     )
@@ -3826,7 +3836,7 @@ def watch_git_history(home, session, state, path, profile, routes, *, verify_onl
         state["git_watch"] = current
         atomic_write(path, encode(state))
         return None
-    failure = "COMMIT_AMBIGUOUS"
+    failure = notice = "COMMIT_AMBIGUOUS"
     if not unproven and fresh == [current["head"]]:
         event = dict(
             schemaVersion=1,
@@ -3835,7 +3845,7 @@ def watch_git_history(home, session, state, path, profile, routes, *, verify_onl
             repository=str(root),
             commit=current["head"],
         )
-        consumer = None
+        consumer = {}
         try:
             consumer = runpy.run_path(str(BUNDLE / "bin/obsidian-mcp-capture-commit"))
             metadata = consumer["run_producer"](BUNDLE, event, sys.executable)
@@ -3843,16 +3853,13 @@ def watch_git_history(home, session, state, path, profile, routes, *, verify_onl
         except WATCH_ERRORS:
             raise
         except Exception as error:
-            capture_error = (
-                consumer.get("CaptureError") if isinstance(consumer, dict) else None
-            )
-            if (
-                isinstance(capture_error, type)
-                and isinstance(error, capture_error)
-                and getattr(error, "code", None) == "EVENT_TIMEOUT"
-            ):
-                raise NativeError("EVENT_TIMEOUT") from None
             failure = _format_watch_error(error)
+            notice = type(error).__name__
+            if isinstance(error, consumer.get("CaptureError", ())):
+                reason = error.cause or error.code
+                if reason in WATCH_RETRY_CAUSES:
+                    raise NativeError(reason) from None
+                notice = failure
         else:
             commits = dict(state["commits"])
             commits[digest(encode(event))] = dict(
@@ -3887,7 +3894,7 @@ def watch_git_history(home, session, state, path, profile, routes, *, verify_onl
     )
     atomic_write(path, encode(updated))
     state.update(updated)
-    return WATCH_MISSED + failure
+    return WATCH_MISSED + notice
 
 
 def session_plan(profile, session, turn, *, date=None):
@@ -4977,11 +4984,13 @@ def engine_hook(home, profile, event):
                     ]
                 ):
                     raise NativeError("PREVIOUS_CAPTURE_UNRESOLVED")
+                unresolved_watch = None
                 if state and mode == "git" and not state.get("stop_watched"):
                     try:
                         watch_git_history(home, session, state, path, profile, routes)
                     except WATCH_ERRORS:
                         reconcile_note = WATCH_UNAVAILABLE + "\n"
+                        unresolved_watch = held_watch(state)
                     if has_pending_capture(state):
                         raise NativeError("PREVIOUS_CAPTURE_UNRESOLVED")
                 carried = {
@@ -5006,7 +5015,9 @@ def engine_hook(home, profile, event):
                     state["transcript_rebinds"] = transcript_rebinds
                 if mode == "git":
                     try:
-                        state["git_watch"] = git_position(Path(profile["project"]))
+                        state["git_watch"] = unresolved_watch or git_position(
+                            Path(profile["project"])
+                        )
                     except WATCH_ERRORS:
                         reconcile_note = WATCH_UNAVAILABLE + "\n"
             atomic_write(path, encode(state))

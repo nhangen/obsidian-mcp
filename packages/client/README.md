@@ -826,6 +826,15 @@ Stop:
   `rebase`, `reset`, and `revert`. Those operations can create commits, but
   they aren't `git commit` events. A `git commit` that concludes a merge or
   cherry-pick is captured.
+- When reading that commit fails for a reason that can pass, such as a Git
+  timeout or a process that can't start, the watch reports `history check
+  unavailable`, keeps its position, and retries at the next check, including in
+  the next turn. A second commit before a check succeeds leaves both
+  uncaptured. A worktree move is refused until a check succeeds.
+- When reading that commit fails for any other reason, the watcher records
+  `not_captured` as described in the next item. `capture_error` in the record
+  holds the failure text, up to 200 characters. The message shows only the error
+  class, plus the code when the capture consumer rejected the commit.
 - When Git history cannot identify a single new commit at HEAD, the watcher
   records `not_captured` in `watch-resolutions.jsonl` and continues from the
   new position. These misses leave subsequent capture and session enrollment

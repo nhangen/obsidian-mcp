@@ -28,6 +28,7 @@ BRIDGE_LINE_LIMIT = 65536
 FILE_LIMIT = 1048576
 ROUTES_LIMIT = 65536
 ROUTES_COUNT = 128
+PRODUCER_CAUSE_PATTERN = re.compile(rb"error:([A-Z_]{1,64})\n")
 HASH_PATTERN = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 DATE_PATTERN = re.compile(r"\d{4}-\d{2}-\d{2}\Z")
 TIME_PATTERN = re.compile(r"\d{2}:\d{2}\Z")
@@ -47,10 +48,12 @@ MATRIX_STATUSES = {"supported", "compatibility", "planned"}
 
 
 class CaptureError(Exception):
-    def __init__(self, code, envelope=None, detail=None):
+    def __init__(self, code, envelope=None, detail=None, cause=None):
         self.code = code
         self.envelope = envelope
         self.detail = detail
+        # For in-process callers only: the CLI's diagnostics are documented.
+        self.cause = cause
 
 
 def bounded_utf8(value, maximum, allow_empty=True):
@@ -403,6 +406,17 @@ def bounded_exchange(process, payload, timeout=PRODUCER_TIMEOUT):
     return bytes(output)
 
 
+def producer_cause(process):
+    try:
+        os.set_blocking(process.stderr.fileno(), False)
+        match = PRODUCER_CAUSE_PATTERN.fullmatch(
+            os.read(process.stderr.fileno(), 128)
+        )
+    except OSError:
+        return None
+    return match[1].decode("ascii") if match else None
+
+
 def run_producer(bundle, event, python_executable=None, *, timeout=PRODUCER_TIMEOUT):
     try:
         process = subprocess.Popen(
@@ -410,15 +424,18 @@ def run_producer(bundle, event, python_executable=None, *, timeout=PRODUCER_TIME
             + [str(bundle / "bin/obsidian-mcp-commit-event")],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
             start_new_session=True,
         )
-    except (OSError, ValueError):
+    except OSError:
+        raise CaptureError("EVENT_REJECTED", cause="SPAWN_FAILED") from None
+    except ValueError:
         raise CaptureError("EVENT_REJECTED") from None
-    encoded = json.dumps(event, separators=(",", ":")).encode() + b"\n"
-    stdout = bounded_exchange(process, encoded, timeout)
-    if process.returncode != 0:
-        raise CaptureError("EVENT_REJECTED")
+    with process.stderr:
+        encoded = json.dumps(event, separators=(",", ":")).encode() + b"\n"
+        stdout = bounded_exchange(process, encoded, timeout)
+        if process.returncode != 0:
+            raise CaptureError("EVENT_REJECTED", cause=producer_cause(process))
     try:
         metadata = json.loads(stdout)
     except (UnicodeDecodeError, json.JSONDecodeError):
