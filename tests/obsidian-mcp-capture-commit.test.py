@@ -4,9 +4,11 @@ import hashlib
 import hmac
 import json
 import os
+import runpy
 import select
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -447,6 +449,33 @@ class CaptureCommitTest(unittest.TestCase):
                 result = self.run_capture(raw=raw)
                 self.assertEqual(result.returncode, 64, result.stderr)
                 self.assertFalse(self.started.exists())
+
+    def test_producer_failure_cause_is_a_bounded_code(self):
+        consumer = runpy.run_path(str(ROOT / "packages/client/bin/obsidian-mcp-capture-commit"))
+        bundle = self.root / "cause-bundle"
+        (bundle / "bin").mkdir(parents=True)
+        producer = bundle / "bin/obsidian-mcp-commit-event"
+
+        def failure(python=sys.executable):
+            with self.assertRaises(consumer["CaptureError"]) as raised:
+                consumer["run_producer"](bundle, {}, python)
+            self.assertEqual(raised.exception.code, "EVENT_REJECTED")
+            self.assertIsNone(raised.exception.detail)
+            return raised.exception.cause
+
+        for stderr, cause in (
+            ("error:GIT_TIMEOUT\n", "GIT_TIMEOUT"),
+            ("error:GIT_TIMEOUT", None),
+            ("error:private text\n", None),
+            ("error:" + "A" * 65 + "\n", None),
+            ("", None),
+        ):
+            with self.subTest(stderr=stderr):
+                producer.write_text(
+                    f"import sys\nsys.stdin.read()\nsys.stderr.write({stderr!r})\nsys.exit(64)\n"
+                )
+                self.assertEqual(failure(), cause)
+        self.assertEqual(failure(str(self.root / "missing-python")), "SPAWN_FAILED")
 
     def test_oversized_producer_output_is_bounded_before_bridge(self):
         result = self.run_capture(self.event(), oversized_producer_output=True)

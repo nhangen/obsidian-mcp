@@ -60,7 +60,9 @@ def git(repository, arguments, allowed=(0,), limit=GIT_OUTPUT_LIMIT):
             env=isolated_environment(),
             start_new_session=True,
         )
-    except (OSError, ValueError):
+    except OSError:
+        raise ProducerError("GIT_UNAVAILABLE") from None
+    except ValueError:
         raise ProducerError("GIT_FAILED") from None
 
     output = bytearray()
