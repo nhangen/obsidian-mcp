@@ -7755,6 +7755,72 @@ module.hook(home, descriptor, json.loads(event))
         self.assertNotIn("pending evidence", json.dumps(advisory))
         self.assert_refusal_left_binding(worktree_key)
 
+    def test_missing_source_workspace_pretooluse_reports_path_missing(self):
+        worktree_key, _ = self.missing_source_worktree()
+        advisory = self.hook(
+            "PreToolUse",
+            cwd=str(self.project),
+            tool_name="Bash",
+            tool_use_id="pretool-1",
+            tool_input={"command": "pwd"},
+        )
+        self.assertIn(
+            "SESSION_WORKSPACE_CHANGED; original workspace path missing",
+            json.dumps(advisory),
+        )
+        self.assertNotIn("with pending evidence", json.dumps(advisory))
+        self.assert_refusal_left_binding(worktree_key)
+
+    def test_missing_source_workspace_pretooluse_reports_open_turn_as_pending(self):
+        worktree_key, worktree_child = self.missing_source_worktree(skip=False)
+        state_path = self.session_state(worktree_child)
+        state = json.loads(state_path.read_bytes())
+        state["disposition"] = "open"
+        state_path.write_text(json.dumps(state))
+        advisory = self.hook(
+            "PreToolUse",
+            cwd=str(self.project),
+            tool_name="Bash",
+            tool_use_id="pretool-2",
+            tool_input={"command": "ls"},
+        )
+        self.assertIn(
+            "SESSION_WORKSPACE_CHANGED; original workspace path missing with pending evidence",
+            json.dumps(advisory),
+        )
+        self.assert_refusal_left_binding(worktree_key)
+
+    def test_missing_source_workspace_reports_projectless_binding_as_invalid(self):
+        worktree_key, _ = self.missing_source_worktree()
+        session = self.session_key("session-1")
+        binding_path = self.home / "bindings" / (session + ".json")
+        binding = json.loads(binding_path.read_bytes())
+        del binding["project"]
+        binding_path.write_text(json.dumps(binding))
+        advisory = self.hook("UserPromptSubmit", cwd=str(self.project), prompt="next")
+        self.assertIn("SESSION_BINDING_INVALID", json.dumps(advisory))
+        self.assertNotIn("SESSION_WORKSPACE_CHANGED", json.dumps(advisory))
+        self.assert_refusal_left_binding(worktree_key)
+
+    def test_missing_source_workspace_pretooluse_reports_busy_state_as_unavailable(self):
+        worktree_key, worktree_child = self.missing_source_worktree()
+        lock = worktree_child / "capture-state" / (self.session_key("session-1") + ".lock")
+        descriptor = os.open(lock, os.O_RDWR)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            advisory = self.hook(
+                "PreToolUse",
+                cwd=str(self.project),
+                tool_name="Bash",
+                tool_use_id="pretool-3",
+                tool_input={"command": "echo"},
+            )
+        finally:
+            os.close(descriptor)
+        self.assertIn("USER_CAPTURE_UNAVAILABLE (BlockingIOError)", json.dumps(advisory))
+        self.assertNotIn("pending evidence", json.dumps(advisory))
+        self.assert_refusal_left_binding(worktree_key)
+
     def test_managed_worktree_transition_refuses_busy_session_state(self):
         self.configure()
         self.hook("UserPromptSubmit", prompt="original")
@@ -12084,79 +12150,3 @@ class OutsideCommitTest(NativeCaptureFixture):
 
 if __name__ == "__main__":
     unittest.main()
-
-    def test_missing_source_workspace_pretooluse_reports_path_missing(self):
-        """Issue #138: PreToolUse event when source workspace has been deleted."""
-        worktree_key, _ = self.missing_source_worktree()
-        advisory = self.hook(
-            "PreToolUse",
-            cwd=str(self.project),
-            tool_name="Bash",
-            tool_use_id="pretool-1",
-            tool_input={"command": "pwd"},
-        )
-        self.assertIn(
-            "SESSION_WORKSPACE_CHANGED; original workspace path missing",
-            json.dumps(advisory),
-        )
-        self.assertNotIn("with pending evidence", json.dumps(advisory))
-        self.assert_refusal_left_binding(worktree_key)
-
-    def test_missing_source_workspace_pretooluse_reports_pending_evidence(self):
-        """Issue #138: PreToolUse event with pending evidence in deleted source."""
-        worktree_key, worktree_child = self.missing_source_worktree(skip=False)
-        state_path = self.session_state(worktree_child)
-        state = json.loads(state_path.read_bytes())
-        state["disposition"] = "open"
-        state_path.write_text(json.dumps(state))
-        advisory = self.hook(
-            "PreToolUse",
-            cwd=str(self.project),
-            tool_name="Bash",
-            tool_use_id="pretool-2",
-            tool_input={"command": "ls"},
-        )
-        self.assertIn(
-            "SESSION_WORKSPACE_CHANGED; original workspace path missing with pending evidence",
-            json.dumps(advisory),
-        )
-        self.assert_refusal_left_binding(worktree_key)
-
-    def test_missing_source_workspace_projectless_binding_not_bound_branch(self):
-        """Issue #138: binding record without project field hits not bound branch."""
-        worktree_key, _ = self.missing_source_worktree()
-        session = self.session_key("session-1")
-        binding_path = self.home / "bindings" / (session + ".json")
-        binding = json.loads(binding_path.read_bytes())
-        del binding["project"]
-        binding_path.write_text(json.dumps(binding))
-        advisory = self.hook("UserPromptSubmit", cwd=str(self.project), prompt="next")
-        self.assertIn(
-            "SESSION_WORKSPACE_CHANGED; original workspace path missing",
-            json.dumps(advisory),
-        )
-        self.assert_refusal_left_binding(worktree_key)
-
-    def test_missing_source_workspace_pretooluse_busy_state(self):
-        """Issue #138: PreToolUse event when capture state is busy."""
-        worktree_key, worktree_child = self.missing_source_worktree()
-        lock = worktree_child / "capture-state" / (self.session_key("session-1") + ".lock")
-        descriptor = os.open(lock, os.O_RDWR)
-        try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX)
-            advisory = self.hook(
-                "PreToolUse",
-                cwd=str(self.project),
-                tool_name="Bash",
-                tool_use_id="pretool-3",
-                tool_input={"command": "echo"},
-            )
-        finally:
-            os.close(descriptor)
-        self.assertIn(
-            "SESSION_WORKSPACE_CHANGED; capture state is busy, retry the transition",
-            json.dumps(advisory),
-        )
-        self.assertNotIn("pending evidence", json.dumps(advisory))
-        self.assert_refusal_left_binding(worktree_key)
-
