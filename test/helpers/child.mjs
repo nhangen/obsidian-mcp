@@ -1,23 +1,29 @@
 import assert from "node:assert/strict";
 
+const hasExited = (child) => child.exitCode !== null || child.signalCode !== null;
+
+// `exit` can fire while a descendant still holds a stdio pipe; only `close` means drained.
+const hasClosed = (child) =>
+  hasExited(child) && [child.stdout, child.stderr].every((stream) => !stream || stream.closed);
+
+const describeExit = (child) => `exited (code ${child.exitCode}, signal ${child.signalCode})`;
+
 /**
  * End a child process and wait for it to close, escalating to SIGKILL if it
  * does not exit within `waitMs`, and rejecting if `close` still does not fire
  * within `killWaitMs` after SIGKILL (for instance, when a grandchild keeps a
  * stdio pipe open).
  *
- * Writes a forced-kill notice to `process.stderr` when the `waitMs` grace
- * timer expires and escalates to `SIGKILL`. Intentional `SIGKILL` teardowns
- * are detected automatically by observing `child.kill("SIGKILL" | 9)` during
- * `graceful(child)` (and `child.signalCode === "SIGKILL"` if `waitMs` fires):
- * when `graceful` already sends `SIGKILL`, the grace wait and forced-kill
- * stderr notice are skipped and `killWaitMs` starts immediately.
+ * Writes a forced-kill notice to `process.stderr` when it has to send SIGKILL.
+ * If `graceful` itself sends SIGKILL, there is no grace wait and no notice;
+ * `killWaitMs` still applies. A child that has exited but whose stdio stays
+ * open past `waitMs` is rejected as exited-but-held-open, without SIGKILL.
  */
 export async function stopChild(
   child,
   { graceful = (c) => c.stdin?.end(), waitMs = 5_000, killWaitMs = 5_000 } = {},
 ) {
-  if (child.exitCode !== null || child.signalCode !== null) return;
+  if (hasClosed(child)) return;
 
   await new Promise((resolve, reject) => {
     let graceTimer;
@@ -50,16 +56,35 @@ export async function stopChild(
         if (settled) return;
         settled = true;
         cleanup();
-        reject(new Error(`stopChild: pid ${child.pid ?? "unknown"} did not close within ${killWaitMs} ms after SIGKILL`));
+        const state = hasExited(child) ? `; ${describeExit(child)} but stdio still open` : "";
+        reject(
+          new Error(`stopChild: pid ${child.pid ?? "unknown"} did not close within ${killWaitMs} ms after SIGKILL${state}`),
+        );
       }, killWaitMs);
     };
 
     child.once("close", onClose);
     child.once("error", onError);
 
+    const rejectHeldOpen = () => {
+      settled = true;
+      cleanup();
+      reject(
+        new Error(`stopChild: pid ${child.pid ?? "unknown"} ${describeExit(child)} but stdio still open after ${waitMs} ms`),
+      );
+    };
+
+    if (hasExited(child)) {
+      graceTimer = setTimeout(() => {
+        if (!settled) rejectHeldOpen();
+      }, waitMs);
+      return;
+    }
+
     let gracefulSentSigkill = false;
     const hasOwnKill = Object.prototype.hasOwnProperty.call(child, "kill");
     const originalKill = child.kill;
+    // Lets a SIGKILL graceful step skip the grace wait without a caller flag.
     child.kill = function trackedKill(signal, ...rest) {
       if (signal === "SIGKILL" || signal === 9) gracefulSentSigkill = true;
       return originalKill.call(this, signal, ...rest);
@@ -84,11 +109,13 @@ export async function stopChild(
 
     graceTimer = setTimeout(() => {
       if (settled) return;
-      if (child.signalCode !== "SIGKILL") {
-        process.stderr.write(
-          `stopChild: pid ${child.pid ?? "unknown"} did not close within ${waitMs} ms; sending SIGKILL\n`,
-        );
+      if (hasExited(child)) {
+        rejectHeldOpen();
+        return;
       }
+      process.stderr.write(
+        `stopChild: pid ${child.pid ?? "unknown"} did not close within ${waitMs} ms; sending SIGKILL\n`,
+      );
       child.kill("SIGKILL");
       startKillWait();
     }, waitMs);
@@ -101,9 +128,7 @@ export async function stopChild(
  * Returns `[exitCode, signalCode]` immediately if the child has already exited.
  */
 export async function closeWithin(child, waitMs, label) {
-  if (child.exitCode !== null || child.signalCode !== null) {
-    return [child.exitCode, child.signalCode];
-  }
+  if (hasClosed(child)) return [child.exitCode, child.signalCode];
 
   return await new Promise((resolve, reject) => {
     let timer;
@@ -136,6 +161,10 @@ export async function closeWithin(child, waitMs, label) {
       if (settled) return;
       settled = true;
       cleanup();
+      if (hasExited(child)) {
+        reject(new assert.AssertionError({ message: `${label}: ${describeExit(child)} but stdio still open after ${waitMs} ms` }));
+        return;
+      }
       child.kill("SIGKILL");
       try {
         assert.fail(`${label}: still running after ${waitMs} ms`);

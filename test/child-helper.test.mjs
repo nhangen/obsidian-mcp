@@ -259,3 +259,88 @@ test("closeWithin rejects with a descriptive error and kills a child that stays 
   await closed;
   assert.equal(child.signalCode, "SIGKILL");
 });
+
+function spawnChildThatExitsOnEofWithStderrGrandchild() {
+  const childScript = `
+    const { spawn } = require("node:child_process");
+    const env = { ...process.env };
+    delete env.NODE_V8_COVERAGE;
+    const grand = spawn(process.execPath, ["-e", "process.stdout.write('ready\\\\n'); setInterval(() => {}, 10_000);"], {
+      env,
+      stdio: ["ignore", "pipe", "inherit"],
+    });
+    let buf = "";
+    grand.stdout.on("data", (chunk) => {
+      buf += chunk.toString("utf8");
+      if (buf.includes("ready\\n")) process.stdout.write(String(grand.pid) + "\\n");
+    });
+    process.stdin.on("end", () => process.exit(0));
+    process.stdin.resume();
+  `;
+  return spawn(process.execPath, ["-e", childScript], {
+    env: childEnvWithoutCoverage(),
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+}
+
+async function startExitingChildWithHeldStderr(t) {
+  const child = spawnChildThatExitsOnEofWithStderrGrandchild();
+  const state = { child, grandPid: undefined };
+  t.after(async () => {
+    if (state.grandPid) {
+      try {
+        process.kill(state.grandPid, "SIGKILL");
+      } catch {
+        // Grandchild already exited.
+      }
+    }
+    try {
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    } catch {
+      // Child already exited.
+    }
+  });
+  state.grandPid = Number(await readFirstLine(child.stdout));
+  assert.ok(Number.isInteger(state.grandPid) && state.grandPid > 0);
+  return state;
+}
+
+test("closeWithin waits for close when the child has exited but a grandchild still holds stderr", { timeout: 15_000 }, async (t) => {
+  const { child } = await startExitingChildWithHeldStderr(t);
+  child.stdin.end();
+  await once(child, "exit");
+
+  await assert.rejects(
+    () => closeWithin(child, 150, "exited child"),
+    /exited child: exited \(code 0, signal null\) but stdio still open after 150 ms/,
+  );
+});
+
+test("stopChild rejects without a forced-kill notice when the child has exited but stdio stays open", { timeout: 15_000 }, async (t) => {
+  const { child } = await startExitingChildWithHeldStderr(t);
+  child.stdin.end();
+  await once(child, "exit");
+
+  const stderr = await withCapturedStderr(async (getStderr) => {
+    await assert.rejects(
+      () => stopChild(child, { waitMs: 100, killWaitMs: 100 }),
+      /stopChild: pid \d+ exited \(code 0, signal null\) but stdio still open after 100 ms/,
+    );
+    return getStderr();
+  });
+  assert.equal(stderr, "");
+});
+
+test("stopChild names an exit on EOF rather than SIGKILL when a grandchild keeps stdio open", { timeout: 15_000 }, async (t) => {
+  const { child } = await startExitingChildWithHeldStderr(t);
+
+  const stderr = await withCapturedStderr(async (getStderr) => {
+    await assert.rejects(
+      () => stopChild(child, { waitMs: 200, killWaitMs: 200 }),
+      /stopChild: pid \d+ exited \(code 0, signal null\) but stdio still open after 200 ms/,
+    );
+    return getStderr();
+  });
+  assert.equal(stderr, "");
+  assert.equal(child.exitCode, 0);
+});
