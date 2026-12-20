@@ -829,7 +829,7 @@ Stop:
 - When reading that commit fails for a reason that can pass, such as a Git
   timeout or a process that can't start, the watch reports `history check
   unavailable`, keeps its position, and retries at the next check, including in
-  the next turn. A second commit before a check succeeds leaves both
+  the next turn. A second commit before a check succeeds can leave both
   uncaptured. A worktree move is refused until a check succeeds.
 - When reading that commit fails for any other reason, the watcher records
   `not_captured` as described in the next item. `capture_error` in the record

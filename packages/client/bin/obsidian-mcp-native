@@ -3527,7 +3527,13 @@ def producer_event(root, before):
 
 
 WATCH_ERRORS = (NativeError, OSError, subprocess.SubprocessError)
-WATCH_RETRY_CAUSES = ("EVENT_TIMEOUT", "GIT_TIMEOUT", "INPUT_TIMEOUT", "SPAWN_FAILED")
+WATCH_RETRY_CAUSES = (
+    "EVENT_TIMEOUT",
+    "GIT_TIMEOUT",
+    "GIT_UNAVAILABLE",
+    "INPUT_TIMEOUT",
+    "SPAWN_FAILED",
+)
 
 
 def git_position(root):
@@ -3802,7 +3808,7 @@ def watch_git_history(home, session, state, path, profile, routes, *, verify_onl
     root = Path(profile["project"])
     current = git_position(root)
     before = state.get("git_watch")
-    if before == current:
+    if before is not None and all(before[key] == current[key] for key in current):
         return None
     if before is None:
         if not verify_only:

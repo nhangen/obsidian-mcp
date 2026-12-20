@@ -10032,14 +10032,22 @@ class CaptureShellParserTest(NativeCaptureFixture):
         consumer["run_producer"].__globals__["subprocess"] = isolated
         if kind == "spawn":
             isolated.Popen = mock.Mock(side_effect=BlockingIOError("fork failed"))
-        elif kind == "git_timeout":
-            shim = self.root / "slow-git"
+        elif kind in ("git_timeout", "git_unavailable"):
+            shim = self.root / kind
             shim.mkdir()
-            (shim / "git").write_text("#!/bin/sh\nexec sleep 30\n")
-            (shim / "git").chmod(0o755)
-            env = dict(os.environ, PATH=f"{shim}{os.pathsep}{os.environ['PATH']}")
+            path = str(shim)
+            if kind == "git_timeout":
+                (shim / "git").write_text("#!/bin/sh\nexec sleep 30\n")
+                (shim / "git").chmod(0o755)
+                path += os.pathsep + os.environ["PATH"]
+            env = dict(os.environ, PATH=path)
             isolated.Popen = lambda *args, **kwargs: subprocess.Popen(
                 *args, env=env, **kwargs
+            )
+        elif kind == "input_timeout":
+            script = "import sys; sys.stdin.read(); sys.exit('error:INPUT_TIMEOUT')"
+            isolated.Popen = lambda *args, **kwargs: subprocess.Popen(
+                [sys.executable, "-c", script], **kwargs
             )
         elif kind == "producer_timeout":
             consumer["run_producer"].__kwdefaults__["timeout"] = 0.2
@@ -10072,6 +10080,8 @@ class CaptureShellParserTest(NativeCaptureFixture):
             ("spawn", stop),
             ("spawn", ("PreToolUse", tool)),
             ("git_timeout", stop),
+            ("git_unavailable", stop),
+            ("input_timeout", stop),
             ("producer_timeout", stop),
             ("load_error", stop),
         ):
@@ -10537,6 +10547,27 @@ class CaptureShellParserTest(NativeCaptureFixture):
             output["hookSpecificOutput"]["additionalContext"],
         )
         self.assertNotIn("git_watch", self.watched_state())
+
+    def test_held_position_without_a_new_commit_is_not_a_miss(self):
+        self.configure()
+        self.git("config", "core.logAllRefUpdates", "false")
+        self.empty_commit("base")
+        log = self.project / ".git/logs/HEAD"
+        log.unlink(missing_ok=True)
+        self.hook("UserPromptSubmit", prompt="work")
+        state = self.watched_state()
+        state.update(disposition="skipped_by_policy", skip_reason="no_meaningful_work")
+        self.state_paths()[0].write_text(json.dumps(state))
+        log.mkdir(parents=True)
+        self.next_turn()
+        self.assertIn("accounted", self.watched_state()["git_watch"])
+        log.rmdir()
+
+        output = self.hook("Stop", stop_hook_active=True)
+
+        self.assertNotIn("missed", output["systemMessage"])
+        self.assertNotIn("watch_misses", self.watched_state())
+        self.assertFalse((self.home / "watch-resolutions.jsonl").exists())
 
     def test_agent_commit_after_failed_git_position_is_captured(self):
         self.configure()
