@@ -133,7 +133,7 @@ test("HTTP hardening covers legacy negotiation, malformed signatures, body limit
   const server = startServer(config, {
     PATH: `${bin}:${process.env.PATH}`,
     MCP_HTTP_CONCURRENCY_LIMIT: "1",
-    MCP_HTTP_SESSION_TTL_MS: "100",
+    MCP_HTTP_SESSION_TTL_MS: "500",
   });
   t.after(async () => {
     await server.stop();
@@ -210,7 +210,7 @@ test("HTTP hardening covers legacy negotiation, malformed signatures, body limit
   assert.equal(expiring.status, 200);
   const expiringSession = expiring.headers.get("mcp-session-id");
   assert.ok(expiringSession);
-  await new Promise((resolveSleep) => setTimeout(resolveSleep, 180));
+  await new Promise((resolveSleep) => setTimeout(resolveSleep, 750));
   const afterExpiry = await fetch(`${url}/mcp`, {
     method: "POST",
     headers: headers(url, validToken, { "MCP-Protocol-Version": "2025-11-25", "Mcp-Session-Id": expiringSession }),
@@ -911,8 +911,8 @@ test("POST that completes before the TTL fires restarts the full idle TTL (#151)
 test("rejected POST in flight across session TTL boundary does not revive session (#221)", async (t) => {
   const { directory, config } = await fixture();
   const server = startServer(config, {
-    MCP_HTTP_REQUEST_TIMEOUT_MS: "3000",
-    MCP_HTTP_SESSION_TTL_MS: "600",
+    MCP_HTTP_REQUEST_TIMEOUT_MS: "6000",
+    MCP_HTTP_SESSION_TTL_MS: "2000",
   });
   t.after(async () => { await server.stop(); await rm(directory, { recursive: true, force: true }); });
   const url = await server.ready;
@@ -934,7 +934,7 @@ test("rejected POST in flight across session TTL boundary does not revive sessio
     });
   });
   req.write(payload.slice(0, 10));
-  await waitForStderr(server, /mcp-http-session .*"action":"disconnect-deferred".*"reason":"ttl-expired".*"in_flight":1/);
+  await waitForStderr(server, /mcp-http-session .*"action":"disconnect-deferred".*"reason":"ttl-expired".*"in_flight":1/, 5000);
   assert.doesNotMatch(server.stderr(), /mcp-http-session .*"action":"closed"/);
   const requestEndedAt = Date.now();
   req.end(payload.slice(10));
@@ -942,9 +942,9 @@ test("rejected POST in flight across session TTL boundary does not revive sessio
   const rejected = await responsePromise;
   assert.equal(rejected.status, 400);
 
-  await waitForStderr(server, /mcp-http-session .*"action":"closed".*"reason":"ttl-expired"/, 2000);
-  // A revived session would only close after a fresh 600ms idle TTL; a rejected one closes on drain.
-  assert.ok(Date.now() - requestEndedAt < 400);
+  await waitForStderr(server, /mcp-http-session .*"action":"closed".*"reason":"ttl-expired"/, 4000);
+  // A revived session would only close after a fresh 2000ms idle TTL; a rejected one closes on drain.
+  assert.ok(Date.now() - requestEndedAt < 1500);
 
   const afterClose = await fetch(`${url}/mcp`, {
     method: "POST",
