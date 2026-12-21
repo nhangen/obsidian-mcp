@@ -303,6 +303,274 @@ test("stdio server executes obsidian_keeper_save tool call", async (t) => {
   assert.equal(localWithoutKey.result.structuredContent.idempotency_key, "");
 });
 
+test("stdio server passes obsidian_keeper_save date and tags to the keeper", async (t) => {
+  const { root, vaultPath, configPath } = await createFixtureVault();
+  const server = startStdioServer(configPath, { XDG_CONFIG_HOME: join(root, "xdg"), XDG_STATE_HOME: join(root, "state") });
+
+  t.after(async () => {
+    if (!server.child.killed) server.child.stdin.end();
+    await once(server.child, "close").catch(() => {});
+    await rm(root, { recursive: true, force: true });
+  });
+
+  await server.request({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "initialize",
+    params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "test", version: "1.0" } },
+  }, 1);
+  server.notification({ jsonrpc: "2.0", method: "notifications/initialized" });
+
+  const saved = await server.request({
+    jsonrpc: "2.0",
+    id: 2,
+    method: "tools/call",
+    params: {
+      name: "obsidian_keeper_save",
+      arguments: {
+        title: "Tagged Note", body: "Sample body content", resolved: true, folder_hint: "Inbox",
+        date: "2026-03-15", tags: ["alpha", "beta two"], idempotency_key: "save-tags-1", request_id: "request-save-tags-1",
+      },
+    },
+  }, 2);
+  assert.equal(saved.result.isError, false);
+  assert.equal(saved.result.structuredContent.status, "committed");
+  const note = await readFile(join(vaultPath, "Inbox", "Tagged Note.md"), "utf8");
+  assert.match(note, /^---\n(?:.*\n)*?tags: \[alpha, beta-two\]\n(?:.*\n)*?---/);
+  assert.match(note, /^---\n(?:.*\n)*?date: 2026-03-15\n(?:.*\n)*?---/);
+
+  const punctuated = await server.request({
+    jsonrpc: "2.0",
+    id: 4,
+    method: "tools/call",
+    params: {
+      name: "obsidian_keeper_save",
+      arguments: {
+        title: "Punctuated Tags", body: "Sample body content", resolved: true, folder_hint: "Inbox",
+        tags: ["my_tag", "a@b", "c^d"], idempotency_key: "save-tags-2", request_id: "request-save-tags-2",
+      },
+    },
+  }, 4);
+  assert.equal(punctuated.result.isError, false, JSON.stringify(punctuated.result.structuredContent));
+  assert.match(await readFile(join(vaultPath, "Inbox", "Punctuated Tags.md"), "utf8"), /^---\n(?:.*\n)*?tags: \[my-tag, ab, cd\]\n(?:.*\n)*?---/);
+
+  const invalidTags = [
+    ["comma", "a,b"],
+    ["open-bracket", "a["],
+    ["close-bracket", "a]"],
+    ["nul", "a\u0000b"],
+    ["newline", "a\nb"],
+    ["tab", "a\tb"],
+    ["unit-separator", "a\u001fb"],
+    ["delete", "a\u007fb"],
+    ["blank", ""],
+    ["only-punctuation", "!!!"],
+    ["usable-then-unusable", ["ok", "!!!"]],
+    ["too-many", Array(21).fill("a"), /^tags: Too big/],
+    ["too-long", "a".repeat(101), /^tags: Too big/],
+    // The length limit does not stop the pattern from running, so it must stay linear.
+    ["oversized-then-comma", `${"a".repeat(200000)},`, /^tags: Too big/],
+  ];
+  const inbox = join(vaultPath, "Inbox");
+  for (const [index, [label, tag, detail = /^tags: Invalid string/]] of invalidTags.entries()) {
+    await t.test(`rejects tags: ${label}`, { timeout: 5000 }, async () => {
+      const inboxBefore = (await readdir(inbox)).sort();
+      const id = index + 10;
+      const requestId = `request-bad-${label}`;
+      const idempotencyKey = `save-bad-${label}`;
+      const rejected = await server.request({
+        jsonrpc: "2.0",
+        id,
+        method: "tools/call",
+        params: {
+          name: "obsidian_keeper_save",
+          arguments: {
+            title: `Bad ${label}`, body: "Rejected", resolved: true, folder_hint: "Inbox",
+            tags: [].concat(tag), idempotency_key: idempotencyKey, request_id: requestId,
+          },
+        },
+      }, id);
+      assert.equal(rejected.result.isError, true);
+      const outcome = rejected.result.structuredContent;
+      assert.equal(outcome.request_id, requestId);
+      assert.equal(outcome.idempotency_key, idempotencyKey);
+      assert.equal(outcome.status, "failed");
+      assert.equal(outcome.error_code, "INVALID_INPUT");
+      assert.match(JSON.parse(rejected.result.content[0].text).detail, detail);
+      assert.deepEqual((await readdir(inbox)).sort(), inboxBefore);
+    });
+  }
+
+  const badDate = await server.request({
+    jsonrpc: "2.0",
+    id: 3,
+    method: "tools/call",
+    params: {
+      name: "obsidian_keeper_save",
+      arguments: { title: "Bad Date", body: "Rejected", resolved: true, folder_hint: "Inbox", date: "2026-02-30", idempotency_key: "save-bad-date", request_id: "request-bad-date" },
+    },
+  }, 3);
+  assert.equal(badDate.result.isError, true);
+  assert.equal(badDate.result.structuredContent.request_id, "request-bad-date");
+  assert.equal(badDate.result.structuredContent.error_code, "INVALID_INPUT");
+  assert.match(JSON.parse(badDate.result.content[0].text).detail, /^date: date must be a valid calendar date$/);
+  await assert.rejects(access(join(inbox, "Bad Date.md")), { code: "ENOENT" });
+});
+
+test("stdio keeper save merges date and tags with frontmatter the note already has", async (t) => {
+  const { root, vaultPath, configPath } = await createFixtureVault();
+  const scratch = join(root, "tmp");
+  await mkdir(scratch);
+  const server = startStdioServer(configPath, { XDG_CONFIG_HOME: join(root, "xdg"), XDG_STATE_HOME: join(root, "state"), TMPDIR: scratch });
+  t.after(async () => {
+    await stopChild(server.child);
+    await rm(root, { recursive: true, force: true });
+  });
+  await server.request({
+    jsonrpc: "2.0", id: 1, method: "initialize",
+    params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "test", version: "1.0" } },
+  }, 1);
+  server.notification({ jsonrpc: "2.0", method: "notifications/initialized" });
+
+  const closed = "---\ntags: [mine]\nowner: me\n---\n\nBody\n---\ntail";
+  const cases = [
+    ["Plain", { body: "Body" }, "Body", []],
+    ["Plain Empty Tags", { body: "Body", tags: [] }, "Body", []],
+    ["Own Frontmatter Untouched", { body: closed }, closed, []],
+    ["Date Only", { body: "Body", date: "2026-03-15" }, "---\ndate: 2026-03-15\n---\n\nBody", []],
+    ["Tags Only", { body: "Body", tags: ["A b"] }, "---\ntags: [a-b]\n---\n\nBody", []],
+    ["With Type", { body: "Body", type: "note", tags: ["a"] }, "---\ntype: \"note\"\ntags: [a]\n---\n\nBody", []],
+    ["Own Tags Win", { body: closed, tags: ["other"], date: "2026-03-15" },
+      "---\ntags: [mine]\nowner: me\ndate: 2026-03-15\n---\n\nBody\n---\ntail", [/^tags ignored: .* already sets tags$/]],
+    ["Own Date Wins", { body: "---\ndate: 2020-01-01\n---\nBody", date: "2026-03-15" },
+      "---\ndate: 2020-01-01\n---\nBody", [/^date ignored: .* already sets date$/]],
+    ["Unclosed", { body: "---\nowner: me\nBody", tags: ["a"] }, "---\nowner: me\nBody", [/unclosed frontmatter$/]],
+    ["Not Bare Opener", { body: "---\r\nowner: me\r\n---\r\nBody", tags: ["a"] }, "---\r\nowner: me\r\n---\r\nBody", [/not a bare --- line$/]],
+    ["Byte Order Mark", { body: "\uFEFF---\ntags: [mine]\n---\nBody", tags: ["a"] }, "\uFEFF---\ntags: [mine]\n---\nBody", [/not a bare --- line$/]],
+    ["Nested Values", { body: "---\nowner: me\naliases:\n  - one\n- two\n# note\n\n---\nBody", tags: ["a"] },
+      "---\nowner: me\naliases:\n  - one\n- two\n# note\n\ntags: [a]\n---\nBody", []],
+    ["Dash Trim", { body: "Body", tags: ["_draft_"] }, "---\ntags: [draft]\n---\n\nBody", []],
+    ...[
+      ["Spaced Closer", "---\nowner: me\n--- \nIntro\n\n---\nAfter"],
+      ["Return Closer", "---\nowner: me\n---\r\nIntro\n\n---\nAfter"],
+      ["Dots Closer", "---\nowner: me\n...\nIntro\n\n---\nAfter"],
+    ].map(([title, body]) => [title, { body, tags: ["a"], date: "2026-03-15" }, body, [/does not end with a bare --- line$/]]),
+    ...[
+      ["Quoted Key", "---\n\"tags\": [mine]\n---\nBody"],
+      ["Spaced Key", "---\ntags : [mine]\n---\nBody"],
+      ["Flow Mapping", "---\n{tags: [mine]}\n---\nBody"],
+      ["Indented Block", "---\n  tags: [mine]\n---\nBody"],
+      ["Rule Opener", "---\nIntro prose\n\n---\nBody"],
+    ].map(([title, body]) => [title, { body, tags: ["a"] }, body, [/is not plain key: value lines; add them there$/]]),
+    ...[
+      ["Type Own Tags", { type: "note" }, "type: \"note\""],
+      ["Links Own Tags", { links: ["[[A]]"] }, "links: \"[[A]]\""],
+    ].map(([title, extra, header]) => [title, { ...extra, body: closed, tags: ["other"], date: "2026-03-15" },
+      `---\n${header}\n---\n\n${closed}`, [/below the type and links block; add them there$/]]),
+  ];
+  for (const [index, [title, extra, expected, warnings]] of cases.entries()) {
+    await t.test(title, async () => {
+      const response = await server.request({
+        jsonrpc: "2.0", id: index + 2, method: "tools/call",
+        params: { name: "obsidian_keeper_save", arguments: { title, resolved: true, folder_hint: "Inbox", idempotency_key: `merge-${index}`, ...extra } },
+      }, index + 2);
+      const outcome = response.result.structuredContent;
+      assert.equal(outcome.status, "committed", JSON.stringify(outcome));
+      assert.equal(await readFile(join(vaultPath, "Inbox", `${title}.md`), "utf8"), expected);
+      assert.equal(outcome.warnings.length, warnings.length, JSON.stringify(outcome.warnings));
+      warnings.forEach((pattern, at) => assert.match(outcome.warnings[at], pattern));
+    });
+  }
+  assert.deepEqual((await readdir(scratch)).filter((name) => name.startsWith("keeper-fm-")), []);
+});
+
+test("keeper insert rejects bad --date and --tags values the server schema would stop first", async (t) => {
+  const { root, vaultPath } = await createFixtureVault();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const bodyFile = join(root, "body.md");
+  await writeFile(bodyFile, "Body");
+  const keeper = (args) => {
+    try {
+      return JSON.parse(execFileSync("bash", [join(packageRoot, "helpers", "keeper"), "insert", "--vault", vaultPath, "--body-file", bodyFile, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }));
+    } catch (error) {
+      return JSON.parse(error.stdout);
+    }
+  };
+  for (const [label, args] of [
+    ["impossible date", ["--date", "2026-02-30"]],
+    ["century leap day", ["--date", "1900-02-29"]],
+    ["no usable tag", ["--tags", "!!!"]],
+  ]) {
+    const outcome = keeper(["--target", `Inbox/${label}.md`, ...args, "--format", "json"]);
+    assert.equal(outcome.error_code, "INVALID_INPUT", label);
+    await assert.rejects(access(join(vaultPath, "Inbox", `${label}.md`)), { code: "ENOENT" });
+  }
+  assert.equal(keeper(["--target", "Inbox/Leap.md", "--date", "2000-02-29", "--format", "json"]).status, "committed");
+  // A byte that is not UTF-8 must not stop the frontmatter scan under a UTF-8 locale.
+  const latin1 = join(root, "latin1.md");
+  await writeFile(latin1, Buffer.from("---\ntitle: caf\xe9\n---\nBody", "latin1"));
+  const env = { ...process.env, LANG: "en_US.UTF-8" };
+  delete env.LC_ALL;
+  const merged = JSON.parse(execFileSync("bash", [join(packageRoot, "helpers", "keeper"), "insert", "--vault", vaultPath, "--body-file", latin1,
+    "--target", "Inbox/Latin1.md", "--tags", "a", "--format", "json"], { encoding: "utf8", env, stdio: ["ignore", "pipe", "pipe"] }));
+  assert.deepEqual([merged.status, merged.warnings], ["committed", []]);
+  assert.deepEqual(await readFile(join(vaultPath, "Inbox", "Latin1.md")), Buffer.from("---\ntitle: caf\xe9\ntags: [a]\n---\nBody", "latin1"));
+  // The format scan must skip a --tags value, even one that reads as a flag.
+  assert.equal(keeper(["--target", "Inbox/Flag Tag.md", "--tags", "--format", "--format", "json"]).status, "committed");
+  assert.equal(await readFile(join(vaultPath, "Inbox", "Flag Tag.md"), "utf8"), "---\ntags: [format]\n---\n\nBody");
+});
+
+test("an untagged keyed save records the payload hash earlier keepers wrote", async (t) => {
+  const { root, vaultPath, configPath } = await createFixtureVault();
+  const server = startStdioServer(configPath, { XDG_CONFIG_HOME: join(root, "xdg"), XDG_STATE_HOME: join(root, "state") });
+  t.after(async () => {
+    await stopChild(server.child);
+    await rm(root, { recursive: true, force: true });
+  });
+  await server.request({
+    jsonrpc: "2.0", id: 1, method: "initialize",
+    params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "test", version: "1.0" } },
+  }, 1);
+  server.notification({ jsonrpc: "2.0", method: "notifications/initialized" });
+  const saved = await server.request({
+    jsonrpc: "2.0", id: 2, method: "tools/call",
+    params: { name: "obsidian_keeper_save", arguments: { title: "Legacy", body: "Body", resolved: true, folder_hint: "Inbox", idempotency_key: "legacy-0.2.5" } },
+  }, 2);
+  assert.equal(saved.result.structuredContent.status, "committed");
+  const records = join(vaultPath, ".obsidian", "keeper-idempotency");
+  const [record] = await readdir(records);
+  // Written by the mcp-v0.2.5 keeper for this same save; a pending 0.2.5 save
+  // only recovers if the current keeper computes the same value.
+  assert.equal((await readFile(join(records, record), "utf8")).split("\n")[0], "e3bbc28b970df06a743ce4db0bd3b23ffb5f9a99443f984d3828e00bd62624ee");
+});
+
+test("stdio recovers a tagged insert and treats changed tags or date as another save", async (t) => {
+  const { root, vaultPath, configPath } = await createFixtureVault();
+  const crashServer = startStdioServer(configPath, { KEEPER_FAULT_INJECT: "after_note", KEEPER_FAULT_MODE: "crash" });
+  const recoveryServer = startStdioServer(configPath);
+  t.after(async () => {
+    await Promise.all([crashServer, recoveryServer].map((server) => stopChild(server.child)));
+    await rm(root, { recursive: true, force: true });
+  });
+  const base = { title: "Tagged Recovery", body: "Body", resolved: true, folder_hint: "Inbox", idempotency_key: "tagged-crash-1", tags: ["one"], date: "2026-03-15" };
+  const save = (server, id, extra = {}) => server.request({
+    jsonrpc: "2.0", id, method: "tools/call", params: { name: "obsidian_keeper_save", arguments: { ...base, ...extra } },
+  }, id);
+  for (const server of [crashServer, recoveryServer]) {
+    await server.request({
+      jsonrpc: "2.0", id: 1, method: "initialize",
+      params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "test", version: "1.0" } },
+    }, 1);
+    server.notification({ jsonrpc: "2.0", method: "notifications/initialized" });
+  }
+  assert.equal(JSON.parse((await save(crashServer, 2)).result.content[0].text).status, "partial");
+  assert.equal((await save(recoveryServer, 2)).result.structuredContent.status, "committed");
+  assert.equal(await readFile(join(vaultPath, "Inbox", "Tagged Recovery.md"), "utf8"), "---\ntags: [one]\ndate: 2026-03-15\n---\n\nBody");
+  for (const [id, extra] of [[3, { tags: ["two"] }], [4, { date: "2026-03-16" }], [5, { tags: undefined, date: undefined }]]) {
+    assert.equal((await save(recoveryServer, id, extra)).result.structuredContent.error_code, "IDEMPOTENCY_CONFLICT", JSON.stringify(extra));
+  }
+});
+
 test("stdio keeper save enforces resolved target semantics and input limits", async (t) => {
   const { root, vaultPath, configPath } = await createFixtureVault();
   const server = startStdioServer(configPath);

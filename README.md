@@ -591,7 +591,14 @@ error contract instead of leaking SDK validation text.
 `obsidian_keeper_save` accepts `title`, `body`, required `resolved: true` and
 `folder_hint` (the caller-resolved vault-relative target folder; `target` is
 accepted as an alias for it), plus optional `type`,
-`links`, and `session_link_date` (links the note from that day's daily note; needs a valid `daily_path`), plus optional `idempotency_key` and `request_id`. This MCP adapter does not run
+`links`, and `session_link_date` (links the note from that day's daily note; needs a valid `daily_path`), plus optional
+`date` (`YYYY-MM-DD`) and `tags` (up to 20 items, each at most 100 characters, with at least one ASCII letter or digit, and free of `,`, `[`, `]`, and control characters), plus optional `idempotency_key` and `request_id`.
+`date` and `tags` are written to the note's frontmatter. Tags are stored lowercase, with
+spaces and `_` turned into `-` and anything else outside `a-z0-9-` removed. A `date` or `tags`
+key already in the body's frontmatter wins, and the result's `warnings` says so. When the
+body's frontmatter is not plain `key: value` lines closed by a bare `---`, or sits below the
+block that `type` and `links` add, the body is stored as sent and `warnings` says the
+values were not added. A save without `date` or `tags` stores its body as earlier releases did. This MCP adapter does not run
 librarian routing or deduplication. Streamable HTTP
 writes require `idempotency_key`; local stdio calls retain keyless compatibility.
 `obsidian_daily_append` accepts `content`, optional `section`, `date` or
