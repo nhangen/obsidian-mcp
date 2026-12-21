@@ -23,6 +23,8 @@
   "main": "dist/stdio.mjs",
   "files": [
     "dist/",
+    "!dist/bundle/",
+    "!dist/stdio-build-provenance.json",
     "monitor.mjs",
     "contract.json",
     "README.md",

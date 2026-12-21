@@ -8,7 +8,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -122,14 +124,31 @@ class CodexBackfillTest(NativeCaptureFixture):
             self.environment["XDG_" + kind + "_HOME"] = str(
                 self.runtime / kind.lower()
             )
-        # Copy server/ into cls.bundle if not present, or rely on repo dist/stdio.mjs
-        # Pack bundle already mirrors packages/client; copy dist/stdio.mjs into bundle/server for bundle-mode testing
+        # Copy server/ into cls.bundle if not present, or rely on repo dist/bundle/stdio.mjs
+        # Pack bundle already mirrors packages/client; copy dist/bundle/stdio.mjs into bundle/server for bundle-mode testing
         server_dir = self.bundle / "server"
         if not server_dir.exists():
             server_dir.mkdir(parents=True)
-            shutil.copy2(ROOT / "dist" / "stdio.mjs", server_dir / "stdio.mjs")
+            shutil.copy2(ROOT / "dist" / "bundle" / "stdio.mjs", server_dir / "stdio.mjs")
             if (ROOT / "helpers").exists():
                 shutil.copytree(ROOT / "helpers", server_dir / "helpers")
+
+    def test_server_command_falls_back_to_the_checkout_bundle(self):
+        native = runpy.run_path(str(ROOT / "packages/client/bin/obsidian-mcp-native"))
+        resolve = native["resolve_backfill_server_command"]
+        root = self.directory / "checkout"
+        client = root / "packages/client"
+        client.mkdir(parents=True)
+        bundle = root / "dist/bundle/stdio.mjs"
+        bundle.parent.mkdir(parents=True)
+        (root / "dist/stdio.mjs").write_text("unbundled")
+        args = types.SimpleNamespace(mcp_command=None, vault=str(self.vault))
+        with mock.patch.dict(resolve.__globals__, BUNDLE=client):
+            with self.assertRaises(native["NativeError"]) as missing:
+                resolve({}, args)
+            self.assertIn("BACKFILL_SERVER_MISSING", str(missing.exception))
+            bundle.write_text("bundled")
+            self.assertEqual(resolve({}, args)[:2], ["node", str(bundle)])
 
     def attach_user_profile(self):
         result = self.cli(

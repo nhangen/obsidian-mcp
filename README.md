@@ -370,6 +370,7 @@ Normal plugin activation and administrator-managed deployment remain separate.
 From a trusted checkout, with Python 3.11+ and Node.js 22+:
 
 ```bash
+npm ci && npm run build
 python3 scripts/pack-obsidian-mcp-client.py --output /absolute/new/client-bundle
 python3 /absolute/new/client-bundle/bin/obsidian-mcp-client-install \
   --bundle /absolute/new/client-bundle --release-sha256 <trusted-printed-digest>

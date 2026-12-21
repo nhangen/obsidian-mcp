@@ -51,7 +51,7 @@ class ClientPackProvenanceTest(unittest.TestCase):
             for name in ("contract.json", "LICENSE"):
                 shutil.copy2(ROOT / name, root)
 
-            with (root / "dist/stdio.mjs").open("ab") as server:
+            with (root / "dist/bundle/stdio.mjs").open("ab") as server:
                 server.write(b"\n// change after build\n")
             bundle = pathlib.Path(scratch) / "bundle"
             result = subprocess.run(
@@ -267,7 +267,7 @@ class ClientLifecycleTest(unittest.TestCase):
         self.assertEqual(second["bundledServer"]["sourceCommit"], commit)
         self.assertEqual(
             (self.bundle_b / "server/stdio.mjs").read_bytes(),
-            (ROOT / "dist/stdio.mjs").read_bytes(),
+            (ROOT / "dist/bundle/stdio.mjs").read_bytes(),
         )
 
     def test_older_bundle_can_still_be_installed(self) -> None:

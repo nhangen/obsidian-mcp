@@ -361,9 +361,9 @@ class PackerHelperValidationTest(unittest.TestCase):
             for name in ("contract.json", "LICENSE"):
                 shutil.copy2(ROOT / name, fixture)
             dist = fixture / "dist"
-            dist.mkdir()
+            (dist / "bundle").mkdir(parents=True)
             stdio = b"export {};\n"
-            (dist / "stdio.mjs").write_bytes(stdio)
+            (dist / "bundle/stdio.mjs").write_bytes(stdio)
             (dist / "stdio-build-provenance.json").write_text(
                 json.dumps({
                     "sha256": hashlib.sha256(stdio).hexdigest(),
