@@ -40,7 +40,7 @@ KEEPER_DEFER_OUTPUT=0
 KEEPER_PREPARED_TARGET=""
 
 keeper_json_escape() {
-  printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g; s//\\r/g; s/	/\\t/g'
+  printf '%s' "$1" | LC_ALL=C sed 's/\\/\\\\/g; s/"/\\"/g; s//\\r/g; s/	/\\t/g'
 }
 
 keeper_json_array() {
@@ -225,7 +225,7 @@ keeper_idempotency_stored_path() {
         candidate="${line#path:}"
         [ -n "$candidate" ] || continue
         case "$candidate" in
-          /*|*$'\r'*|*$'\t'*) continue ;;
+          /*|*[[:cntrl:]]*) continue ;;
         esac
         case "/$candidate/" in
           *"/../"*) continue ;;

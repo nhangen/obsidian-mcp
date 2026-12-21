@@ -492,6 +492,55 @@ test("a conflict with a note save that stopped partway names the unfinished note
   assert.match(outcome.recovery.action, /already belongs to another save \(Inbox\/Unfinished\.md\), which is unfinished;/);
 });
 
+test("stored paths are named only when they are safe and fit the 240-byte limit", async (t) => {
+  const { root, vaultPath, configPath } = await createFixtureVault();
+  const server = startStdioServer(configPath, { LC_ALL: "en_US.UTF-8" });
+  t.after(async () => {
+    await stopChild(server.child);
+    await rm(root, { recursive: true, force: true });
+  });
+  const recordDir = join(vaultPath, ".obsidian", "keeper-idempotency");
+  await mkdir(recordDir, { recursive: true });
+  await initializeServer(server);
+
+  const edgePath = `Inbox/${"a".repeat(110)}.md`;
+  assert.equal(Buffer.byteLength(edgePath), 119);
+  const cases = [
+    { name: "absolute", path: "/etc/note.md", named: false },
+    { name: "parent", path: "Inbox/../../note.md", named: false },
+    { name: "carriage-return", path: "Inbox/a\rb.md", named: false },
+    { name: "tab", path: "Inbox/a\tb.md", named: false },
+    { name: "escape", path: "Inbox/a\u001bb.md", named: false },
+    { name: "control", path: "Inbox/a\u0001b.md", named: false },
+    { name: "unicode", path: "Inbox/Ünï—à日.md", named: true },
+    { name: "at-limit", path: edgePath, named: true },
+    { name: "over-limit", path: `a${edgePath}`, named: false },
+    { name: "multibyte-at-limit", path: `a${"é".repeat(59)}`, named: true },
+    { name: "multibyte-over-limit", path: "é".repeat(60), named: false },
+  ];
+  let id = 2;
+  for (const { name, path, named } of cases) {
+    const key = `stored-path-${name}`;
+    await writeFile(join(recordDir, idempotencyRecordHash(key)), `${"0".repeat(64)}\ncommitted\npath:${path}\n`, "utf8");
+    const response = await callTool(server, id++, "obsidian_keeper_save", { title: "Probe", body: "Probe", resolved: true, folder_hint: "Inbox", idempotency_key: key });
+    const { outcome } = assertBoundedConflictOutcome(response, "Inbox/Probe.md");
+    assert.equal(
+      outcome.recovery.action,
+      `idempotency_key already belongs to another save${named ? ` (${path})` : ""}; to save this content as new, send it again with a new idempotency_key`,
+      name,
+    );
+  }
+
+  const invalidKey = "stored-path-invalid-utf8";
+  await writeFile(
+    join(recordDir, idempotencyRecordHash(invalidKey)),
+    Buffer.concat([Buffer.from(`${"0".repeat(64)}\ncommitted\npath:Inbox/a`), Buffer.from([0xff]), Buffer.from("b.md\n")]),
+  );
+  const invalid = await callTool(server, id, "obsidian_keeper_save", { title: "Probe", body: "Probe", resolved: true, folder_hint: "Inbox", idempotency_key: invalidKey });
+  const { outcome } = assertBoundedConflictOutcome(invalid, "Inbox/Probe.md");
+  assert.match(outcome.recovery.action, /send it again with a new idempotency_key/);
+});
+
 test("tools/list descriptions steer clients toward unique per-save idempotency keys", async (t) => {
   const { root, configPath } = await createFixtureVault();
   const server = startStdioServer(configPath);
