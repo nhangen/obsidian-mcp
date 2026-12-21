@@ -8,6 +8,7 @@ on:
       - 'packages/client/**'
       - 'helpers/**'
       - 'scripts/build-shell-capture-parser.py'
+      - 'scripts/check-released-contract.sh'
       - 'scripts/pack-obsidian-mcp-client.py'
       - 'scripts/release-client.sh'
       - 'scripts/build.mjs'
