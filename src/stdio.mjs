@@ -403,7 +403,7 @@ function commitMetadata(repository, approvedRoots, signal) {
   requireHelper(metadataScript);
   requireHelper(join(dirname(metadataScript), "lib", "commit-capture-parse.sh"));
   return new Promise((resolveResult, reject) => {
-    const child = spawn("bash", [metadataScript, "-C", canonicalRepository], {
+    const child = spawn("bash", [metadataScript, "-C", canonicalRepository, ...approvedRoots.flatMap((root) => ["--within", root])], {
       cwd: canonicalRepository,
       env: childEnvironment(),
       detached: process.platform !== "win32",
@@ -451,6 +451,10 @@ function commitMetadata(repository, approvedRoots, signal) {
     });
     child.on("close", (code) => {
       if (stopping) return;
+      if (code === 3) {
+        finish(reject, outsideRoots());
+        return;
+      }
       if (code !== 0) {
         finish(reject, codedError("READ_FAILED", stderrOutput.trim() || `commit metadata exited with ${code}`));
         return;
