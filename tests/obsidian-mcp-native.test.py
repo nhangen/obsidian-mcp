@@ -7760,15 +7760,16 @@ module.hook(home, descriptor, json.loads(event))
         advisory = self.hook(
             "PreToolUse",
             cwd=str(self.project),
-            tool_name="Bash",
+            tool_name="mcp__obsidian-write__obsidian_keeper_save",
             tool_use_id="pretool-1",
-            tool_input={"command": "pwd"},
-        )
+            tool_input={},
+        )["hookSpecificOutput"]
+        self.assertEqual(advisory["permissionDecision"], "deny")
         self.assertIn(
             "SESSION_WORKSPACE_CHANGED; original workspace path missing",
-            json.dumps(advisory),
+            advisory["permissionDecisionReason"],
         )
-        self.assertNotIn("with pending evidence", json.dumps(advisory))
+        self.assertNotIn("with pending evidence", advisory["permissionDecisionReason"])
         self.assert_refusal_left_binding(worktree_key)
 
     def test_missing_source_workspace_pretooluse_reports_open_turn_as_pending(self):
@@ -7780,13 +7781,14 @@ module.hook(home, descriptor, json.loads(event))
         advisory = self.hook(
             "PreToolUse",
             cwd=str(self.project),
-            tool_name="Bash",
+            tool_name="mcp__obsidian-write__obsidian_keeper_save",
             tool_use_id="pretool-2",
-            tool_input={"command": "ls"},
-        )
+            tool_input={},
+        )["hookSpecificOutput"]
+        self.assertEqual(advisory["permissionDecision"], "deny")
         self.assertIn(
             "SESSION_WORKSPACE_CHANGED; original workspace path missing with pending evidence",
-            json.dumps(advisory),
+            advisory["permissionDecisionReason"],
         )
         self.assert_refusal_left_binding(worktree_key)
 
