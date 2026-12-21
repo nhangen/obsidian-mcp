@@ -880,7 +880,7 @@ keeper_fm_warn() {
 keeper_stage_frontmatter() {
   local body_file="$1" tags="$2" date="$3" wrapped="$4"
   local first_line="" keys_have="" closing="" closing_line="" lines="" out
-  local LC_ALL=C
+  local -x LC_ALL=C
 
   KEEPER_STAGED_FM=""
   out="$(mktemp "${TMPDIR:-/tmp}/keeper-fm-XXXXXX")" || return 1
@@ -895,7 +895,7 @@ keeper_stage_frontmatter() {
   IFS= read -r first_line < "$body_file" || :
   case "$first_line" in
     ---)
-      closing="$(awk 'NR > 1 && /^(---|\.\.\.)[ \t\r]*$/ { print NR; exit }' "$body_file")"
+      closing="$(awk 'NR > 1 && /^(---|\.\.\.)[ \t\r]*$/ { print NR; exit }' "$body_file")" || return 1
       if [ -z "$closing" ]; then
         keeper_fm_warn "tags and date were not added: the note body has unclosed frontmatter"
         cat "$body_file" > "$out"

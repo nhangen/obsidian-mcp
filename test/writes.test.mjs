@@ -506,6 +506,15 @@ test("keeper insert rejects bad --date and --tags values the server schema would
     await assert.rejects(access(join(vaultPath, "Inbox", `${label}.md`)), { code: "ENOENT" });
   }
   assert.equal(keeper(["--target", "Inbox/Leap.md", "--date", "2000-02-29", "--format", "json"]).status, "committed");
+  // A byte that is not UTF-8 must not stop the frontmatter scan under a UTF-8 locale.
+  const latin1 = join(root, "latin1.md");
+  await writeFile(latin1, Buffer.from("---\ntitle: caf\xe9\n---\nBody", "latin1"));
+  const env = { ...process.env, LANG: "en_US.UTF-8" };
+  delete env.LC_ALL;
+  const merged = JSON.parse(execFileSync("bash", [join(packageRoot, "helpers", "keeper"), "insert", "--vault", vaultPath, "--body-file", latin1,
+    "--target", "Inbox/Latin1.md", "--tags", "a", "--format", "json"], { encoding: "utf8", env, stdio: ["ignore", "pipe", "pipe"] }));
+  assert.deepEqual([merged.status, merged.warnings], ["committed", []]);
+  assert.deepEqual(await readFile(join(vaultPath, "Inbox", "Latin1.md")), Buffer.from("---\ntitle: caf\xe9\ntags: [a]\n---\nBody", "latin1"));
   // The format scan must skip a --tags value, even one that reads as a flag.
   assert.equal(keeper(["--target", "Inbox/Flag Tag.md", "--tags", "--format", "--format", "json"]).status, "committed");
   assert.equal(await readFile(join(vaultPath, "Inbox", "Flag Tag.md"), "utf8"), "---\ntags: [format]\n---\n\nBody");
