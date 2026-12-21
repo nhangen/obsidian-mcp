@@ -11006,6 +11006,60 @@ class CaptureShellParserTest(NativeCaptureFixture):
             ["git", "commit", "-m", "fixture"],
         )
 
+    def test_wrapped_commit_honors_the_same_git_config_files_as_a_direct_one(self):
+        cases = (
+            ("installed system file", True, {}, 1),
+            ("system file opted out", True, {"GIT_CONFIG_NOSYSTEM": "1"}, 0),
+            ("system file variable", False, {"GIT_CONFIG_SYSTEM": "{config}"}, 1),
+            ("global file variable", False, {"GIT_CONFIG_GLOBAL": "{config}"}, 1),
+        )
+        for index, (label, installed, variables, status) in enumerate(cases):
+            if index:
+                self.tearDown()
+                self.setUp()
+            with self.subTest(label):
+                hooks = self.directory / "machine-hooks"
+                hooks.mkdir()
+                hook = hooks / "pre-commit"
+                hook.write_text("#!/bin/sh\necho machine hook ran >&2\nexit 1\n")
+                hook.chmod(0o755)
+                config = self.directory / "machine-gitconfig"
+                config.write_text(f"[core]\n\thooksPath = {hooks}\n")
+                self.configure()
+                self.hook("UserPromptSubmit", prompt="work")
+                rewritten = self.hook(
+                    "PreToolUse",
+                    tool_name="Bash",
+                    tool_use_id="config-call",
+                    tool_input={"command": "git commit --allow-empty -m fixture"},
+                )
+                del self.environment["GIT_CONFIG_NOSYSTEM"]
+                if installed:
+                    # Stands in for /etc/gitconfig, which a test must not edit.
+                    shim = self.directory / "shim"
+                    shim.mkdir()
+                    (shim / "git").write_text(
+                        f"#!/bin/sh\nGIT_CONFIG_SYSTEM={shlex.quote(str(config))}"
+                        f' exec {shlex.quote(shutil.which("git"))} "$@"\n'
+                    )
+                    (shim / "git").chmod(0o755)
+                    self.environment["PATH"] = (
+                        f"{shim}{os.pathsep}{self.environment['PATH']}"
+                    )
+                for key, value in variables.items():
+                    self.environment[key] = value.format(config=config)
+                direct = subprocess.run(
+                    ["git", "config", "--get", "core.hooksPath"],
+                    cwd=self.project,
+                    env=self.environment,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(direct.stdout.strip() == str(hooks), bool(status))
+                executed = self.execute_rewritten(rewritten)
+                self.assertEqual(executed.returncode, status, executed.stderr)
+                self.assertEqual("machine hook ran" in executed.stderr, bool(status))
+
     def test_add_commit_chain_runs_and_is_captured_by_the_reflog_watch(self):
         self.configure()
         self.git("commit", "--allow-empty", "-m", "base")
