@@ -60,7 +60,9 @@ def git(repository, arguments, allowed=(0,), limit=GIT_OUTPUT_LIMIT):
             env=isolated_environment(),
             start_new_session=True,
         )
-    except (OSError, ValueError):
+    except OSError:
+        raise ProducerError("GIT_UNAVAILABLE") from None
+    except ValueError:
         raise ProducerError("GIT_FAILED") from None
 
     output = bytearray()
@@ -127,7 +129,8 @@ def read_event():
     required = {"schemaVersion", "event", "outcome", "repository", "commit"}
     if not isinstance(event, dict) or set(event) - {"registration"} != required:
         raise ProducerError("EVENT_INVALID")
-    if "registration" in event and event["registration"] != "agent":
+    registration = event.get("registration")
+    if "registration" in event and registration not in ("agent", "retained"):
         raise ProducerError("EVENT_INVALID")
     if type(event["schemaVersion"]) is not int or event["schemaVersion"] != 1:
         raise ProducerError("EVENT_INVALID")
@@ -143,7 +146,7 @@ def read_event():
         or HASH_PATTERN.fullmatch(commit) is None
     ):
         raise ProducerError("EVENT_INVALID")
-    return repository, commit, "registration" in event
+    return repository, commit, registration
 
 
 def resolve_repository(repository):
@@ -323,11 +326,13 @@ def commit_timestamp(repository, commit):
 
 
 def produce():
-    repository_text, commit, registered = read_event()
+    repository_text, commit, registration = read_event()
     repository = resolve_repository(repository_text)
     validate_commit(repository, commit)
     # A registered commit may be behind HEAD, so the branch is only known at HEAD.
-    if registered:
+    if registration == "retained":
+        branch = ""
+    elif registration == "agent":
         branch = branch_name(repository) if head_hash(repository) == commit else ""
     else:
         validate_head(repository, commit)
@@ -335,7 +340,7 @@ def produce():
     files = commit_files(repository, commit)
     org_repo, repo_name = repository_identity(repository)
     date, commit_time = commit_timestamp(repository, commit)
-    if not registered:
+    if registration is None:
         validate_head(repository, commit)
     segment = branch.rsplit("/", 1)[-1] if branch else ""
     ticket_match = TICKET_PATTERN.match(segment)
