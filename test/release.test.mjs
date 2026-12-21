@@ -184,7 +184,7 @@ test("release workflow builds immutable revisions and only publishes pushed tags
   assert.ok(helperList, "build script lists bundled helpers");
   const bundledHelpers = [...helperList[1].matchAll(/"([^"]+)"/g)].map(([, path]) => `dist/helpers/${path}`);
   assert.ok(bundledHelpers.includes("dist/helpers/keeper"));
-  for (const runtimeFile of ["package.json", "dist/stdio.mjs", "dist/http.mjs", "dist/runtime-lock.json", ...bundledHelpers]) {
+  for (const runtimeFile of ["package.json", "dist/stdio.mjs", "dist/http.mjs", "dist/settings.mjs", "dist/tour.mjs", "dist/version.mjs", "dist/runtime-lock.json", ...bundledHelpers]) {
     assert.ok(requiredFiles.includes(runtimeFile), `release tarball check requires ${runtimeFile}`);
   }
   for (const job of [qualityJob, bundleJob]) {
