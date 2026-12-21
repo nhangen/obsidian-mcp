@@ -163,6 +163,21 @@ class NativeCaptureFixture(unittest.TestCase):
         self.assertEqual(record["snapshot"], "stale-watcher")
         self.assertEqual(record["status"], "not_captured")
 
+    def hold_gate(self, path):
+        gate = path.with_name("active.json")
+        gate.write_text(
+            json.dumps(
+                dict(
+                    schemaVersion=1,
+                    session=path.stem,
+                    reason="commit_capture",
+                    since=0,
+                )
+            )
+        )
+        gate.chmod(0o600)
+        return gate
+
     def pending_commit(self):
         args = dict(
             tool_name="Bash",
@@ -3018,6 +3033,41 @@ class ClaudePluginCaptureTest(NativeCaptureFixture):
         self.assertEqual(state["snapshots"], {})
         self.assert_stale_watcher_miss_journaled(path)
 
+    def saved_session(self):
+        self.configure()
+        self.git("commit", "--allow-empty", "-m", "base")
+        self.hook("UserPromptSubmit", prompt="work")
+        [path] = self.state_paths()
+        self.save(path, bare=True)
+        return path
+
+    def test_next_prompt_retries_own_idle_gate_release_after_busy_lock(self):
+        path = self.saved_session()
+        gate = self.hold_gate(path)
+        self.put_stale_watcher_snapshot(path)
+
+        with self.load_native().gate_lock(path.parent.parent):
+            self.hook("UserPromptSubmit", prompt="busy")
+            self.assertEqual(json.loads(path.read_text())["snapshots"], {})
+            self.assertTrue(gate.exists())
+
+        self.hook("UserPromptSubmit", prompt="retry")
+        self.assertFalse(gate.exists())
+
+    def test_busy_gate_lock_is_silent_without_an_own_gate(self):
+        path = self.saved_session()
+
+        with self.load_native().gate_lock(path.parent.parent):
+            result = self.cli(
+                "hook",
+                "--home",
+                str(self.home),
+                payload=self.event("SessionStart", source="resume"),
+            )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("could not be released", result.stderr)
+
     def test_busy_state_keeps_commit_gate_and_unrelated_shell_advisory(self):
         self.start()
         path, _, commit = self.pending_commit()
@@ -5177,6 +5227,13 @@ class UserCaptureTest(NativeCaptureFixture):
     test_compact_skip_runs_through_the_claude_hook = (
         ClaudePluginCaptureTest.test_compact_skip_runs_through_the_claude_hook
     )
+    test_next_prompt_retries_own_idle_gate_release_after_busy_lock = (
+        ClaudePluginCaptureTest.test_next_prompt_retries_own_idle_gate_release_after_busy_lock
+    )
+    test_busy_gate_lock_is_silent_without_an_own_gate = (
+        ClaudePluginCaptureTest.test_busy_gate_lock_is_silent_without_an_own_gate
+    )
+    saved_session = ClaudePluginCaptureTest.saved_session
     event = ClaudePluginCaptureTest.event
     session_arguments = ClaudePluginCaptureTest.session_arguments
     save = ClaudePluginCaptureTest.save
@@ -12207,31 +12264,6 @@ class OutsideCommitTest(NativeCaptureFixture):
         self.assertIn("PREVIOUS_CAPTURE_UNRESOLVED", retained)
         self.assertIn(self.offer_command(path) + " --repo ", retained)
         self.assert_runs_unchanged(self.bash(command, "paused-call"))
-
-    def test_user_prompt_retries_own_idle_gate_release_after_retire(self):
-        """Issue #158: When release_idle_commit_gate fails (gate lock busy),
-        the next UserPromptSubmit should retry the release if the session
-        still owns the gate and has no pending captures.
-
-        This test verifies the retry logic doesn't crash and the hook completes.
-        """
-        self.configure()
-        self.git("commit", "--allow-empty", "-m", "base")
-        self.hook("UserPromptSubmit", prompt="work")
-
-        key = self.session_key("session-1")
-        path = self.state_paths()[0]
-
-        # Save the session to establish a clean state
-        self.save(path, bare=True)
-
-        # Send another UserPromptSubmit - this should trigger the retry logic
-        # even if there's no gate to release (the retry is idempotent)
-        output = self.hook("UserPromptSubmit", prompt="continue")
-
-        # Verify the hook completed without error
-        self.assertNotIn("error", output)
-        self.assertIn("hookSpecificOutput", output)
 
 
 if __name__ == "__main__":

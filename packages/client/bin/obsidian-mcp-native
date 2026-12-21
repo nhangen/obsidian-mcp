@@ -2678,9 +2678,6 @@ def user_hook(home, profile, event):
                     if (retired or reconciled) and record["paused"] and not drain_reasons(child_state):
                         record["paused"] = False
                         atomic_write(path, encode(record))
-                    # Retry idle gate release if this session still owns it and has no pending work (#158)
-                    if child_state is not None:
-                        release_idle_commit_gate(child, session, child_state)
             if any(
                 p.name.startswith(".capture-")
                 for p in streamed_entries(checked_state_directory(child))
@@ -3747,6 +3744,8 @@ def idle_commit_gate(state):
 def release_idle_commit_gate(home, session, state):
     if idle_commit_gate(state):
         try:
+            if (active_request(home) or {}).get("session") != session:
+                return
             with gate_lock(home, wait=0) as directory:
                 if (active_request(home) or {}).get("session") == session:
                     release_gate(directory)
@@ -4919,7 +4918,9 @@ def engine_hook(home, profile, event):
         raise NativeError("PROJECT_MISMATCH")
     with state_lock(home, session) as (state, path):
         if state is not None:
-            retire_watcher_snapshots(home, session, state, path)
+            # A busy gate lock can defeat the release that follows a retire.
+            if not retire_watcher_snapshots(home, session, state, path):
+                release_idle_commit_gate(home, session, state)
             if reconcile_in_flight_session(state, profile):
                 atomic_write(path, encode(state))
         if attached_profile(profile):
