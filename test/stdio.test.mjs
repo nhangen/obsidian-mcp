@@ -659,7 +659,9 @@ test("commit metadata requires the whole checkout to be inside an approved root"
   const alias = join(fixture, "alias");
   await symlink(nested, alias);
   const helper = join(repositoryRoot, "helpers", "commit-meta.sh");
-  const record = execFileSync("bash", [helper, "-C", nested, "--within", alias], { env, encoding: "utf8" });
+  const record = execFileSync("bash", [helper, "-C", nested, "--within", alias], {
+    env: { ...env, OBSIDIAN_LOCAL_MD: config }, encoding: "utf8",
+  });
   assert.match(record, /nested subject/);
 });
 
