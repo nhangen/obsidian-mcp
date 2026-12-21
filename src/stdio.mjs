@@ -1304,7 +1304,7 @@ export function createServer({ supportedProtocolVersions = protocolVersions, sco
     "obsidian_daily_append",
     {
       title: "Append to note",
-      description: "Append a section to a daily note (default today, or `date`), or to an exact vault-relative .md note via `target_path`. `skip_if_hash` skips the write when a section heading already carries that commit hash. `init_content` seeds a note that does not exist yet (for example, frontmatter); it is ignored when the note exists. `idempotency_key` (required for remote writes) identifies one save: make it unique per save (for example, a short description plus a random suffix) and reuse it only when retrying that exact save.",
+      description: "Append a section to a daily note (default today, or `date`), or to an exact vault-relative .md note via `target_path`. `skip_if_hash` skips the write when a section heading already carries that commit hash. `init_content` seeds a note that does not exist yet (for example, frontmatter); it is ignored when the note exists. `idempotency_key` (required for remote writes) identifies one save: make it unique per save (for example, a short description plus a random suffix) and reuse it only when retrying that exact save. If `date` was omitted, a retry on a later day must pass the original date.",
       inputSchema: advertisedInputSchema(dailyAppendInput),
       outputSchema: writeOutput,
       annotations: writeToolAnnotations,

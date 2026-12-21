@@ -558,4 +558,6 @@ test("tools/list descriptions steer clients toward unique per-save idempotency k
     assert.match(tool.description, /unique per save/i);
     assert.match(tool.description, /reuse it only when retrying that exact save/i);
   }
+  const append = tools.result.tools.find((candidate) => candidate.name === "obsidian_daily_append");
+  assert.match(append.description, /If `date` was omitted, a retry on a later day must pass the original date\./);
 });
