@@ -28,6 +28,7 @@ BRIDGE_LINE_LIMIT = 65536
 FILE_LIMIT = 1048576
 ROUTES_LIMIT = 65536
 ROUTES_COUNT = 128
+PRODUCER_CAUSE_PATTERN = re.compile(rb"error:([A-Z_]{1,64})\n")
 HASH_PATTERN = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 DATE_PATTERN = re.compile(r"\d{4}-\d{2}-\d{2}\Z")
 TIME_PATTERN = re.compile(r"\d{2}:\d{2}\Z")
@@ -47,10 +48,12 @@ MATRIX_STATUSES = {"supported", "compatibility", "planned"}
 
 
 class CaptureError(Exception):
-    def __init__(self, code, envelope=None, detail=None):
+    def __init__(self, code, envelope=None, detail=None, cause=None):
         self.code = code
         self.envelope = envelope
         self.detail = detail
+        # For in-process callers only: the CLI's diagnostics are documented.
+        self.cause = cause
 
 
 def bounded_utf8(value, maximum, allow_empty=True):
@@ -129,7 +132,7 @@ def read_json_file(path, limit, code):
         value = json.loads(raw)
     except CaptureError:
         raise
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+    except (OSError, ValueError, RecursionError):
         raise CaptureError(code) from None
     if not isinstance(value, dict):
         raise CaptureError(code)
@@ -213,6 +216,30 @@ def select_initialize_protocol(contract):
     )
 
 
+def contract_errors(contract):
+    tools = contract.get("tools") if isinstance(contract, dict) else None
+    tool = tools.get("obsidian_daily_append") if isinstance(tools, dict) else None
+    errors = tool.get("errors") if isinstance(tool, dict) else None
+    if (
+        not isinstance(errors, list)
+        or not errors
+        or not all(
+            isinstance(code, str)
+            and re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", code) is not None
+            for code in errors
+        )
+    ):
+        raise CaptureError("BUNDLE_INVALID")
+    return frozenset(errors)
+
+
+def load_contract_errors(bundle):
+    contract, _ = read_json_file(
+        bundle / "contract.json", FILE_LIMIT, "BUNDLE_INVALID"
+    )
+    return contract_errors(contract)
+
+
 def load_bundle():
     bundle = Path(__file__).resolve().parent.parent
     manifest, _ = read_json_file(bundle / "manifest.json", 65536, "BUNDLE_INVALID")
@@ -262,18 +289,7 @@ def load_bundle():
         ) from None
     validate_tool_schema(schema, "The bundled contract")
     protocol = select_initialize_protocol(contract)
-    errors = contract.get("tools", {}).get("obsidian_daily_append", {}).get("errors")
-    if (
-        not isinstance(errors, list)
-        or not errors
-        or not all(
-            isinstance(code, str)
-            and re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", code) is not None
-            for code in errors
-        )
-    ):
-        raise CaptureError("BUNDLE_INVALID")
-    return bundle, protocol, frozenset(errors)
+    return bundle, protocol, contract_errors(contract)
 
 
 def group_exists(process):
@@ -390,6 +406,17 @@ def bounded_exchange(process, payload, timeout=PRODUCER_TIMEOUT):
     return bytes(output)
 
 
+def producer_cause(process):
+    try:
+        os.set_blocking(process.stderr.fileno(), False)
+        match = PRODUCER_CAUSE_PATTERN.fullmatch(
+            os.read(process.stderr.fileno(), 128)
+        )
+    except OSError:
+        return None
+    return match[1].decode("ascii") if match else None
+
+
 def run_producer(bundle, event, python_executable=None, *, timeout=PRODUCER_TIMEOUT):
     try:
         process = subprocess.Popen(
@@ -397,15 +424,18 @@ def run_producer(bundle, event, python_executable=None, *, timeout=PRODUCER_TIME
             + [str(bundle / "bin/obsidian-mcp-commit-event")],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
             start_new_session=True,
         )
-    except (OSError, ValueError):
+    except OSError:
+        raise CaptureError("EVENT_REJECTED", cause="SPAWN_FAILED") from None
+    except ValueError:
         raise CaptureError("EVENT_REJECTED") from None
-    encoded = json.dumps(event, separators=(",", ":")).encode() + b"\n"
-    stdout = bounded_exchange(process, encoded, timeout)
-    if process.returncode != 0:
-        raise CaptureError("EVENT_REJECTED")
+    with process.stderr:
+        encoded = json.dumps(event, separators=(",", ":")).encode() + b"\n"
+        stdout = bounded_exchange(process, encoded, timeout)
+        if process.returncode != 0:
+            raise CaptureError("EVENT_REJECTED", cause=producer_cause(process))
     try:
         metadata = json.loads(stdout)
     except (UnicodeDecodeError, json.JSONDecodeError):

@@ -334,6 +334,11 @@ class PackerHelperValidationTest(unittest.TestCase):
             "contractSha256": "0" * 64,
             "sourceCommit": "f" * 40,
         }
+        manifest["bundledServer"] = {
+            "sha256": "a" * 64,
+            "sourceCommit": "f" * 40,
+            "sourceTreeDirty": False,
+        }
         files["manifest.json"] = (json.dumps(manifest, indent=2) + "\n").encode()
         files["release.json"] = packer.release_metadata(files)
         inventory = json.loads(files["release.json"])["files"]
@@ -343,6 +348,75 @@ class PackerHelperValidationTest(unittest.TestCase):
             self.assertEqual(entries[vendor]["mode"], 0o755)
             self.assertEqual(entries[vendor]["sha256"], hashlib.sha256(files[vendor]).hexdigest())
         self.assertEqual(entries["vendor/shell-capture-parser/BUILD-PROVENANCE.json"]["mode"], 0o644)
+
+    def test_cli_refuses_malformed_pack_metadata(self):
+        with tempfile.TemporaryDirectory(prefix="helper-pack-metadata-") as directory:
+            root = Path(directory)
+            fixture = root / "repo"
+            (fixture / "scripts").mkdir(parents=True)
+            shutil.copy2(PACKER, fixture / "scripts")
+            client = fixture / "packages/client"
+            shutil.copytree(CLIENT, client)
+            shutil.copytree(ROOT / "helpers", fixture / "helpers")
+            for name in ("contract.json", "LICENSE"):
+                shutil.copy2(ROOT / name, fixture)
+            dist = fixture / "dist"
+            dist.mkdir()
+            stdio = b"export {};\n"
+            (dist / "stdio.mjs").write_bytes(stdio)
+            (dist / "stdio-build-provenance.json").write_text(
+                json.dumps({
+                    "sha256": hashlib.sha256(stdio).hexdigest(),
+                    "sourceCommit": "f" * 40,
+                    "sourceTreeDirty": False,
+                }),
+                encoding="utf-8",
+            )
+
+            def pack(output):
+                return subprocess.run(
+                    [sys.executable, str(fixture / "scripts" / PACKER.name), "--output", str(output)],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+
+            baseline = root / "baseline"
+            result = pack(baseline)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue((baseline / "release.json").is_file())
+
+            manifest = client / "manifest.json"
+            provenance = client / "vendor/shell-capture-parser/BUILD-PROVENANCE.json"
+            cases = (
+                (manifest, None, [], "manifest.json must be a JSON object"),
+                (manifest, "readBridge", [], "manifest.json must carry a readBridge object"),
+                (manifest, "commitCapture", [], "manifest.json must carry a commitCapture object"),
+                (provenance, None, [], "BUILD-PROVENANCE.json must be a JSON object"),
+                (provenance, "module", [], "BUILD-PROVENANCE.json must carry a module object"),
+                (provenance, "toolchain", [], "BUILD-PROVENANCE.json must carry a toolchain object"),
+                (provenance, "build", [], "BUILD-PROVENANCE.json must carry a build object"),
+                (provenance, "licenses", [None], "BUILD-PROVENANCE.json must carry a licenses array of objects"),
+                (provenance, "licenses", [{"path": []}], "BUILD-PROVENANCE.json must carry a licenses array of objects"),
+            )
+            output = root / "rejected-bundle"
+            for path, field, value, diagnostic in cases:
+                with self.subTest(file=path.name, field=field, value=value):
+                    original = path.read_bytes()
+                    document = json.loads(original)
+                    if field is None:
+                        document = value
+                    else:
+                        document[field] = value
+                    try:
+                        path.write_text(json.dumps(document), encoding="utf-8")
+                        result = pack(output)
+                    finally:
+                        path.write_bytes(original)
+                    self.assertEqual(result.returncode, 64, result.stderr)
+                    self.assertIn(diagnostic, result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
+                    self.assertFalse(output.exists())
 
     def test_read_json_object_validates_mapping_shape(self):
         packer = self.load_packer()

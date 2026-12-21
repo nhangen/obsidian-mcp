@@ -247,7 +247,7 @@ def parse_release(
         "readBridge",
         "releaseId",
     }
-    if set(metadata) != expected_keys:
+    if set(metadata) - {"bundledServer"} != expected_keys:
         fail("release metadata schema is invalid")
     if metadata.get("formatVersion") != 1:
         fail("unsupported release metadata format")
@@ -387,6 +387,24 @@ def verify_contract(bundle: Path, metadata: dict) -> None:
     pin = metadata.get("pinnedServer")
     if not isinstance(pin, dict) or pin.get("contractSha256") != digest(contract_bytes):
         fail("release server pin does not match contract bytes")
+    if "bundledServer" in manifest or "bundledServer" in metadata:
+        bundled_server = metadata.get("bundledServer")
+        if (
+            "bundledServer" not in metadata
+            or manifest.get("bundledServer") != bundled_server
+        ):
+            fail("release bundled server provenance does not match client manifest")
+        if (
+            not isinstance(bundled_server, dict)
+            or set(bundled_server) != {"sha256", "sourceCommit", "sourceTreeDirty"}
+            or not isinstance(bundled_server["sourceCommit"], str)
+            or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", bundled_server["sourceCommit"])
+            or not isinstance(bundled_server["sourceTreeDirty"], bool)
+        ):
+            fail("release bundled server provenance is invalid")
+        server_entry = entries.get("server/stdio.mjs")
+        if server_entry is None or bundled_server["sha256"] != server_entry["sha256"]:
+            fail("release bundled server digest does not match inventory")
     bridge = metadata.get("readBridge")
     manifest_bridge = manifest.get("readBridge")
     if not isinstance(bridge, dict) or not isinstance(manifest_bridge, dict):
