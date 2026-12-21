@@ -2,24 +2,24 @@
   "catalogVersion": 1,
   "contract": {
     "repository": "nhangen/obsidian-mcp",
-    "commit": "f149775627f6ef3d1e7757f4e7d2de59fd03f760",
+    "commit": "6131eb021ee1bc1b3ebbedc9d4c78e13e3e35780",
     "path": "contract.json",
     "contractVersion": "0.1.4",
     "sha256": "cf1ebf4231bc5dbf13b62b0d234596070c6a1c63f8f01ef62340caa476772d5c"
   },
   "release": {
-    "tag": "mcp-v0.2.5",
-    "url": "https://github.com/nhangen/obsidian-mcp/releases/tag/mcp-v0.2.5",
-    "sourceCommit": "f149775627f6ef3d1e7757f4e7d2de59fd03f760",
+    "tag": "mcp-v0.2.6",
+    "url": "https://github.com/nhangen/obsidian-mcp/releases/tag/mcp-v0.2.6",
+    "sourceCommit": "6131eb021ee1bc1b3ebbedc9d4c78e13e3e35780",
     "asset": {
-      "name": "nhangen-obsidian-mcp-0.2.5.tgz",
-      "url": "https://github.com/nhangen/obsidian-mcp/releases/download/mcp-v0.2.5/nhangen-obsidian-mcp-0.2.5.tgz",
-      "sha256": "4062af101fed8ab08b722df361847fa4d2d107cd8f9d5240f12738b4889dc2ac"
+      "name": "nhangen-obsidian-mcp-0.2.6.tgz",
+      "url": "https://github.com/nhangen/obsidian-mcp/releases/download/mcp-v0.2.6/nhangen-obsidian-mcp-0.2.6.tgz",
+      "sha256": "015015d232ab1e3d2b36a9ae3bb286203dc3bec6e11d591b18bf4afd0962de5e"
     },
     "metadata": {
-      "name": "nhangen-obsidian-mcp-0.2.5.release.json",
-      "url": "https://github.com/nhangen/obsidian-mcp/releases/download/mcp-v0.2.5/nhangen-obsidian-mcp-0.2.5.release.json",
-      "sha256": "7884fac99c9902d612bf291ced52df3a39934e238b20bc52553198c882b54b00"
+      "name": "nhangen-obsidian-mcp-0.2.6.release.json",
+      "url": "https://github.com/nhangen/obsidian-mcp/releases/download/mcp-v0.2.6/nhangen-obsidian-mcp-0.2.6.release.json",
+      "sha256": "af62a591074b9f1641eb66f26bf9f9c0ab9981df8c01328c3cf0923604686218"
     }
   },
   "server": {
