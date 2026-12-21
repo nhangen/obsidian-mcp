@@ -176,7 +176,7 @@ test("release workflow builds immutable revisions and only publishes pushed tags
   assert.ok(requiredList, "bundle job lists required tarball files");
   const requiredFiles = JSON.parse(requiredList[1]);
   const { files: shippedEntries } = JSON.parse(await readFile(join(packageRoot, "package.json"), "utf8"));
-  for (const entry of shippedEntries.filter((item) => !item.endsWith("/"))) {
+  for (const entry of shippedEntries.filter((item) => !item.startsWith("!") && !item.endsWith("/"))) {
     assert.ok(requiredFiles.includes(entry), `release tarball check requires ${entry}`);
   }
   const buildScript = await readFile(join(packageRoot, "scripts", "build.mjs"), "utf8");

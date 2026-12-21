@@ -283,6 +283,9 @@ test("packed package exposes a built stdio launcher that works outside the insta
   assert.ok(((await stat(httpLauncher)).mode & 0o111) !== 0);
   await stat(join(installedPackage, "dist", "stdio.mjs"));
   await stat(join(installedPackage, "dist", "helpers", "lib", "resolve-config.sh"));
+  for (const packOnly of ["bundle", "stdio-build-provenance.json"]) {
+    await assert.rejects(stat(join(installedPackage, "dist", packOnly)), { code: "ENOENT" }, `npm package ships dist/${packOnly}`);
+  }
   await stat(join(installedPackage, "dist", "helpers", "commit-meta.sh"));
 
   const baseEnvironment = { ...process.env };
