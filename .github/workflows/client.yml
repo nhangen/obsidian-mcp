@@ -89,9 +89,10 @@ jobs:
           (cd "$server" && sha256sum --check checksums)
           jq -e --slurpfile pins "$catalog" '
             .release_tag == $pins[0].release.tag and .source_commit == $pins[0].release.sourceCommit and
-            .contract_sha256 == $pins[0].contract.sha256 and .artifact.sha256 == $pins[0].release.asset.sha256
+            .artifact.sha256 == $pins[0].release.asset.sha256
           ' "$server/$metadata"
           tar -xzf "$server/$asset" -C "$server"
+          bash scripts/check-released-contract.sh "$catalog" "$server/$metadata" "$server/package/contract.json"
           cp "$server/package/dist/runtime-lock.json" "$server/package/package-lock.json"
           npm ci --omit=dev --ignore-scripts --prefix "$server/package"
           echo "OBSIDIAN_MCP_TEST_RELEASE_SERVER=$server/package/dist/http.mjs" >> "$GITHUB_ENV"

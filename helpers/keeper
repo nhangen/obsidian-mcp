@@ -164,7 +164,7 @@ keeper_select_format() {
         KEEPER_FORMAT="$2"
         shift 2 ;;
       --recover) shift ;;
-      --vault|--target|--date|--section|--body-file|--init-file|--skip-if-hash|--title|--session-link-date|--daily-path|--request-id|--idempotency-key)
+      --vault|--target|--date|--section|--body-file|--init-file|--skip-if-hash|--title|--session-link-date|--daily-path|--tags|--request-id|--idempotency-key)
         [ $# -ge 2 ] || break
         shift 2 ;;
       *) shift ;;
@@ -806,9 +806,127 @@ _cmd_insert_locked() {
   keeper_emit_outcome committed "$full"
 }
 
+# Frontmatter for an insert that passes --tags or --date. An insert without them
+# stores its body byte for byte.
+keeper_fm_sanitize_tag() {
+  local raw="$1"
+  raw="$(printf '%s' "$raw" | tr '[:upper:]' '[:lower:]' | tr ' _' '--' | tr -cd 'a-z0-9-')"
+  raw="${raw#"${raw%%[!-]*}"}"
+  raw="${raw%"${raw##*[!-]}"}"
+  printf '%s' "$raw"
+}
+
+keeper_fm_valid_date() {
+  case "$1" in
+    [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) : ;;
+    *) return 1 ;;
+  esac
+  local y=$((10#${1:0:4})) m=$((10#${1:5:2})) d=$((10#${1:8:2})) max
+  case "$m" in
+    1|3|5|7|8|10|12) max=31 ;;
+    4|6|9|11) max=30 ;;
+    2)
+      if [ $((y % 4)) -eq 0 ] && { [ $((y % 100)) -ne 0 ] || [ $((y % 400)) -eq 0 ]; }; then
+        max=29
+      else
+        max=28
+      fi
+      ;;
+    *) return 1 ;;
+  esac
+  [ "$d" -ge 1 ] && [ "$d" -le "$max" ]
+}
+
+# Raw values reach YAML inside "tags: [...]", where a newline, "]" or "," would
+# add keys, break the list, or split one tag into two.
+keeper_fm_clean_tags() {
+  local rest="$1" part s out=""
+  while [ -n "$rest" ]; do
+    case "$rest" in
+      *,*) part="${rest%%,*}"; rest="${rest#*,}" ;;
+      *)   part="$rest"; rest="" ;;
+    esac
+    s="$(keeper_fm_sanitize_tag "$part")"
+    if [ -n "$s" ]; then
+      out="${out:+$out, }$s"
+    fi
+  done
+  printf '%s' "$out"
+}
+
+keeper_fm_block_keys() {
+  awk '
+    NR==1 && $0!="---" { exit }
+    NR==1 { infm=1; next }
+    infm && $0=="---" { exit }
+    infm { print }
+  ' "$1" | sed -n 's/^\([A-Za-z0-9_-]\{1,\}\):.*$/\1/p'
+}
+
+keeper_fm_warn() {
+  KEEPER_WARNINGS="${KEEPER_WARNINGS:+$KEEPER_WARNINGS
+}$1"
+  printf 'keeper: warning: %s\n' "$1" >&2
+}
+
+# Writes the staged note to a temp file named by KEEPER_STAGED_FM (a global, so
+# warnings raised here reach the outcome); the caller removes it. Keys the note
+# already carries win. The result depends only on the arguments and the body, so
+# a retry stages the same bytes that --recover compares against.
+keeper_stage_frontmatter() {
+  local body_file="$1" target="$2" tags="$3" date="$4"
+  local first_line="" keys_have="" closing="" lines="" out
+
+  KEEPER_STAGED_FM=""
+  out="$(mktemp "${TMPDIR:-/tmp}/keeper-fm-XXXXXX")" || return 1
+  KEEPER_STAGED_FM="$out"
+  IFS= read -r first_line < "$body_file" || :
+
+  case "$first_line" in
+    ---)
+      closing="$(awk 'NR>1 && $0=="---" { print NR; exit }' "$body_file")"
+      if [ -z "$closing" ]; then
+        keeper_fm_warn "tags and date were not added: $target has unclosed frontmatter"
+        cat "$body_file" > "$out"
+        return
+      fi
+      keys_have="$(keeper_fm_block_keys "$body_file")"
+      ;;
+    ---*)
+      keeper_fm_warn "tags and date were not added: the first line of $target is not a bare --- line"
+      cat "$body_file" > "$out"
+      return
+      ;;
+  esac
+
+  if [ -n "$tags" ]; then
+    if printf '%s\n' "$keys_have" | grep -qxF tags; then
+      keeper_fm_warn "tags ignored: $target already sets tags"
+    else
+      lines="tags: [$tags]"
+    fi
+  fi
+  if [ -n "$date" ]; then
+    if printf '%s\n' "$keys_have" | grep -qxF date; then
+      keeper_fm_warn "date ignored: $target already sets date"
+    else
+      lines="${lines:+$lines
+}date: $date"
+    fi
+  fi
+
+  if [ -z "$lines" ]; then
+    cat "$body_file" > "$out"
+  elif [ -n "$closing" ]; then
+    { sed -n "1,$((closing - 1))p" "$body_file" && printf '%s\n' "$lines" && tail -n "+$closing" "$body_file"; } > "$out"
+  else
+    { printf -- '---\n%s\n---\n\n' "$lines" && cat "$body_file"; } > "$out"
+  fi
+}
+
 cmd_insert() {
   local vault="" target="" body_file="" title="" sldate="" daily_path="Daily" recover=0 format="text"
-  local request_id="" idempotency_key="" body_hash payload_hash staged_body=""
+  local request_id="" idempotency_key="" tags="" date="" body_hash payload_hash staged_body="" staged_fm=""
   keeper_select_format "$@"
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -818,6 +936,8 @@ cmd_insert() {
       --title)              title="${2:-}";     shift 2 ;;
       --session-link-date)  sldate="${2:-}";    shift 2 ;;
       --daily-path)         daily_path="${2:-}"; shift 2 ;;
+      --tags)               tags="${2:-}";      shift 2 ;;
+      --date)               date="${2:-}";      shift 2 ;;
       --request-id)         request_id="${2:-}"; shift 2 ;;
       --idempotency-key)    idempotency_key="${2:-}"; shift 2 ;;
       --recover)            recover=1;           shift ;;
@@ -845,6 +965,14 @@ $daily_path/$sldate.md"
   case "$request_id" in '') : ;; *[!A-Za-z0-9._:-]*) KEEPER_ERROR_CODE=INVALID_INPUT; keeper_die "insert: invalid --request-id" ;; esac
   case "$idempotency_key" in '') : ;; *[!A-Za-z0-9._:-]*) KEEPER_ERROR_CODE=INVALID_INPUT; keeper_die "insert: invalid --idempotency-key" ;; esac
   [ "$format" = "$KEEPER_FORMAT" ] || keeper_die "insert: invalid format"
+  if [ -n "$date" ] && ! keeper_fm_valid_date "$date"; then
+    KEEPER_ERROR_CODE=INVALID_INPUT
+    keeper_die "insert: --date must be a calendar date YYYY-MM-DD: $date"
+  fi
+  if [ -n "$tags" ]; then
+    tags="$(keeper_fm_clean_tags "$tags")"
+    [ -n "$tags" ] || { KEEPER_ERROR_CODE=INVALID_INPUT; keeper_die "insert: --tags has no usable tag"; }
+  fi
   if [ -n "$sldate" ]; then
     case "$sldate" in
       [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) : ;;
@@ -857,8 +985,20 @@ $daily_path/$sldate.md"
   payload_hash=""
   if [ -n "$idempotency_key" ]; then
     body_hash="$(sha256_of "$body_file")" || keeper_die "insert: could not hash body"
-    payload_hash="$(keeper_sha256_fields insert "$target" "$title" "$sldate" "$daily_path" "$body_hash")" \
-      || keeper_die "insert: could not hash idempotency payload"
+    # Without tags or date the fields match earlier keepers, so their keys still replay.
+    if [ -n "$tags$date" ]; then
+      payload_hash="$(keeper_sha256_fields insert "$target" "$title" "$sldate" "$daily_path" "$body_hash" "tags=$tags" "date=$date")" \
+        || keeper_die "insert: could not hash idempotency payload"
+    else
+      payload_hash="$(keeper_sha256_fields insert "$target" "$title" "$sldate" "$daily_path" "$body_hash")" \
+        || keeper_die "insert: could not hash idempotency payload"
+    fi
+  fi
+  if [ -n "$tags$date" ]; then
+    keeper_stage_frontmatter "$body_file" "$target" "$tags" "$date" \
+      || { [ -z "$KEEPER_STAGED_FM" ] || rm -f "$KEEPER_STAGED_FM"; keeper_die "insert: could not stage frontmatter"; }
+    staged_fm="$KEEPER_STAGED_FM"
+    body_file="$staged_fm"
   fi
   local rc=0
   KEEPER_OUTCOME_EMITTED=0
@@ -870,6 +1010,7 @@ $daily_path/$sldate.md"
     keeper_require_retry
     keeper_emit_outcome failed
   fi
+  [ -z "$staged_fm" ] || rm -f "$staged_fm"
   [ -z "$staged_body" ] || rm -f "$staged_body"
   return "$rc"
 }

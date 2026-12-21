@@ -90,7 +90,7 @@ documented_release = re.search(
 )
 assert documented_release, "standalone server release missing from the root README"
 assert manifest["pinnedServer"]["release"] == documented_release.group(1), "default capture pin differs from the documented server"
-assert manifest["pinnedServer"]["contractVersion"] == "0.1.3"
+assert manifest["pinnedServer"]["contractVersion"] == "0.1.4"
 assert len(manifest["pinnedServer"]["contractSha256"]) == 64
 assert hashlib.sha256(contract_bytes).hexdigest() == manifest["pinnedServer"]["contractSha256"]
 daily_properties = json.loads(contract_bytes)["tools"]["obsidian_daily_append"]["inputSchema"]["properties"]

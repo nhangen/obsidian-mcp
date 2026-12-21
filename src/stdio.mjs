@@ -835,7 +835,7 @@ async function executeKeeperWrite(args, bodyContent, signal, fallback, timeoutMs
 
 // Exported for tests: the error detail it rejects with is not part of the MCP
 // result, so only an in-process call can check it.
-export async function keeperSave({ title, body, folder_hint, type, links, session_link_date, idempotency_key, request_id }, vaultPath, signal, dailyPath) {
+export async function keeperSave({ title, body, folder_hint, type, links, session_link_date, date, tags, idempotency_key, request_id }, vaultPath, signal, dailyPath) {
   const target = normalizedKeeperSaveTarget(title, folder_hint);
   if (!target) throw codedError("PATH_INVALID", "keeper save target is invalid");
   const { cleanTitle, targetFolder, targetPath, affectedPaths } = target;
@@ -857,6 +857,8 @@ export async function keeperSave({ title, body, folder_hint, type, links, sessio
     if (!dailyPath) throw codedError("CONFIG_INVALID", "session_link_date requires a configured daily_path");
     args.push("--session-link-date", session_link_date, "--daily-path", dailyPath);
   }
+  if (tags && tags.length > 0) args.push("--tags", tags.join(","));
+  if (date) args.push("--date", date);
   return executeKeeperWrite(
     args,
     formattedBody,
@@ -1168,6 +1170,8 @@ const metadataInput = z.strictObject({ repository: nonBlankText(maxRepositoryPat
 const safeText = (max) => z.string().max(max).regex(/^[^\u0000-\u001F\u007F]*$/);
 const noteTitle = z.string().trim().min(1).max(240).regex(/^[^\/\\\u0000-\u001F\u007F]*$/);
 const safeFolder = z.string().trim().min(1).max(1024).regex(/^(?!\.{1,2}(?:\/|$))[^\\/\u0000-\u001F\u007F]+(?:\/(?!\.{1,2}(?:\/|$))[^\\/\u0000-\u001F\u007F]+)*$/);
+// The keeper drops anything outside a-z0-9-, so a tag needs a letter or digit to survive.
+const tagText = z.string().max(100).regex(/^[^,\[\]\u0000-\u001F\u007FA-Za-z0-9]*[A-Za-z0-9][^,\[\]\u0000-\u001F\u007F]*$/);
 const keeperSaveInput = z.strictObject({
   title: safeText(240).trim().min(1).refine((value) => Boolean(normalizedKeeperSaveTarget(value, "Inbox")), "title must be a note name without path separators"),
   body: z.string().min(1).max(65536),
@@ -1177,6 +1181,8 @@ const keeperSaveInput = z.strictObject({
   type: safeText(100).optional(),
   links: z.array(safeText(2048)).max(20).optional(),
   session_link_date: calendarDate("session_link_date").optional(),
+  date: calendarDate("date").optional(),
+  tags: z.array(tagText).max(20).optional(),
   idempotency_key: z.string().min(1).max(240).regex(/^[A-Za-z0-9._:-]+$/).optional(),
   request_id: z.string().min(1).max(240).regex(/^[A-Za-z0-9._:-]+$/).optional(),
 })
