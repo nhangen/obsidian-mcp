@@ -445,7 +445,9 @@ test("monitor health check requests the Streamable HTTP media types", async () =
     if (attempts === 3) return new Response("", { status: 200 });
     requestOptions = options;
     return new Response(JSON.stringify({
-      result: { protocolVersion: "2025-11-25", serverInfo: { name: "claude-obsidian-mcp", version: "0.1.8" } },
+      jsonrpc: "2.0",
+      id: 1,
+      result: { protocolVersion: "2025-11-25", capabilities: {}, serverInfo: { name: "claude-obsidian-mcp", version: "0.1.8" } },
     }), { status: 200, headers: { "Mcp-Session-Id": "health-session" } });
   };
   Object.assign(process.env, {

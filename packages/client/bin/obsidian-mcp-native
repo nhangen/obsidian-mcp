@@ -3527,6 +3527,13 @@ def producer_event(root, before):
 
 
 WATCH_ERRORS = (NativeError, OSError, subprocess.SubprocessError)
+WATCH_RETRY_CAUSES = (
+    "EVENT_TIMEOUT",
+    "GIT_TIMEOUT",
+    "GIT_UNAVAILABLE",
+    "INPUT_TIMEOUT",
+    "SPAWN_FAILED",
+)
 
 
 def git_position(root):
@@ -3634,7 +3641,20 @@ def accounted_commits(state):
     commits.update(
         record.get("observed_head") for record in state.get("snapshot_resolutions", [])
     )
+    commits.update((state.get("git_watch") or {}).get("accounted", ()))
     return commits
+
+
+def held_watch(state):
+    """Return an unresolved position for the next turn to retry from.
+
+    The next turn drops this turn's commits, so the position keeps their
+    hashes. Otherwise the retry would capture them again.
+    """
+    before = state.get("git_watch")
+    if before is None:
+        return None
+    return dict(before, accounted=sorted(filter(None, accounted_commits(state))))
 
 
 def append_watch_resolution(home, record):
@@ -3724,6 +3744,8 @@ def idle_commit_gate(state):
 def release_idle_commit_gate(home, session, state):
     if idle_commit_gate(state):
         try:
+            if (active_request(home) or {}).get("session") != session:
+                return
             with gate_lock(home, wait=0) as directory:
                 if (active_request(home) or {}).get("session") == session:
                     release_gate(directory)
@@ -3762,6 +3784,18 @@ def retire_other_watcher_gate(home, session):
         )
 
 
+def _format_watch_error(error, limit=200):
+    cause = getattr(error, "cause", None)
+    raw_detail = f"{error}: {cause}" if cause else str(error)
+    detail = " ".join(
+        "".join(" " if ord(c) < 32 or ord(c) == 127 else c for c in raw_detail).split()
+    )
+    text = f"{type(error).__name__}: {detail}" if detail else type(error).__name__
+    if len(text) > limit:
+        return text[: limit - 3].rstrip() + "..."
+    return text
+
+
 def watch_git_history(home, session, state, path, profile, routes, *, verify_only=False):
     """Capture project commits from HEAD reflog movement, however they ran.
 
@@ -3776,7 +3810,7 @@ def watch_git_history(home, session, state, path, profile, routes, *, verify_onl
     root = Path(profile["project"])
     current = git_position(root)
     before = state.get("git_watch")
-    if before == current:
+    if before is not None and all(before[key] == current[key] for key in current):
         return None
     if before is None:
         if not verify_only:
@@ -3810,7 +3844,7 @@ def watch_git_history(home, session, state, path, profile, routes, *, verify_onl
         state["git_watch"] = current
         atomic_write(path, encode(state))
         return None
-    failure = "COMMIT_AMBIGUOUS"
+    failure = notice = "COMMIT_AMBIGUOUS"
     if not unproven and fresh == [current["head"]]:
         event = dict(
             schemaVersion=1,
@@ -3819,12 +3853,21 @@ def watch_git_history(home, session, state, path, profile, routes, *, verify_onl
             repository=str(root),
             commit=current["head"],
         )
+        consumer = {}
         try:
             consumer = runpy.run_path(str(BUNDLE / "bin/obsidian-mcp-capture-commit"))
             metadata = consumer["run_producer"](BUNDLE, event, sys.executable)
             capture_path = consumer["capture_target"](metadata, routes)
+        except WATCH_ERRORS:
+            raise
         except Exception as error:
-            failure = type(error).__name__
+            failure = _format_watch_error(error)
+            notice = type(error).__name__
+            if isinstance(error, consumer.get("CaptureError", ())):
+                reason = error.cause or error.code
+                if reason in WATCH_RETRY_CAUSES:
+                    raise NativeError(reason) from None
+                notice = failure
         else:
             commits = dict(state["commits"])
             commits[digest(encode(event))] = dict(
@@ -3838,9 +3881,12 @@ def watch_git_history(home, session, state, path, profile, routes, *, verify_onl
             state.update(updated)
             return note
     fingerprint = digest(encode(["git-watch", before, current]))
+    updated = dict(state, git_watch=current)
+    if isinstance(state.get("watch_misses"), list):
+        updated["watch_misses"] = list(state["watch_misses"])
     record_watch_miss(
         home,
-        state,
+        updated,
         fingerprint,
         dict(
             call="",
@@ -3854,9 +3900,9 @@ def watch_git_history(home, session, state, path, profile, routes, *, verify_onl
         ),
         current["head"] or None,
     )
-    state["git_watch"] = current
-    atomic_write(path, encode(state))
-    return WATCH_MISSED + failure
+    atomic_write(path, encode(updated))
+    state.update(updated)
+    return WATCH_MISSED + notice
 
 
 def session_plan(profile, session, turn, *, date=None):
@@ -4872,7 +4918,9 @@ def engine_hook(home, profile, event):
         raise NativeError("PROJECT_MISMATCH")
     with state_lock(home, session) as (state, path):
         if state is not None:
-            retire_watcher_snapshots(home, session, state, path)
+            # A busy gate lock can defeat the release that follows a retire.
+            if not retire_watcher_snapshots(home, session, state, path):
+                release_idle_commit_gate(home, session, state)
             if reconcile_in_flight_session(state, profile):
                 atomic_write(path, encode(state))
         if attached_profile(profile):
@@ -4946,11 +4994,13 @@ def engine_hook(home, profile, event):
                     ]
                 ):
                     raise NativeError("PREVIOUS_CAPTURE_UNRESOLVED")
+                unresolved_watch = None
                 if state and mode == "git" and not state.get("stop_watched"):
                     try:
                         watch_git_history(home, session, state, path, profile, routes)
                     except WATCH_ERRORS:
                         reconcile_note = WATCH_UNAVAILABLE + "\n"
+                        unresolved_watch = held_watch(state)
                     if has_pending_capture(state):
                         raise NativeError("PREVIOUS_CAPTURE_UNRESOLVED")
                 carried = {
@@ -4975,7 +5025,9 @@ def engine_hook(home, profile, event):
                     state["transcript_rebinds"] = transcript_rebinds
                 if mode == "git":
                     try:
-                        state["git_watch"] = git_position(Path(profile["project"]))
+                        state["git_watch"] = unresolved_watch or git_position(
+                            Path(profile["project"])
+                        )
                     except WATCH_ERRORS:
                         reconcile_note = WATCH_UNAVAILABLE + "\n"
             atomic_write(path, encode(state))
@@ -5319,7 +5371,21 @@ def engine_hook(home, profile, event):
         )
 
 
-def prepare_pending(pending, payload, consumer, *, producer_timeout=None, routes=None):
+def revalidate_retained_commit(pending, consumer, timeout):
+    event = pending["event"]
+    recorded = pending["metadata"]
+    current = consumer["run_producer"](
+        BUNDLE, dict(event, registration="retained"), sys.executable, timeout=timeout
+    )
+    consumer["validate_metadata"](recorded, event)
+    # Branch and ticket describe the checkout when the commit was captured.
+    if dict(current, branch=recorded["branch"], ticket=recorded["ticket"]) != recorded:
+        raise consumer["CaptureError"]("EVENT_REJECTED")
+
+
+def prepare_pending(
+    pending, payload, consumer, *, producer_timeout=None, routes=None, retained=False
+):
     target = pending_target(pending, consumer, routes)
     items = payload.get("context")
     if (
@@ -5343,18 +5409,21 @@ def prepare_pending(pending, payload, consumer, *, producer_timeout=None, routes
         return {"status": "skipped", "path": pending.get("path")}
     if pending.get("in_flight") or pending.get("recovery"):
         raise NativeError("COMMIT_RECOVERY_REQUIRED")
+    timeout = (
+        consumer["PRODUCER_TIMEOUT"] if producer_timeout is None else producer_timeout
+    )
     try:
-        consumer["run_producer"](
-            BUNDLE,
-            pending["event"],
-            sys.executable,
-            timeout=(
-                consumer["PRODUCER_TIMEOUT"]
-                if producer_timeout is None
-                else producer_timeout
-            ),
-        )
+        if retained:
+            revalidate_retained_commit(pending, consumer, timeout)
+        else:
+            consumer["run_producer"](
+                BUNDLE, pending["event"], sys.executable, timeout=timeout
+            )
     except consumer["CaptureError"]:
+        if retained:
+            raise NativeError(
+                "COMMIT_EVENT_REJECTED; retained commit or repository could not be verified"
+            ) from None
         raise NativeError(
             "COMMIT_EVENT_REJECTED; the repository or commit can no longer be read;"
             " skip the entry if it is gone"
@@ -5399,17 +5468,31 @@ def prepare_commit(home, profile, args):
     consumer = runpy.run_path(str(BUNDLE / "bin/obsidian-mcp-capture-commit"))
     payload = input_json()
     with state_lock(home, args.session) as (state, path):
-        pending = state and (
-            state["commits"].get(args.commit)
-            or outside_entries(state).get(args.commit)
-        )
+        project_commit = state and state["commits"].get(args.commit)
+        pending = project_commit or (state and outside_entries(state).get(args.commit))
         if not pending:
             raise NativeError("COMMIT_EVENT_UNAVAILABLE")
+        retained = (
+            bool(project_commit)
+            and profile["host"] == "codex"
+            and attached_profile(profile)
+        )
+        if retained:
+            event = pending.get("event")
+            if (
+                not isinstance(event, dict)
+                or "registration" in event
+                or digest(encode(event)) != args.commit
+            ):
+                raise NativeError("COMMIT_EVENT_REJECTED; retained event does not match")
+            # A managed rebind retains the source checkout for existing evidence.
+            retained = event.get("repository") == profile["project"]
         result = prepare_pending(
             pending,
             payload,
             consumer,
             routes=commit_routes(profile),
+            retained=retained,
         )
         atomic_write(path, encode(state))
     return result
@@ -5590,15 +5673,15 @@ def observe_commit(state, event, *, attached=False, routes=None):
         str(BUNDLE / "bin/obsidian-mcp-capture-commit")
     )
     try:
-        contract = json.loads((BUNDLE / "contract.json").read_bytes())
-        errors = frozenset(contract["tools"]["obsidian_daily_append"]["errors"])
+        errors = consumer["load_contract_errors"](BUNDLE)
         result = normalized_result(event)
         status = consumer["validate_outcome"](
             result, pending["path"], arguments, errors
         )
     except consumer["CaptureError"] as error:
+        code = error.code if error.code == "BUNDLE_INVALID" else "RECEIPT_INVALID"
         pending["recovery"] = error.envelope or consumer["unknown_outcome"](
-            "RECEIPT_INVALID", pending["path"], arguments
+            code, pending["path"], arguments
         )
     except (NativeError, OSError, ValueError, TypeError, KeyError):
         pending["recovery"] = consumer["unknown_outcome"](

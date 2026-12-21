@@ -144,6 +144,40 @@ class NativeCaptureFixture(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout or "{}")
 
+    def put_stale_watcher_snapshot(self, path):
+        state = json.loads(path.read_text())
+        state["snapshots"]["stale-watcher"] = dict(
+            call="",
+            command="",
+            wrapped="",
+            execution_started=True,
+            exit_code=0,
+            capture_error="COMMIT_AMBIGUOUS",
+        )
+        path.write_text(json.dumps(state))
+
+    def assert_stale_watcher_miss_journaled(self, path):
+        journal = path.parent.parent / "watch-resolutions.jsonl"
+        [line] = journal.read_text().splitlines()
+        record = json.loads(line)
+        self.assertEqual(record["snapshot"], "stale-watcher")
+        self.assertEqual(record["status"], "not_captured")
+
+    def hold_gate(self, path):
+        gate = path.with_name("active.json")
+        gate.write_text(
+            json.dumps(
+                dict(
+                    schemaVersion=1,
+                    session=path.stem,
+                    reason="commit_capture",
+                    since=0,
+                )
+            )
+        )
+        gate.chmod(0o600)
+        return gate
+
     def pending_commit(self):
         args = dict(
             tool_name="Bash",
@@ -852,12 +886,52 @@ class NativeCaptureTest(NativeCaptureFixture):
         shutil.copytree(self.bundle / "bin", bundle / "bin")
         native.BUNDLE = bundle
         arguments = {"idempotency_key": "fixture-key"}
-        for contract in ('{"tools": {}}', "not-json", None):
-            with self.subTest(contract=contract):
+        valid_receipt = {
+            "status": "committed",
+            "request_id": "req-1",
+            "idempotency_key": "fixture-key",
+            "path": "Projects/note.md",
+            "affected_paths": ["Projects/note.md"],
+            "warnings": [],
+            "recovery": {"required": False, "action": ""},
+            "error_code": None,
+            "retryable": False,
+        }
+        digit_limit = sys.int_info.default_max_str_digits
+        self.addCleanup(sys.set_int_max_str_digits, sys.get_int_max_str_digits())
+        sys.set_int_max_str_digits(digit_limit)
+        oversized_integer = '{"limit": ' + "1" * (digit_limit + 1) + "}"
+        nesting_depth = 10_000
+        deeply_nested = '{"nested": ' + "[" * nesting_depth + "0" + "]" * nesting_depth + "}"
+        with self.assertRaises(ValueError):
+            json.loads(oversized_integer)
+        load_json = json.loads
+
+        def decode_contract(data, *args, **kwargs):
+            value = load_json(data, *args, **kwargs)
+            if data == deeply_nested.encode():
+                raise RecursionError("fixture decoder nesting limit")
+            return value
+
+        broken_contracts = {
+            "missing": None,
+            "invalid JSON": "not-json",
+            "array": "[]",
+            "missing tool": '{"tools": {}}',
+            "string error codes": json.dumps({"tools": {"obsidian_daily_append": {"errors": "RECEIPT_INVALID"}}}),
+            "empty error codes": json.dumps({"tools": {"obsidian_daily_append": {"errors": []}}}),
+            "non-string code": json.dumps({"tools": {"obsidian_daily_append": {"errors": [123]}}}),
+            "invalid code": json.dumps({"tools": {"obsidian_daily_append": {"errors": ["not-upper"]}}}),
+            "integer digit limit": oversized_integer,
+            "decoder recursion limit": deeply_nested,
+        }
+        for name, contract in broken_contracts.items():
+            with self.subTest(contract=name):
+                contract_path = bundle / "contract.json"
                 if contract is None:
-                    (bundle / "contract.json").unlink()
+                    contract_path.unlink(missing_ok=True)
                 else:
-                    (bundle / "contract.json").write_text(contract)
+                    contract_path.write_text(contract)
                 pending = dict(
                     path="Projects/note.md",
                     native_arguments=arguments,
@@ -868,15 +942,41 @@ class NativeCaptureTest(NativeCaptureFixture):
                     hook_event_name="PostToolUse",
                     tool_use_id="call-1",
                     tool_input=arguments,
-                    tool_response={},
+                    tool_response={"structuredContent": valid_receipt, "isError": False},
                 )
-                with mock.patch.object(
-                    native, "matching_commits", return_value=[pending]
+                with (
+                    mock.patch.object(native, "matching_commits", return_value=[pending]),
+                    mock.patch.object(json, "loads", side_effect=decode_contract),
                 ):
                     native.observe_commit({}, event)
-                self.assertEqual(pending["recovery"]["client_error"], "RECEIPT_INVALID")
+                self.assertEqual(pending["recovery"]["client_error"], "BUNDLE_INVALID")
                 self.assertEqual(pending["status"], "pending")
                 self.assertFalse(pending["in_flight"])
+
+    def test_valid_contract_with_invalid_receipt_records_receipt_invalid(self):
+        native = self.load_native()
+        bundle = Path(tempfile.mkdtemp(dir=self.directory))
+        shutil.copytree(self.bundle / "bin", bundle / "bin")
+        shutil.copyfile(self.bundle / "contract.json", bundle / "contract.json")
+        native.BUNDLE = bundle
+        arguments = {"idempotency_key": "fixture-key"}
+        pending = dict(
+            path="Projects/note.md",
+            native_arguments=arguments,
+            in_flight="call-1",
+            status="pending",
+        )
+        event = dict(
+            hook_event_name="PostToolUse",
+            tool_use_id="call-1",
+            tool_input=arguments,
+            tool_response={},
+        )
+        with mock.patch.object(native, "matching_commits", return_value=[pending]):
+            native.observe_commit({}, event)
+        self.assertEqual(pending["recovery"]["client_error"], "RECEIPT_INVALID")
+        self.assertEqual(pending["status"], "pending")
+        self.assertFalse(pending["in_flight"])
 
     def test_partial_commit_outcome_stays_visible_and_blocks_automatic_retry(self):
         self.configure()
@@ -2914,6 +3014,59 @@ class ClaudePluginCaptureTest(NativeCaptureFixture):
     test_post_git_persistence_failure_preserves_exit_and_refuses_reexecution = (
         NativeCaptureTest.test_post_git_persistence_failure_preserves_exit_and_refuses_reexecution
     )
+
+    def test_project_scope_retires_stale_watcher_snapshot_on_next_prompt(self):
+        # Project scope calls engine_hook directly, without user_hook's retire.
+        path = self.start()
+        self.save(path, bare=True)
+        turn = json.loads(path.read_text())["turn"]
+        self.put_stale_watcher_snapshot(path)
+        self.transcript.write_text(
+            self.transcript.read_text() + '{"type":"user","uuid":"next"}\n'
+        )
+
+        output = self.hook("UserPromptSubmit", prompt="next")
+
+        self.assertNotIn("PREVIOUS_CAPTURE_UNRESOLVED", json.dumps(output))
+        state = json.loads(path.read_text())
+        self.assertNotEqual(state["turn"], turn)
+        self.assertEqual(state["snapshots"], {})
+        self.assert_stale_watcher_miss_journaled(path)
+
+    def saved_session(self):
+        self.configure()
+        self.git("commit", "--allow-empty", "-m", "base")
+        self.hook("UserPromptSubmit", prompt="work")
+        [path] = self.state_paths()
+        self.save(path, bare=True)
+        return path
+
+    def test_next_prompt_retries_own_idle_gate_release_after_busy_lock(self):
+        path = self.saved_session()
+        gate = self.hold_gate(path)
+        self.put_stale_watcher_snapshot(path)
+
+        with self.load_native().gate_lock(path.parent.parent):
+            self.hook("UserPromptSubmit", prompt="busy")
+            self.assertEqual(json.loads(path.read_text())["snapshots"], {})
+            self.assertTrue(gate.exists())
+
+        self.hook("UserPromptSubmit", prompt="retry")
+        self.assertFalse(gate.exists())
+
+    def test_busy_gate_lock_is_silent_without_an_own_gate(self):
+        path = self.saved_session()
+
+        with self.load_native().gate_lock(path.parent.parent):
+            result = self.cli(
+                "hook",
+                "--home",
+                str(self.home),
+                payload=self.event("SessionStart", source="resume"),
+            )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("could not be released", result.stderr)
 
     def test_busy_state_keeps_commit_gate_and_unrelated_shell_advisory(self):
         self.start()
@@ -5074,9 +5227,38 @@ class UserCaptureTest(NativeCaptureFixture):
     test_compact_skip_runs_through_the_claude_hook = (
         ClaudePluginCaptureTest.test_compact_skip_runs_through_the_claude_hook
     )
+    test_next_prompt_retries_own_idle_gate_release_after_busy_lock = (
+        ClaudePluginCaptureTest.test_next_prompt_retries_own_idle_gate_release_after_busy_lock
+    )
+    test_busy_gate_lock_is_silent_without_an_own_gate = (
+        ClaudePluginCaptureTest.test_busy_gate_lock_is_silent_without_an_own_gate
+    )
+    saved_session = ClaudePluginCaptureTest.saved_session
     event = ClaudePluginCaptureTest.event
     session_arguments = ClaudePluginCaptureTest.session_arguments
     save = ClaudePluginCaptureTest.save
+
+    def test_paused_binding_retires_stale_watcher_snapshot_on_stop(self):
+        # A paused binding refuses Stop before engine_hook runs, so
+        # engine_hook's own retire cannot mask user_hook's.
+        self.configure()
+        self.git("commit", "--allow-empty", "-m", "base")
+        self.hook("UserPromptSubmit", prompt="work")
+        [path] = self.state_paths()
+        self.save(path, bare=True)
+        self.put_stale_watcher_snapshot(path)
+        binding = self.home / "bindings" / (self.session_key("session-1") + ".json")
+        record = json.loads(binding.read_text())
+        record["paused"] = True
+        binding.write_text(json.dumps(record))
+
+        output = self.hook("Stop", stop_hook_active=False)
+
+        self.assertNotIn("PREVIOUS_CAPTURE_UNRESOLVED", json.dumps(output))
+        state = json.loads(path.read_text())
+        self.assertEqual(state["snapshots"], {})
+        self.assert_stale_watcher_miss_journaled(path)
+        self.assertFalse(json.loads(binding.read_text())["paused"])
 
     def test_remote_control_rebind_audit_survives_paused_turn_rollover(self):
         self.transcript = self.transcript.rename(self.directory / "session-1.jsonl")
@@ -7689,6 +7871,74 @@ module.hook(home, descriptor, json.loads(event))
         self.assertNotIn("pending evidence", json.dumps(advisory))
         self.assert_refusal_left_binding(worktree_key)
 
+    def test_missing_source_workspace_pretooluse_reports_path_missing(self):
+        worktree_key, _ = self.missing_source_worktree()
+        advisory = self.hook(
+            "PreToolUse",
+            cwd=str(self.project),
+            tool_name="mcp__obsidian-write__obsidian_keeper_save",
+            tool_use_id="pretool-1",
+            tool_input={},
+        )["hookSpecificOutput"]
+        self.assertEqual(advisory["permissionDecision"], "deny")
+        self.assertIn(
+            "SESSION_WORKSPACE_CHANGED; original workspace path missing",
+            advisory["permissionDecisionReason"],
+        )
+        self.assertNotIn("with pending evidence", advisory["permissionDecisionReason"])
+        self.assert_refusal_left_binding(worktree_key)
+
+    def test_missing_source_workspace_pretooluse_reports_open_turn_as_pending(self):
+        worktree_key, worktree_child = self.missing_source_worktree(skip=False)
+        state_path = self.session_state(worktree_child)
+        state = json.loads(state_path.read_bytes())
+        state["disposition"] = "open"
+        state_path.write_text(json.dumps(state))
+        advisory = self.hook(
+            "PreToolUse",
+            cwd=str(self.project),
+            tool_name="mcp__obsidian-write__obsidian_keeper_save",
+            tool_use_id="pretool-2",
+            tool_input={},
+        )["hookSpecificOutput"]
+        self.assertEqual(advisory["permissionDecision"], "deny")
+        self.assertIn(
+            "SESSION_WORKSPACE_CHANGED; original workspace path missing with pending evidence",
+            advisory["permissionDecisionReason"],
+        )
+        self.assert_refusal_left_binding(worktree_key)
+
+    def test_missing_source_workspace_reports_projectless_binding_as_invalid(self):
+        worktree_key, _ = self.missing_source_worktree()
+        session = self.session_key("session-1")
+        binding_path = self.home / "bindings" / (session + ".json")
+        binding = json.loads(binding_path.read_bytes())
+        del binding["project"]
+        binding_path.write_text(json.dumps(binding))
+        advisory = self.hook("UserPromptSubmit", cwd=str(self.project), prompt="next")
+        self.assertIn("SESSION_BINDING_INVALID", json.dumps(advisory))
+        self.assertNotIn("SESSION_WORKSPACE_CHANGED", json.dumps(advisory))
+        self.assert_refusal_left_binding(worktree_key)
+
+    def test_missing_source_workspace_pretooluse_reports_busy_state_as_unavailable(self):
+        worktree_key, worktree_child = self.missing_source_worktree()
+        lock = worktree_child / "capture-state" / (self.session_key("session-1") + ".lock")
+        descriptor = os.open(lock, os.O_RDWR)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            advisory = self.hook(
+                "PreToolUse",
+                cwd=str(self.project),
+                tool_name="Bash",
+                tool_use_id="pretool-3",
+                tool_input={"command": "echo"},
+            )
+        finally:
+            os.close(descriptor)
+        self.assertIn("USER_CAPTURE_UNAVAILABLE (BlockingIOError)", json.dumps(advisory))
+        self.assertNotIn("pending evidence", json.dumps(advisory))
+        self.assert_refusal_left_binding(worktree_key)
+
     def test_managed_worktree_transition_refuses_busy_session_state(self):
         self.configure()
         self.hook("UserPromptSubmit", prompt="original")
@@ -9959,6 +10209,211 @@ class CaptureShellParserTest(NativeCaptureFixture):
         self.assertEqual(pending["event"]["commit"], self.head())
         self.assertTrue((self.home / "capture-state/active.json").exists())
 
+    def producer_fault(self, kind):
+        """Fail the real producer below run_producer, as the host would."""
+        consumer = runpy.run_path(str(self.bundle / "bin/obsidian-mcp-capture-commit"))
+        isolated = types.SimpleNamespace(**vars(subprocess))
+        consumer["run_producer"].__globals__["subprocess"] = isolated
+        if kind == "spawn":
+            isolated.Popen = mock.Mock(side_effect=BlockingIOError("fork failed"))
+        elif kind in ("git_timeout", "git_unavailable"):
+            shim = self.root / kind
+            shim.mkdir()
+            path = str(shim)
+            if kind == "git_timeout":
+                (shim / "git").write_text("#!/bin/sh\nexec sleep 30\n")
+                (shim / "git").chmod(0o755)
+                path += os.pathsep + os.environ["PATH"]
+            env = dict(os.environ, PATH=path)
+            isolated.Popen = lambda *args, **kwargs: subprocess.Popen(
+                *args, env=env, **kwargs
+            )
+        elif kind == "input_timeout":
+            script = "import sys; sys.stdin.read(); sys.exit('error:INPUT_TIMEOUT')"
+            isolated.Popen = lambda *args, **kwargs: subprocess.Popen(
+                [sys.executable, "-c", script], **kwargs
+            )
+        elif kind == "producer_timeout":
+            consumer["run_producer"].__kwdefaults__["timeout"] = 0.2
+            isolated.Popen = lambda *args, **kwargs: subprocess.Popen(
+                ["sleep", "30"], **kwargs
+            )
+        return consumer
+
+    def hook_with_consumer(self, native, consumer, event):
+        home, profile = native.load_profile(self.home)
+        real_run_path = native.runpy.run_path
+
+        def fake_run_path(script_path, *args, **kwargs):
+            if Path(script_path).name == "obsidian-mcp-capture-commit":
+                if isinstance(consumer, Exception):
+                    raise consumer
+                return consumer
+            return real_run_path(script_path, *args, **kwargs)
+
+        with mock.patch.object(native.runpy, "run_path", side_effect=fake_run_path):
+            return native.hook(home, profile, event)
+
+    def test_watcher_retries_proven_commit_after_transient_producer_error(self):
+        native = self.load_native()
+        tool = dict(
+            tool_name="Bash", tool_use_id="retry-call", tool_input={"command": "ls"}
+        )
+        stop = ("Stop", dict(stop_hook_active=True))
+        for kind, (name, extra) in (
+            ("spawn", stop),
+            ("spawn", ("PreToolUse", tool)),
+            ("git_timeout", stop),
+            ("git_unavailable", stop),
+            ("input_timeout", stop),
+            ("producer_timeout", stop),
+            ("load_error", stop),
+        ):
+            with self.subTest(kind=kind, hook=name):
+                self.tearDown()
+                self.setUp()
+                self.configure()
+                self.empty_commit("base")
+                self.hook("UserPromptSubmit", prompt="work")
+                before = self.watched_state()["git_watch"]
+                self.empty_commit("proven commit")
+                current = native.git_position(self.project)
+                consumer = (
+                    OSError("bundle unreadable")
+                    if kind == "load_error"
+                    else self.producer_fault(kind)
+                )
+
+                output = self.hook_with_consumer(
+                    native, consumer, self.event(name, **extra)
+                )
+
+                if name == "Stop":
+                    self.assertIn("history check unavailable", output["systemMessage"])
+                failed_state = self.watched_state()
+                self.assertEqual(failed_state["git_watch"], before)
+                self.assertNotIn("watch_misses", failed_state)
+                self.assertFalse((self.home / "watch-resolutions.jsonl").exists())
+                self.assertEqual(failed_state["commits"], {})
+
+                self.hook(name, **extra)
+                recovered = self.watched_state()
+                [pending] = recovered["commits"].values()
+                self.assertEqual(pending["event"]["commit"], self.head())
+                self.assertEqual(pending["status"], "pending")
+                self.assertEqual(recovered["git_watch"], current)
+
+    def test_transient_producer_error_at_the_next_prompt_keeps_the_commit(self):
+        native = self.load_native()
+        self.configure()
+        self.empty_commit("base")
+        self.hook("UserPromptSubmit", prompt="work")
+        before = self.watched_state()["git_watch"]
+        self.empty_commit("already captured")
+        captured = self.head()
+        self.hook("Stop", stop_hook_active=True)
+        state = self.watched_state()
+        [entry] = state["commits"].values()
+        entry["status"] = "committed"
+        state.update(
+            disposition="skipped_by_policy",
+            skip_reason="no_meaningful_work",
+            git_watch=before,
+        )
+        state.pop("stop_watched", None)
+        self.state_paths()[0].write_text(json.dumps(state))
+        self.empty_commit("proven commit")
+
+        for turn in ("turn-2", "turn-3"):
+            output = self.hook_with_consumer(
+                native,
+                self.producer_fault("spawn"),
+                dict(self.event("UserPromptSubmit", prompt="more"), turn_id=turn),
+            )
+            self.assertIn("history check unavailable", json.dumps(output))
+            state = self.watched_state()
+            self.assertEqual(state["turn"], turn)
+            self.assertEqual(state["commits"], {})
+            self.assertEqual(state["git_watch"]["head"], before["head"])
+            self.assertEqual(state["git_watch"]["accounted"], [captured])
+            state.update(
+                disposition="skipped_by_policy", skip_reason="no_meaningful_work"
+            )
+            self.state_paths()[0].write_text(json.dumps(state))
+
+        self.hook("Stop", stop_hook_active=True)
+        state = self.watched_state()
+        [pending] = state["commits"].values()
+        self.assertEqual(pending["event"]["commit"], self.head())
+        self.assertNotIn("accounted", state["git_watch"])
+        self.assertFalse((self.home / "watch-resolutions.jsonl").exists())
+
+    def test_watcher_records_truncated_error_message_on_non_transient_producer_failure(
+        self,
+    ):
+        native = self.load_native()
+        real_consumer = runpy.run_path(
+            str(native.BUNDLE / "bin/obsidian-mcp-capture-commit")
+        )
+        CaptureError = real_consumer["CaptureError"]
+        long_message = "producer failed\non second\x7fline\t" + "x" * 240
+        cases = (
+            (
+                "long_runtime_error",
+                RuntimeError(long_message),
+                "RuntimeError: producer failed on second line ",
+                "missed: RuntimeError",
+            ),
+            (
+                "event_rejected",
+                CaptureError("EVENT_REJECTED", cause="COMMIT_STALE"),
+                "CaptureError: EVENT_REJECTED: COMMIT_STALE",
+                "missed: CaptureError: EVENT_REJECTED: COMMIT_STALE",
+            ),
+        )
+        for label, error, expected_prefix, notice in cases:
+            with self.subTest(case=label):
+                self.tearDown()
+                self.setUp()
+                self.configure()
+                self.empty_commit("base")
+                self.hook("UserPromptSubmit", prompt="work")
+                self.empty_commit("non-transient failure commit")
+                current = native.git_position(self.project)
+
+                output = self.hook_with_consumer(
+                    native,
+                    dict(real_consumer, run_producer=mock.Mock(side_effect=error)),
+                    self.event("Stop", stop_hook_active=True),
+                )
+
+                state = self.watched_state()
+                self.assertEqual(state["git_watch"], current)
+                self.assertEqual(state["commits"], {})
+                [miss] = state["watch_misses"]
+                [line] = (
+                    (self.home / "watch-resolutions.jsonl").read_text().splitlines()
+                )
+                record = json.loads(line)
+                self.assertEqual(miss["snapshot"], record["snapshot"])
+                self.assertTrue(miss["journaled"])
+                capture_error = miss["before"]["capture_error"]
+                self.assertEqual(record["before"]["capture_error"], capture_error)
+                self.assertTrue(
+                    capture_error.startswith(expected_prefix), capture_error
+                )
+                self.assertLessEqual(len(capture_error), 200)
+                self.assertFalse(
+                    any(ord(c) < 32 or ord(c) == 127 for c in capture_error),
+                    repr(capture_error),
+                )
+                if label == "long_runtime_error":
+                    self.assertTrue(capture_error.endswith("..."), capture_error)
+                    self.assertEqual(len(capture_error), 200)
+                self.assertTrue(
+                    output["systemMessage"].endswith(notice), output["systemMessage"]
+                )
+
     def test_reflog_watch_does_not_recapture_a_wrapped_commit(self):
         self.configure()
         self.empty_commit("base")
@@ -10276,6 +10731,27 @@ class CaptureShellParserTest(NativeCaptureFixture):
             output["hookSpecificOutput"]["additionalContext"],
         )
         self.assertNotIn("git_watch", self.watched_state())
+
+    def test_held_position_without_a_new_commit_is_not_a_miss(self):
+        self.configure()
+        self.git("config", "core.logAllRefUpdates", "false")
+        self.empty_commit("base")
+        log = self.project / ".git/logs/HEAD"
+        log.unlink(missing_ok=True)
+        self.hook("UserPromptSubmit", prompt="work")
+        state = self.watched_state()
+        state.update(disposition="skipped_by_policy", skip_reason="no_meaningful_work")
+        self.state_paths()[0].write_text(json.dumps(state))
+        log.mkdir(parents=True)
+        self.next_turn()
+        self.assertIn("accounted", self.watched_state()["git_watch"])
+        log.rmdir()
+
+        output = self.hook("Stop", stop_hook_active=True)
+
+        self.assertNotIn("missed", output["systemMessage"])
+        self.assertNotIn("watch_misses", self.watched_state())
+        self.assertFalse((self.home / "watch-resolutions.jsonl").exists())
 
     def test_agent_commit_after_failed_git_position_is_captured(self):
         self.configure()
@@ -10661,6 +11137,187 @@ raise SystemExit(namespace['main']())
             [entry["event"]["commit"] for entry in self.watched_state()["commits"].values()],
             [self.head()],
         )
+
+    def test_stop_watch_miss_write_failure_preserves_state_and_retries(self):
+        self.stop_watched_then_two_commits()
+        before = self.watched_state()["git_watch"]
+        self.assertNotEqual(before["head"], self.head())
+
+        native = self.load_native()
+        home, profile = native.load_profile(self.home)
+        with mock.patch.object(
+            native, "atomic_write", side_effect=OSError("fixture write failure")
+        ):
+            output = native.hook(
+                home, profile, self.event("Stop", stop_hook_active=True)
+            )
+
+        self.assertEqual(output, {"systemMessage": native.WATCH_UNAVAILABLE})
+        state = self.watched_state()
+        self.assertEqual(state["git_watch"], before)
+        self.assertNotIn("watch_misses", state)
+        self.assertEqual(state["snapshots"], {})
+        self.assertEqual(state["commits"], {})
+        self.assertTrue(state["stop_watched"])
+
+        [line] = (self.home / "watch-resolutions.jsonl").read_text().splitlines()
+        first_record = json.loads(line)
+        self.assertEqual(first_record["status"], "not_captured")
+        self.assertEqual(first_record["source"], "watcher")
+        self.assertEqual(first_record["before"]["capture_error"], "COMMIT_AMBIGUOUS")
+        self.assertEqual(first_record["observed_head"], self.head())
+
+        retry = self.hook("Stop", stop_hook_active=True)
+        self.assertEqual(
+            retry, {"systemMessage": native.WATCH_MISSED + "COMMIT_AMBIGUOUS"}
+        )
+        after = self.watched_state()
+        self.assertEqual(after["git_watch"]["head"], self.head())
+        self.assertTrue(after["stop_watched"])
+        [miss] = after["watch_misses"]
+        self.assertEqual(miss["snapshot"], first_record["snapshot"])
+        self.assertTrue(miss["journaled"])
+        self.assertEqual(miss["before"]["capture_error"], "COMMIT_AMBIGUOUS")
+
+        lines = (self.home / "watch-resolutions.jsonl").read_text().splitlines()
+        self.assertEqual(len(lines), 2)
+        second_record = json.loads(lines[1])
+        self.assertEqual(second_record["snapshot"], first_record["snapshot"])
+        self.assertEqual(second_record["status"], "not_captured")
+
+        self.watched_bash("make more", lambda: self.empty_commit("three"))
+        self.assertEqual(
+            [entry["event"]["commit"] for entry in self.watched_state()["commits"].values()],
+            [self.head()],
+        )
+
+    def test_stop_watch_miss_transient_write_failure_clears_stop_watched_without_advancing(
+        self,
+    ):
+        path = self.stop_watched_then_two_commits()
+        prior_miss = {
+            "snapshot": "prior-miss",
+            "status": "not_captured",
+            "source": "watcher",
+            "journaled": True,
+        }
+        seeded = self.watched_state()
+        seeded["watch_misses"] = [prior_miss]
+        path.write_text(json.dumps(seeded))
+        before = seeded["git_watch"]
+
+        native = self.load_native()
+        home, profile = native.load_profile(self.home)
+        real_write = native.atomic_write
+        remaining = 1
+
+        def fail_first_write(target, content, *args, **kwargs):
+            nonlocal remaining
+            if remaining > 0:
+                remaining -= 1
+                raise OSError("fixture transient write failure")
+            return real_write(target, content, *args, **kwargs)
+
+        with mock.patch.object(native, "atomic_write", side_effect=fail_first_write):
+            output = native.hook(
+                home, profile, self.event("Stop", stop_hook_active=True)
+            )
+
+        self.assertEqual(remaining, 0)
+        self.assertEqual(output, {"systemMessage": native.WATCH_UNAVAILABLE})
+        state = self.watched_state()
+        self.assertNotIn("stop_watched", state)
+        self.assertEqual(state["git_watch"], before)
+        self.assertEqual(state["watch_misses"], [prior_miss])
+        self.assertEqual(state["snapshots"], {})
+        self.assertEqual(state["commits"], {})
+
+        [line] = (self.home / "watch-resolutions.jsonl").read_text().splitlines()
+        first_record = json.loads(line)
+        self.assertEqual(first_record["before"]["capture_error"], "COMMIT_AMBIGUOUS")
+
+        retry = self.hook("Stop", stop_hook_active=True)
+        self.assertEqual(
+            retry, {"systemMessage": native.WATCH_MISSED + "COMMIT_AMBIGUOUS"}
+        )
+        after = self.watched_state()
+        self.assertEqual(after["git_watch"]["head"], self.head())
+        self.assertTrue(after["stop_watched"])
+        self.assertEqual(len(after["watch_misses"]), 2)
+        self.assertEqual(after["watch_misses"][0], prior_miss)
+        self.assertEqual(
+            after["watch_misses"][1]["snapshot"], first_record["snapshot"]
+        )
+        self.assertTrue(after["watch_misses"][1]["journaled"])
+
+        lines = (self.home / "watch-resolutions.jsonl").read_text().splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(json.loads(lines[1])["snapshot"], first_record["snapshot"])
+
+        self.watched_bash("make more", lambda: self.empty_commit("three"))
+        self.assertEqual(
+            [entry["event"]["commit"] for entry in self.watched_state()["commits"].values()],
+            [self.head()],
+        )
+
+    def test_post_tool_watch_miss_write_failure_preserves_state_and_retries(self):
+        self.configure()
+        self.empty_commit("base")
+        self.hook("UserPromptSubmit", prompt="work")
+        before = self.watched_state()["git_watch"]
+        args = dict(
+            tool_name="Bash",
+            tool_use_id="watched-call",
+            tool_input={"command": "make release"},
+        )
+        self.hook("PreToolUse", **args)
+        self.empty_commit("one")
+        self.empty_commit("two")
+
+        native = self.load_native()
+        home, profile = native.load_profile(self.home)
+        with mock.patch.object(
+            native, "atomic_write", side_effect=OSError("fixture write failure")
+        ):
+            after = native.hook(
+                home,
+                profile,
+                self.event("PostToolUse", **args, tool_response={"exit_code": 0}),
+            )
+
+        self.assertEqual(
+            after["hookSpecificOutput"]["additionalContext"], native.WATCH_UNAVAILABLE
+        )
+        state = self.watched_state()
+        self.assertEqual(state["git_watch"], before)
+        self.assertNotIn("watch_misses", state)
+        self.assertEqual(state["snapshots"], {})
+        self.assertEqual(state["commits"], {})
+
+        [line] = (self.home / "watch-resolutions.jsonl").read_text().splitlines()
+        first_record = json.loads(line)
+        self.assertEqual(first_record["before"]["capture_error"], "COMMIT_AMBIGUOUS")
+
+        retry_after = self.hook(
+            "PostToolUse",
+            tool_name="Bash",
+            tool_use_id="retry-call",
+            tool_input={"command": "ls"},
+            tool_response={"exit_code": 0},
+        )
+        self.assertIn(
+            native.WATCH_MISSED + "COMMIT_AMBIGUOUS",
+            retry_after["hookSpecificOutput"]["additionalContext"],
+        )
+        recovered = self.watched_state()
+        self.assertEqual(recovered["git_watch"]["head"], self.head())
+        [miss] = recovered["watch_misses"]
+        self.assertEqual(miss["snapshot"], first_record["snapshot"])
+        self.assertTrue(miss["journaled"])
+
+        lines = (self.home / "watch-resolutions.jsonl").read_text().splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(json.loads(lines[1])["snapshot"], first_record["snapshot"])
 
 
 class OutsideCommitTest(NativeCaptureFixture):

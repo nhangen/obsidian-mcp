@@ -4,10 +4,9 @@ import { readFileSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { execFileSync, spawn } from "node:child_process";
-import { once } from "node:events";
 import { test } from "node:test";
 import { createServer } from "../src/stdio.mjs";
-import { stopChild } from "./helpers/child.mjs";
+import { closeWithin, stopChild } from "./helpers/child.mjs";
 
 const packageRoot = resolve(dirname(new URL(import.meta.url).pathname), "..");
 const entrypoint = join(packageRoot, "src", "stdio.mjs");
@@ -368,8 +367,7 @@ test("stdio server exposes read-only tools with clean MCP framing", async (t) =>
   assert.equal(server.messages.some((message) => message.parseFailure), false);
 
   server.child.stdin.end();
-  const [exitCode] = await once(server.child, "exit");
-  assert.equal(exitCode, 0);
+  assert.deepEqual(await closeWithin(server.child, 5_000, "stdio server after EOF"), [0, null]);
   assert.equal(server.messages.some((message) => message.parseFailure), false);
   assert.equal(server.trailing(), "");
   assert.doesNotMatch(server.stderr(), /stdout|MCP message/i);
@@ -543,7 +541,7 @@ test("cancellation stops active child work and shutdown reaps it", async (t) => 
   assert.throws(() => process.kill(Number(pidText), 0));
   assert.equal(server.child.exitCode, null);
   server.child.stdin.end();
-  await once(server.child, "close");
+  assert.deepEqual(await closeWithin(server.child, 5_000, "cancelled-request server after EOF"), [0, null]);
   await pendingHandled;
 });
 
@@ -682,6 +680,5 @@ test("modern discovery and SIGTERM shutdown are covered separately", async (t) =
   ).catch(() => {});
   await waitForFile(marker, (contents) => contents.trim().length > 0);
   server.child.kill("SIGTERM");
-  const [exitCode] = await once(server.child, "exit");
-  assert.equal(exitCode, 0);
+  assert.deepEqual(await closeWithin(server.child, 5_000, "stdio server after SIGTERM"), [0, null]);
 });
