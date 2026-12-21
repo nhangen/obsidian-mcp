@@ -351,7 +351,7 @@ test("legacy idempotency records without a path and oversized stored paths retur
   }, 4);
   const legacyPendingParsed = assertBoundedConflictOutcome(legacyPending, "Daily/2026-10-03.md");
   assert.doesNotMatch(legacyPendingParsed.outcome.recovery.action, /\(append\)|\(absent\)|\(\)/);
-  assert.match(legacyPendingParsed.outcome.recovery.action, /already belongs to another save; to save this content as new, send it again with a new idempotency_key/);
+  assert.match(legacyPendingParsed.outcome.recovery.action, /already belongs to another save, which is unfinished; if this is that save, resend it unchanged; to save this content as new, send it again with a new idempotency_key/);
 
   const longPath = await server.request({
     jsonrpc: "2.0",
@@ -438,6 +438,58 @@ test("6-line pending append record preserves recovery and reports earlier path o
   assert.equal(recovered.result.structuredContent.status, "committed");
   assert.equal(recovered.result.structuredContent.path, "Daily/2026-10-04.md");
   assert.match(await readFile(join(vaultPath, "Daily", "2026-10-04.md"), "utf8"), /Pending append content/);
+});
+
+async function callTool(server, id, name, args) {
+  return server.request({
+    jsonrpc: "2.0",
+    id,
+    method: "tools/call",
+    params: { name, arguments: { ...args, request_id: `request-${id}` } },
+  }, id);
+}
+
+async function interruptedSave(t, fault, name, args) {
+  const { root, vaultPath, configPath } = await createFixtureVault();
+  const servers = [startStdioServer(configPath, { KEEPER_FAULT_INJECT: fault })];
+  t.after(async () => {
+    for (const server of servers) await stopChild(server.child);
+    await rm(root, { recursive: true, force: true });
+  });
+  await initializeServer(servers[0]);
+  const partial = await callTool(servers[0], 2, name, args);
+  assert.equal(partial.result.structuredContent.status, "partial");
+  await stopChild(servers[0].child);
+  servers.push(startStdioServer(configPath));
+  await initializeServer(servers[1]);
+  return { vaultPath, server: servers[1] };
+}
+
+test("a conflict with an append that landed but never finished warns before advising a new key", async (t) => {
+  const original = { content: "Landed item", section: "## Landed", date: "2026-10-06", idempotency_key: "landed-append-key" };
+  const { vaultPath, server } = await interruptedSave(t, "after_append", "obsidian_daily_append", original);
+  const notePath = join(vaultPath, "Daily", "2026-10-06.md");
+  assert.match(await readFile(notePath, "utf8"), /Landed item/);
+
+  const conflict = await callTool(server, 2, "obsidian_daily_append", { ...original, content: "Landed item." });
+  const { outcome, textPayload } = assertBoundedConflictOutcome(conflict, "Daily/2026-10-06.md");
+  const advice = /already belongs to another save \(Daily\/2026-10-06\.md\), which is unfinished; if this is that save, resend it unchanged; to save this content as new, send it again with a new idempotency_key/;
+  assert.match(outcome.recovery.action, advice);
+  assert.match(outcome.warnings[0], advice);
+  assert.match(textPayload.detail, advice);
+
+  const recovered = await callTool(server, 3, "obsidian_daily_append", original);
+  assert.equal(recovered.result.isError, false, JSON.stringify(recovered.result.structuredContent));
+  assert.equal((await readFile(notePath, "utf8")).split("Landed item").length - 1, 1);
+});
+
+test("a conflict with a note save that stopped partway names the unfinished note", async (t) => {
+  const original = { title: "Unfinished", body: "First body", resolved: true, folder_hint: "Inbox", idempotency_key: "partial-insert-key" };
+  const { server } = await interruptedSave(t, "after_note", "obsidian_keeper_save", original);
+
+  const conflict = await callTool(server, 2, "obsidian_keeper_save", { ...original, title: "Another", body: "Other body" });
+  const { outcome } = assertBoundedConflictOutcome(conflict, "Inbox/Another.md");
+  assert.match(outcome.recovery.action, /already belongs to another save \(Inbox\/Unfinished\.md\), which is unfinished;/);
 });
 
 test("tools/list descriptions steer clients toward unique per-save idempotency keys", async (t) => {

@@ -239,10 +239,13 @@ keeper_idempotency_stored_path() {
 }
 
 keeper_idempotency_conflict_text() {
-  local prefix="$1" stored_path="${2:-}" fallback candidate bytes
-  fallback="${prefix} already belongs to another save; to save this content as new, send it again with a new idempotency_key"
+  local prefix="$1" stored_path="${2:-}" stored_state="${3:-}" unfinished="" fallback candidate bytes
+  if [ "$stored_state" = pending ]; then
+    unfinished=", which is unfinished; if this is that save, resend it unchanged"
+  fi
+  fallback="${prefix} already belongs to another save${unfinished}; to save this content as new, send it again with a new idempotency_key"
   if [ -n "$stored_path" ]; then
-    candidate="${prefix} already belongs to another save (${stored_path}); to save this content as new, send it again with a new idempotency_key"
+    candidate="${prefix} already belongs to another save (${stored_path})${unfinished}; to save this content as new, send it again with a new idempotency_key"
     bytes="$(printf '%s' "$candidate" | LC_ALL=C wc -c | tr -d ' \t\r\n')"
     if [ "$bytes" -le 240 ]; then
       printf '%s\n' "$candidate"
@@ -275,10 +278,10 @@ keeper_idempotency_begin() {
         return 3
       fi
       stored_path="$(keeper_idempotency_stored_path "$record")"
-      conflict_msg="$(keeper_idempotency_conflict_text "idempotency key" "$stored_path")"
+      conflict_msg="$(keeper_idempotency_conflict_text "idempotency key" "$stored_path" "$stored_state")"
       KEEPER_RETRYABLE=false
       KEEPER_RECOVERY_REQUIRED=true
-      KEEPER_RECOVERY_ACTION="$(keeper_idempotency_conflict_text "idempotency_key" "$stored_path")"
+      KEEPER_RECOVERY_ACTION="$(keeper_idempotency_conflict_text "idempotency_key" "$stored_path" "$stored_state")"
       KEEPER_WARNINGS="$conflict_msg"
       keeper_conflict_locked "$conflict_msg"
       return 3
