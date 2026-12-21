@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import { cp, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -53,7 +54,9 @@ function collectLines(child) {
 }
 
 test("dist/stdio.mjs stays unbundled and shares a single SDK instance with dist/http.mjs", async (t) => {
-  const stdioSource = await readFile(join(packageRoot, "dist", "stdio.mjs"), "utf8");
+  const stdioPath = join(packageRoot, "dist", "stdio.mjs");
+  assert.ok(((await stat(stdioPath)).mode & 0o111) !== 0, "dist/stdio.mjs must be executable");
+  const stdioSource = await readFile(stdioPath, "utf8");
   const httpSource = await readFile(join(packageRoot, "dist", "http.mjs"), "utf8");
 
   assert.match(stdioSource, /from\s+["']@modelcontextprotocol\/server["']/);
@@ -142,7 +145,9 @@ test("dist/bundle/stdio.mjs is self-contained and serves initialize + tools/list
   assert.equal(code, 0, output.stderr);
 });
 
-test("pack-obsidian-mcp-client.py packs dist/bundle/stdio.mjs and rejects a missing bundle", async (t) => {
+test("pack-obsidian-mcp-client.py packs dist/bundle/stdio.mjs and rejects a missing bundle", {
+  skip: !existsSync(join(packageRoot, "packages", "client")) && "packages/client is not in this checkout",
+}, async (t) => {
   const fixture = await mkdtemp(join(tmpdir(), "mcp-pack-bundle-check-"));
   const packed = join(fixture, "packed-client");
   t.after(async () => {
