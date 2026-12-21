@@ -144,6 +144,25 @@ class NativeCaptureFixture(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout or "{}")
 
+    def put_stale_watcher_snapshot(self, path):
+        state = json.loads(path.read_text())
+        state["snapshots"]["stale-watcher"] = dict(
+            call="",
+            command="",
+            wrapped="",
+            execution_started=True,
+            exit_code=0,
+            capture_error="COMMIT_AMBIGUOUS",
+        )
+        path.write_text(json.dumps(state))
+
+    def assert_stale_watcher_miss_journaled(self, path):
+        journal = path.parent.parent / "watch-resolutions.jsonl"
+        [line] = journal.read_text().splitlines()
+        record = json.loads(line)
+        self.assertEqual(record["snapshot"], "stale-watcher")
+        self.assertEqual(record["status"], "not_captured")
+
     def pending_commit(self):
         args = dict(
             tool_name="Bash",
@@ -2981,6 +3000,24 @@ class ClaudePluginCaptureTest(NativeCaptureFixture):
         NativeCaptureTest.test_post_git_persistence_failure_preserves_exit_and_refuses_reexecution
     )
 
+    def test_project_scope_retires_stale_watcher_snapshot_on_next_prompt(self):
+        # Project scope calls engine_hook directly, without user_hook's retire.
+        path = self.start()
+        self.save(path, bare=True)
+        turn = json.loads(path.read_text())["turn"]
+        self.put_stale_watcher_snapshot(path)
+        self.transcript.write_text(
+            self.transcript.read_text() + '{"type":"user","uuid":"next"}\n'
+        )
+
+        output = self.hook("UserPromptSubmit", prompt="next")
+
+        self.assertNotIn("PREVIOUS_CAPTURE_UNRESOLVED", json.dumps(output))
+        state = json.loads(path.read_text())
+        self.assertNotEqual(state["turn"], turn)
+        self.assertEqual(state["snapshots"], {})
+        self.assert_stale_watcher_miss_journaled(path)
+
     def test_busy_state_keeps_commit_gate_and_unrelated_shell_advisory(self):
         self.start()
         path, _, commit = self.pending_commit()
@@ -5143,6 +5180,28 @@ class UserCaptureTest(NativeCaptureFixture):
     event = ClaudePluginCaptureTest.event
     session_arguments = ClaudePluginCaptureTest.session_arguments
     save = ClaudePluginCaptureTest.save
+
+    def test_paused_binding_retires_stale_watcher_snapshot_on_stop(self):
+        # A paused binding refuses Stop before engine_hook runs, so
+        # engine_hook's own retire cannot mask user_hook's.
+        self.configure()
+        self.git("commit", "--allow-empty", "-m", "base")
+        self.hook("UserPromptSubmit", prompt="work")
+        [path] = self.state_paths()
+        self.save(path, bare=True)
+        self.put_stale_watcher_snapshot(path)
+        binding = self.home / "bindings" / (self.session_key("session-1") + ".json")
+        record = json.loads(binding.read_text())
+        record["paused"] = True
+        binding.write_text(json.dumps(record))
+
+        output = self.hook("Stop", stop_hook_active=False)
+
+        self.assertNotIn("PREVIOUS_CAPTURE_UNRESOLVED", json.dumps(output))
+        state = json.loads(path.read_text())
+        self.assertEqual(state["snapshots"], {})
+        self.assert_stale_watcher_miss_journaled(path)
+        self.assertFalse(json.loads(binding.read_text())["paused"])
 
     def test_remote_control_rebind_audit_survives_paused_turn_rollover(self):
         self.transcript = self.transcript.rename(self.directory / "session-1.jsonl")
