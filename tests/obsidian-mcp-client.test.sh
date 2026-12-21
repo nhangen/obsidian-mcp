@@ -16,7 +16,7 @@ bundle="$tmp/packed-client"
 python3 "$PACK" --output "$bundle"
 python3 "$PACK" --output "$bundle"
 
-python3 - "$PACK" "$ROOT/src/stdio.mjs" "$ROOT/dist/stdio.mjs" <<'PY'
+python3 - "$PACK" "$ROOT/src/stdio.mjs" "$ROOT/dist/stdio.mjs" "$ROOT/dist/bundle/stdio.mjs" <<'PY'
 import importlib.util
 import pathlib
 import sys
@@ -24,13 +24,14 @@ import sys
 spec = importlib.util.spec_from_file_location("pack", sys.argv[1])
 pack = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pack)
-try:
-    pack.bundled_server_bytes(pathlib.Path(sys.argv[2]))
-except ValueError as error:
-    assert "not a self-contained bundle" in str(error), error
-else:
-    raise AssertionError("pack accepted an unbundled server script")
-assert pack.bundled_server_bytes(pathlib.Path(sys.argv[3]))
+for unbundled in sys.argv[2:4]:
+    try:
+        pack.bundled_server_bytes(pathlib.Path(unbundled))
+    except ValueError as error:
+        assert "not a self-contained bundle" in str(error), error
+    else:
+        raise AssertionError(f"pack accepted an unbundled server script: {unbundled}")
+assert pack.bundled_server_bytes(pathlib.Path(sys.argv[4]))
 PY
 
 python3 - "$ROOT/scripts/build.mjs" "$bundle/server/helpers" <<'PY'
@@ -60,8 +61,8 @@ test -x "$bundle/server/helpers/commit-meta.sh" || fail "server helper commit-me
 test -f "$bundle/server/helpers/lib/resolve-config.sh" || fail "server helper resolve-config.sh missing"
 test -f "$bundle/manifest.json" || fail "manifest missing"
 orphan="$tmp/orphan-launcher/bin"
-mkdir -p "$orphan" "$tmp/dist"
-printf '' > "$tmp/dist/stdio.mjs"
+mkdir -p "$orphan" "$tmp/dist/bundle"
+printf '' > "$tmp/dist/bundle/stdio.mjs"
 cp "$bundle/bin/obsidian-mcp-server" "$orphan/"
 if orphan_err="$("$orphan/obsidian-mcp-server" 2>&1)"; then fail "launcher ran without a bundled server"; fi
 [[ "$orphan_err" == *"server script not found"* ]] || fail "unexpected launcher error: $orphan_err"

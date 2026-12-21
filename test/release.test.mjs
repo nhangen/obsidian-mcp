@@ -176,7 +176,7 @@ test("release workflow builds immutable revisions and only publishes pushed tags
   assert.ok(requiredList, "bundle job lists required tarball files");
   const requiredFiles = JSON.parse(requiredList[1]);
   const { files: shippedEntries } = JSON.parse(await readFile(join(packageRoot, "package.json"), "utf8"));
-  for (const entry of shippedEntries.filter((item) => !item.endsWith("/"))) {
+  for (const entry of shippedEntries.filter((item) => !item.startsWith("!") && !item.endsWith("/"))) {
     assert.ok(requiredFiles.includes(entry), `release tarball check requires ${entry}`);
   }
   const buildScript = await readFile(join(packageRoot, "scripts", "build.mjs"), "utf8");
@@ -184,7 +184,7 @@ test("release workflow builds immutable revisions and only publishes pushed tags
   assert.ok(helperList, "build script lists bundled helpers");
   const bundledHelpers = [...helperList[1].matchAll(/"([^"]+)"/g)].map(([, path]) => `dist/helpers/${path}`);
   assert.ok(bundledHelpers.includes("dist/helpers/keeper"));
-  for (const runtimeFile of ["package.json", "dist/stdio.mjs", "dist/http.mjs", "dist/runtime-lock.json", ...bundledHelpers]) {
+  for (const runtimeFile of ["package.json", "dist/stdio.mjs", "dist/http.mjs", "dist/settings.mjs", "dist/tour.mjs", "dist/version.mjs", "dist/runtime-lock.json", ...bundledHelpers]) {
     assert.ok(requiredFiles.includes(runtimeFile), `release tarball check requires ${runtimeFile}`);
   }
   for (const job of [qualityJob, bundleJob]) {

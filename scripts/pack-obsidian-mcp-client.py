@@ -123,7 +123,7 @@ UNBUNDLED_IMPORT = re.compile(
 
 
 def bundled_server_bytes(path: Path) -> bytes:
-    contents = regular_file_bytes(path, "bundled server")
+    contents = regular_file_bytes(path, f"bundled server {path} (run npm run build)")
     if UNBUNDLED_IMPORT.search(contents):
         fail(f"{path} is not a self-contained bundle; run npm run build")
     return contents
@@ -380,7 +380,7 @@ def source_files(catalog_path: Path, contract_path: Path) -> dict[str, bytes]:
     manifest["pinnedServer"] = server_reference(catalog, contract_bytes)
     files["contract.json"] = contract_bytes
     files["LICENSE"] = regular_file_bytes(ROOT / "LICENSE", "project license input")
-    files["server/stdio.mjs"] = bundled_server_bytes(ROOT / "dist/stdio.mjs")
+    files["server/stdio.mjs"] = bundled_server_bytes(ROOT / "dist/bundle/stdio.mjs")
     manifest["bundledServer"] = bundled_server_provenance(files["server/stdio.mjs"])
     files["manifest.json"] = (json.dumps(manifest, indent=2) + "\n").encode()
     for relative in SERVER_HELPERS:
