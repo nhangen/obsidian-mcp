@@ -902,6 +902,23 @@ for line in sys.stdin:
                 " -----BEGIN RSA PRIVATE KEY----- MIIEowIBAAKCAQEA",
                 ["phraseleak9", "pkleak9876", "pwdleak555", "MIIEowIBAAKCAQEA"],
             ),
+            (
+                "postgres://app:dbleak111@db.example/app redis://:dbleak222@cache.example"
+                " https://urlleak333@git.example/x.git",
+                ["dbleak111", "dbleak222", "urlleak333"],
+            ),
+            (
+                "mongodb+srv://app:at@dbleak444@db.example"
+                " mysql://app:sl/dbleak555@db.example"
+                " token_url=postgres://app:co,dbleak666@db.example",
+                ["dbleak444", "dbleak555", "dbleak666"],
+            ),
+            (
+                "https://files.example/a?sv=1&sig=urlleak777&x=1"
+                " https://maps.example/js?key=urlleak888"
+                " https://s3.example/o?X-Amz-Signature=urlleak999",
+                ["urlleak777", "urlleak888", "urlleak999"],
+            ),
         ]
         for index, (marker, secrets) in enumerate(cases):
             self.assertLess(len(marker), 200)
@@ -925,6 +942,23 @@ for line in sys.stdin:
             encoding="utf-8"
         )
         self.assertNotIn("sk-ab", note)
+
+    def test_address_credentials_cut_by_the_scan_are_scrubbed(self):
+        self.attach_user_profile()
+        opening = "-----BEGIN PRIVATE KEY-----"
+        closing = "-----END PRIVATE KEY----- "
+        address = "postgres://app:cutleak"
+        prefix = "User prompt for codex-cut-address "
+        filler = "k" * (4096 - len(prefix + opening + closing + address))
+        note = self.apply_and_read_note(
+            "codex-cut-address", opening + filler + closing + address + "123@db.example"
+        )
+        self.assertNotIn("cutleak", note)
+
+    def test_ordinary_addresses_stay_in_excerpts(self):
+        self.attach_user_profile()
+        text = "See https://example.com/a?page=2#top and http://localhost:3000 or me@example.com"
+        self.assertIn(text, self.apply_and_read_note("codex-plain-address", text))
 
     def test_unexpected_error_keeps_the_batch_report(self):
         self.attach_user_profile()
