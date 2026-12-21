@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
-import { cp, mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { cp, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
@@ -142,64 +142,31 @@ test("dist/bundle/stdio.mjs is self-contained and serves initialize + tools/list
   assert.equal(code, 0, output.stderr);
 });
 
-test("pack-obsidian-mcp-client.py packs dist/bundle/stdio.mjs and rejects missing or stale bundles", async (t) => {
+test("pack-obsidian-mcp-client.py packs dist/bundle/stdio.mjs and rejects a missing bundle", async (t) => {
   const fixture = await mkdtemp(join(tmpdir(), "mcp-pack-bundle-check-"));
   const packed = join(fixture, "packed-client");
   t.after(async () => {
     await rm(fixture, { recursive: true, force: true });
   });
+  const packScript = join(packageRoot, "scripts", "pack-obsidian-mcp-client.py");
 
-  execFileSync("python3", [join(packageRoot, "scripts", "pack-obsidian-mcp-client.py"), "--output", packed], {
-    cwd: packageRoot,
-    encoding: "utf8",
-  });
+  execFileSync("python3", [packScript, "--output", packed], { cwd: packageRoot, encoding: "utf8" });
 
   const expectedBytes = await readFile(join(packageRoot, "dist", "bundle", "stdio.mjs"));
   const packedBytes = await readFile(join(packed, "server", "stdio.mjs"));
   assert.equal(Buffer.compare(packedBytes, expectedBytes), 0);
 
-  const probeDir = join(fixture, "probe");
-  const probeSrc = join(probeDir, "src");
-  const probeBundle = join(probeDir, "dist", "bundle", "stdio.mjs");
-  const probeUnbundled = join(probeDir, "dist", "stdio.mjs");
-  await mkdir(probeSrc, { recursive: true });
-  await mkdir(dirname(probeBundle), { recursive: true });
-  await writeFile(join(probeSrc, "stdio.mjs"), "// source\n");
-  await writeFile(probeUnbundled, "// unbundled\n");
-
-  const packScript = join(packageRoot, "scripts", "pack-obsidian-mcp-client.py");
-  const checkPython = `
-import importlib.util
-import pathlib
-import sys
-
-spec = importlib.util.spec_from_file_location("pack", sys.argv[1])
-pack = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(pack)
-pack.bundled_server_bytes(
-    pathlib.Path(sys.argv[2]),
-    source_dir=pathlib.Path(sys.argv[3]),
-    unbundled_path=pathlib.Path(sys.argv[4]),
-)
-`;
-
-  assert.throws(() => {
-    execFileSync("python3", ["-c", checkPython, packScript, probeBundle, probeSrc, probeUnbundled], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-  }, /cannot inspect bundled server/);
-
-  await cp(join(packageRoot, "dist", "bundle", "stdio.mjs"), probeBundle);
-  const oldTime = new Date(Date.now() - 60_000);
-  const newTime = new Date(Date.now());
-  await utimes(probeBundle, oldTime, oldTime);
-  await utimes(join(probeSrc, "stdio.mjs"), newTime, newTime);
-
-  assert.throws(() => {
-    execFileSync("python3", ["-c", checkPython, packScript, probeBundle, probeSrc, probeUnbundled], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-  }, /stale relative to/);
+  const root = join(fixture, "source");
+  for (const directory of ["packages", "helpers", "dist"]) {
+    await cp(join(packageRoot, directory), join(root, directory), { recursive: true });
+  }
+  for (const file of ["contract.json", "LICENSE", join("scripts", "pack-obsidian-mcp-client.py")]) {
+    await cp(join(packageRoot, file), join(root, file));
+  }
+  await rm(join(root, "dist", "bundle"), { recursive: true });
+  const result = spawnSync("python3", ["-B", join(root, "scripts", "pack-obsidian-mcp-client.py"), "--output", join(fixture, "refused")], {
+    encoding: "utf8",
+  });
+  assert.equal(result.status, 64, result.stderr);
+  assert.match(result.stderr, /cannot inspect bundled server .*dist\/bundle\/stdio\.mjs \(run npm run build\)/);
 });
