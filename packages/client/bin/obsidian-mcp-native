@@ -5536,11 +5536,20 @@ def execute_commit(home, profile, args, parent_locks=None):
             parent_locks.close()
         producer = runpy.run_path(str(BUNDLE / "bin/obsidian-mcp-commit-event"))
         environment = producer["isolated_environment"]()
-        for role in ("AUTHOR", "COMMITTER"):
-            for field in ("NAME", "EMAIL", "DATE"):
-                key = f"GIT_{role}_{field}"
-                if key in os.environ:
-                    environment[key] = os.environ[key]
+        # This is the user's own commit, so machine-wide hooks and signing apply.
+        environment.pop("GIT_CONFIG_NOSYSTEM", None)
+        for key in (
+            "GIT_CONFIG_NOSYSTEM",
+            "GIT_CONFIG_SYSTEM",
+            "GIT_CONFIG_GLOBAL",
+            *(
+                f"GIT_{role}_{field}"
+                for role in ("AUTHOR", "COMMITTER")
+                for field in ("NAME", "EMAIL", "DATE")
+            ),
+        ):
+            if key in os.environ:
+                environment[key] = os.environ[key]
         try:
             result = subprocess.run(
                 words, cwd=execution_cwd, env=environment, timeout=300, check=False
@@ -6430,16 +6439,40 @@ EXCERPT_CREDENTIAL = re.compile(
     r"|AKIA[0-9A-Z]{16}"
     r"|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)"
-    r"|https?://[^\s/:@]+:[^\s/@]+@"
     r")"
 )
+
+
+# Reads to the last "@" because passwords in addresses are often left unencoded.
+EXCERPT_ADDRESS_CREDENTIAL = re.compile(
+    r"(?i)[a-z][a-z0-9+.-]{0,31}:(?:\\?/){2}(?:[^\s/:@]*:\S*@|[^\s/?#]*@)"
+    r"|[?&;#][\w.-]{0,32}(?:sig|signature|key|credential|auth|pass|passwd|pw|otp|jwt|code)=[^\s&#\"'<>]+"
+)
+EXCERPT_CUT_ADDRESS = re.compile(r"(?i)[a-z][a-z0-9+.-]{0,31}:(?:\\?/){2}\S*\Z")
 
 
 EXCERPT_SCAN = 4096
 
 
 def scrub_excerpt(text, limit):
-    return EXCERPT_CREDENTIAL.sub("[redacted]", text)[:limit]
+    patterns = [EXCERPT_CREDENTIAL, EXCERPT_ADDRESS_CREDENTIAL]
+    if len(text) >= EXCERPT_SCAN:
+        patterns.append(EXCERPT_CUT_ADDRESS)
+    # Every position is tried in the original text, so one match cannot hide another.
+    spans = []
+    for start in range(len(text)):
+        ends = [match.end() for match in (pattern.match(text, start) for pattern in patterns) if match]
+        if not ends:
+            continue
+        if spans and start <= spans[-1][1]:
+            spans[-1][1] = max(spans[-1][1], *ends)
+        else:
+            spans.append([start, max(ends)])
+    kept, position = [], 0
+    for start, end in spans:
+        kept += [text[position:start], "[redacted]"]
+        position = end
+    return "".join([*kept, text[position:]])[:limit]
 
 
 def build_backfill_summary(item, state):

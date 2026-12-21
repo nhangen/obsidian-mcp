@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { chmod, mkdtemp, mkdir, readFile, readdir, writeFile, rm, symlink } from "node:fs/promises";
 import { readFileSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 import { execFileSync, spawn } from "node:child_process";
 import { test } from "node:test";
 import { createServer } from "../src/stdio.mjs";
@@ -585,6 +585,84 @@ test("commit metadata never reports filesystem detail for paths that resolve out
     assert.match(await detail(id, repository), /must not contain \. or \.\. segments/);
   }
   assert.match(await detail(6, join(root, "missing")), /machine that owns the checkout/);
+});
+
+test("commit metadata requires the whole checkout to be inside an approved root", async (t) => {
+  const fixture = realpathSync(await mkdtemp(join(tmpdir(), "mcp-meta-checkout-")));
+  const vault = join(fixture, "vault");
+  const parent = join(fixture, "parent");
+  const approved = join(parent, "approved");
+  const nested = join(approved, "nested");
+  const linked = join(approved, "linked");
+  const bare = join(approved, "bare.git");
+  const bareParent = join(fixture, "store.git");
+  const config = join(fixture, "obsidian.local.md");
+  for (const directory of [vault, join(approved, "inner"), join(nested, "inner")]) await mkdir(directory, { recursive: true });
+  await writeFile(config, `---\nvault_path: ${vault}\n---\n`);
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));
+  Object.assign(env, {
+    GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_AUTHOR_NAME: "Fixture", GIT_AUTHOR_EMAIL: "fixture@example.invalid",
+    GIT_COMMITTER_NAME: "Fixture", GIT_COMMITTER_EMAIL: "fixture@example.invalid",
+  });
+  const git = (cwd, ...args) => execFileSync("git", args, { cwd, env, stdio: "ignore" });
+  for (const [directory, subject] of [[parent, "parent subject"], [nested, "nested subject"]]) {
+    git(directory, "init", "--quiet", "--initial-branch=trunk");
+    git(directory, "commit", "--quiet", "--allow-empty", "-m", subject);
+  }
+  git(parent, "worktree", "add", "--quiet", "-b", "linked", linked);
+  git(fixture, "clone", "--quiet", "--bare", nested, bare);
+  git(fixture, "clone", "--quiet", "--bare", parent, bareParent);
+
+  const servers = [];
+  t.after(async () => {
+    for (const server of servers) await stopChild(server.child, { graceful: (c) => c.kill("SIGKILL"), waitMs: 500 });
+    await rm(fixture, { recursive: true, force: true });
+  });
+  const connect = async (roots) => {
+    const server = startServer(config, { MCP_REPOSITORY_ROOTS: roots.join(delimiter) });
+    servers.push(server);
+    await server.request({
+      jsonrpc: "2.0", id: 1, method: "initialize",
+      params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "meta-checkout-test", version: "1.0.0" } },
+    }, 1);
+    server.notification({ jsonrpc: "2.0", method: "notifications/initialized" });
+    let id = 1;
+    return async (repository) => {
+      id += 1;
+      const response = await server.request({
+        jsonrpc: "2.0", id, method: "tools/call",
+        params: { name: "obsidian_commit_meta", arguments: { repository } },
+      }, id);
+      return { isError: response.result.isError === true, payload: JSON.parse(response.result.content[0].text) };
+    };
+  };
+
+  const scoped = await connect([approved, join(bareParent, "refs")]);
+  const outside = await scoped(parent);
+  assert.equal(outside.payload.code, "PATH_INVALID");
+  for (const repository of [approved, join(approved, "inner"), join(bareParent, "refs")]) {
+    assert.deepEqual(await scoped(repository), outside, repository);
+  }
+  for (const [repository, subject] of [
+    [nested, "nested subject"], [join(nested, "inner"), "nested subject"],
+    [linked, "parent subject"], [bare, "nested subject"],
+  ]) {
+    const result = await scoped(repository);
+    assert.equal(result.isError, false, JSON.stringify(result));
+    assert.equal(result.payload.subject, subject);
+  }
+
+  const wide = await connect([approved, parent]);
+  assert.equal((await wide(approved)).payload.subject, "parent subject");
+
+  const alias = join(fixture, "alias");
+  await symlink(nested, alias);
+  const helper = join(repositoryRoot, "helpers", "commit-meta.sh");
+  const record = execFileSync("bash", [helper, "-C", nested, "--within", alias], {
+    env: { ...env, OBSIDIAN_LOCAL_MD: config }, encoding: "utf8",
+  });
+  assert.match(record, /nested subject/);
 });
 
 test("MCP_COMMIT_META_TIMEOUT_MS caps commit metadata independently of the keeper caps", { timeout: 30_000 }, async (t) => {

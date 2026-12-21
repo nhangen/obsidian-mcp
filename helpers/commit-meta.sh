@@ -15,7 +15,11 @@
 # harnesses have something to call instead of something to restate.
 #
 # Usage:
-#   commit-meta.sh [-C <dir>] [<commit-ish>]     # default: HEAD in $PWD
+#   commit-meta.sh [-C <dir>] [--within <root>]... [<commit-ish>]
+#                                                # default: HEAD in $PWD
+#
+# With --within, the whole checkout must sit inside one of the given roots;
+# otherwise the script exits 3 before it reads the commit.
 #
 # Prints one line on stdout, the same shape the hook emits (minus the
 # `obsidian-commit-capture: ` prefix, which is the hook's transport, not part of
@@ -37,10 +41,12 @@ require_record_field() {
 }
 
 GIT_DIR_ARG=""
+WITHIN=()
 while [ $# -gt 0 ]; do
   case "$1" in
     -C) [ $# -ge 2 ] || die "-C requires a directory"; GIT_DIR_ARG="$2"; shift 2 ;;
-    -h|--help) sed -n '2,30p' "$0"; exit 0 ;;
+    --within) [ $# -ge 2 ] || die "--within requires a directory"; WITHIN+=("$2"); shift 2 ;;
+    -h|--help) sed -n '2,34p' "$0"; exit 0 ;;
     --) shift; break ;;
     -*) die "unknown option: $1" ;;
     *) break ;;
@@ -55,6 +61,22 @@ GIT() {
 
 GIT rev-parse --is-inside-work-tree >/dev/null 2>&1 \
   || die "not a git work tree${GIT_DIR_ARG:+ ($GIT_DIR_ARG)}"
+
+if [ "${#WITHIN[@]}" -gt 0 ]; then
+  # A bare repository has no work tree, so its git directory stands in.
+  CHECKOUT="$(GIT rev-parse --show-toplevel 2>/dev/null)" || CHECKOUT=""
+  [ -n "$CHECKOUT" ] || CHECKOUT="$(GIT rev-parse --absolute-git-dir 2>/dev/null)" || CHECKOUT=""
+  CONTAINED=""
+  # -ef compares the directories themselves, so letter case cannot mismatch.
+  while [ -n "$CHECKOUT" ] && [ -z "$CONTAINED" ]; do
+    for ROOT in "${WITHIN[@]}"; do
+      if [ "$CHECKOUT" -ef "$ROOT" ]; then CONTAINED=1; fi
+    done
+    [ "$CHECKOUT" != / ] || break
+    CHECKOUT="$(dirname -- "$CHECKOUT")"
+  done
+  [ -n "$CONTAINED" ] || { printf 'commit-meta: checkout is outside the given roots\n' >&2; exit 3; }
+fi
 
 HASH="$(GIT rev-parse --verify "$REV^{commit}" 2>/dev/null)" || die "no such commit: $REV"
 MSG="$(GIT log -1 --pretty=format:'%s' "$REV" 2>/dev/null)" || MSG=""

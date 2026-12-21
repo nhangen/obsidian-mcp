@@ -579,6 +579,8 @@ checkout root. Always configure explicit roots for deployment. An
 installed package never infers authorization from its install location or
 working directory. Set the path-delimited `MCP_REPOSITORY_ROOTS` environment
 variable to enable `obsidian_commit_meta` for explicit local repository roots.
+The whole checkout must sit inside a root, so list the checkout itself or a
+folder that contains it, not a folder within it.
 
 The taxonomy resource returns only the project-taxonomy table. Tool arguments
 are validated inside the handlers so invalid input uses the stable structured
