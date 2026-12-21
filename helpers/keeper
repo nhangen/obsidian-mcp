@@ -230,6 +230,7 @@ keeper_idempotency_stored_path() {
         case "/$candidate/" in
           *"/../"*) continue ;;
         esac
+        printf '%s' "$candidate" | iconv -f UTF-8 -t UTF-8 >/dev/null 2>&1 || continue
         printf '%s\n' "$candidate"
         return 0
         ;;
@@ -241,7 +242,7 @@ keeper_idempotency_stored_path() {
 keeper_idempotency_conflict_text() {
   local prefix="$1" stored_path="${2:-}" stored_state="${3:-}" unfinished="" fallback candidate bytes
   if [ "$stored_state" = pending ]; then
-    unfinished=", which is unfinished; if this is that save, resend it unchanged"
+    unfinished=", which is unfinished; if this is that save, resend it unchanged (same date)"
   fi
   fallback="${prefix} already belongs to another save${unfinished}; to save this content as new, send it again with a new idempotency_key"
   if [ -n "$stored_path" ]; then

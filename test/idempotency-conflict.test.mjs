@@ -351,7 +351,7 @@ test("legacy idempotency records without a path and oversized stored paths retur
   }, 4);
   const legacyPendingParsed = assertBoundedConflictOutcome(legacyPending, "Daily/2026-10-03.md");
   assert.doesNotMatch(legacyPendingParsed.outcome.recovery.action, /\(append\)|\(absent\)|\(\)/);
-  assert.match(legacyPendingParsed.outcome.recovery.action, /already belongs to another save, which is unfinished; if this is that save, resend it unchanged; to save this content as new, send it again with a new idempotency_key/);
+  assert.match(legacyPendingParsed.outcome.recovery.action, /already belongs to another save, which is unfinished; if this is that save, resend it unchanged \(same date\); to save this content as new, send it again with a new idempotency_key/);
 
   const longPath = await server.request({
     jsonrpc: "2.0",
@@ -473,7 +473,7 @@ test("a conflict with an append that landed but never finished warns before advi
 
   const conflict = await callTool(server, 2, "obsidian_daily_append", { ...original, content: "Landed item." });
   const { outcome, textPayload } = assertBoundedConflictOutcome(conflict, "Daily/2026-10-06.md");
-  const advice = /already belongs to another save \(Daily\/2026-10-06\.md\), which is unfinished; if this is that save, resend it unchanged; to save this content as new, send it again with a new idempotency_key/;
+  const advice = /already belongs to another save \(Daily\/2026-10-06\.md\), which is unfinished; if this is that save, resend it unchanged \(same date\); to save this content as new, send it again with a new idempotency_key/;
   assert.match(outcome.recovery.action, advice);
   assert.match(outcome.warnings[0], advice);
   assert.match(textPayload.detail, advice);
@@ -534,11 +534,11 @@ test("stored paths are named only when they are safe and fit the 240-byte limit"
   const invalidKey = "stored-path-invalid-utf8";
   await writeFile(
     join(recordDir, idempotencyRecordHash(invalidKey)),
-    Buffer.concat([Buffer.from(`${"0".repeat(64)}\ncommitted\npath:Inbox/a`), Buffer.from([0xff]), Buffer.from("b.md\n")]),
+    Buffer.concat([Buffer.from(`${"0".repeat(64)}\ncommitted\npath:Inbox/a`), Buffer.alloc(45, 0xff), Buffer.from("b.md\n")]),
   );
   const invalid = await callTool(server, id, "obsidian_keeper_save", { title: "Probe", body: "Probe", resolved: true, folder_hint: "Inbox", idempotency_key: invalidKey });
   const { outcome } = assertBoundedConflictOutcome(invalid, "Inbox/Probe.md");
-  assert.match(outcome.recovery.action, /send it again with a new idempotency_key/);
+  assert.equal(outcome.recovery.action, "idempotency_key already belongs to another save; to save this content as new, send it again with a new idempotency_key");
 });
 
 test("tools/list descriptions steer clients toward unique per-save idempotency keys", async (t) => {

@@ -618,9 +618,10 @@ Reuse an idempotency key only for the same payload. A repeated key and payload
 returns `skipped`; a repeated key with different content returns
 `IDEMPOTENCY_CONFLICT`, and `recovery.action` names the earlier note when it can.
 To save the new content separately, send it with a new key. If the earlier save
-is unfinished and this is the same save, resend it unchanged instead. After a
-retryable timeout, cancellation, or partial result, inspect `affected_paths` and
-`recovery`, then retry with the same key.
+is unfinished and this is the same save, resend it unchanged instead, with the
+original date if it went to a daily note. After a retryable timeout,
+cancellation, or partial result, inspect `affected_paths` and `recovery`, then
+retry with the same key.
 Keyless ambiguous failures, including partial outcomes, are not automatically
 retryable. Their recovery action requires manual verification of
 `affected_paths` before any retry.
