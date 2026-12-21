@@ -859,6 +859,11 @@ export async function keeperSave({ title, body, folder_hint, type, links, sessio
   }
   if (tags && tags.length > 0) args.push("--tags", tags.join(","));
   if (date) args.push("--date", date);
+  // The keeper only sees the type and links block above, so it cannot tell a
+  // body that carries frontmatter of its own; it then leaves the bytes alone.
+  if (headerLines.length > 0 && ((tags && tags.length > 0) || date) && /^(\uFEFF)?---/.test(body)) {
+    args.push("--wrapped-frontmatter");
+  }
   return executeKeeperWrite(
     args,
     formattedBody,

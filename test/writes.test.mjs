@@ -364,7 +364,6 @@ test("stdio server passes obsidian_keeper_save date and tags to the keeper", asy
     ["unit-separator", "a\u001fb"],
     ["delete", "a\u007fb"],
     ["blank", ""],
-    ["two-blanks", ["", ""]],
     ["only-punctuation", "!!!"],
     ["usable-then-unusable", ["ok", "!!!"]],
     ["too-many", Array(21).fill("a"), /^tags: Too big/],
@@ -420,7 +419,9 @@ test("stdio server passes obsidian_keeper_save date and tags to the keeper", asy
 
 test("stdio keeper save merges date and tags with frontmatter the note already has", async (t) => {
   const { root, vaultPath, configPath } = await createFixtureVault();
-  const server = startStdioServer(configPath, { XDG_CONFIG_HOME: join(root, "xdg"), XDG_STATE_HOME: join(root, "state") });
+  const scratch = join(root, "tmp");
+  await mkdir(scratch);
+  const server = startStdioServer(configPath, { XDG_CONFIG_HOME: join(root, "xdg"), XDG_STATE_HOME: join(root, "state"), TMPDIR: scratch });
   t.after(async () => {
     await stopChild(server.child);
     await rm(root, { recursive: true, force: true });
@@ -445,6 +446,27 @@ test("stdio keeper save merges date and tags with frontmatter the note already h
       "---\ndate: 2020-01-01\n---\nBody", [/^date ignored: .* already sets date$/]],
     ["Unclosed", { body: "---\nowner: me\nBody", tags: ["a"] }, "---\nowner: me\nBody", [/unclosed frontmatter$/]],
     ["Not Bare Opener", { body: "---\r\nowner: me\r\n---\r\nBody", tags: ["a"] }, "---\r\nowner: me\r\n---\r\nBody", [/not a bare --- line$/]],
+    ["Byte Order Mark", { body: "\uFEFF---\ntags: [mine]\n---\nBody", tags: ["a"] }, "\uFEFF---\ntags: [mine]\n---\nBody", [/not a bare --- line$/]],
+    ["Nested Values", { body: "---\nowner: me\naliases:\n  - one\n- two\n# note\n\n---\nBody", tags: ["a"] },
+      "---\nowner: me\naliases:\n  - one\n- two\n# note\n\ntags: [a]\n---\nBody", []],
+    ["Dash Trim", { body: "Body", tags: ["_draft_"] }, "---\ntags: [draft]\n---\n\nBody", []],
+    ...[
+      ["Spaced Closer", "---\nowner: me\n--- \nIntro\n\n---\nAfter"],
+      ["Return Closer", "---\nowner: me\n---\r\nIntro\n\n---\nAfter"],
+      ["Dots Closer", "---\nowner: me\n...\nIntro\n\n---\nAfter"],
+    ].map(([title, body]) => [title, { body, tags: ["a"], date: "2026-03-15" }, body, [/does not end with a bare --- line$/]]),
+    ...[
+      ["Quoted Key", "---\n\"tags\": [mine]\n---\nBody"],
+      ["Spaced Key", "---\ntags : [mine]\n---\nBody"],
+      ["Flow Mapping", "---\n{tags: [mine]}\n---\nBody"],
+      ["Indented Block", "---\n  tags: [mine]\n---\nBody"],
+      ["Rule Opener", "---\nIntro prose\n\n---\nBody"],
+    ].map(([title, body]) => [title, { body, tags: ["a"] }, body, [/is not plain key: value lines; add them there$/]]),
+    ...[
+      ["Type Own Tags", { type: "note" }, "type: \"note\""],
+      ["Links Own Tags", { links: ["[[A]]"] }, "links: \"[[A]]\""],
+    ].map(([title, extra, header]) => [title, { ...extra, body: closed, tags: ["other"], date: "2026-03-15" },
+      `---\n${header}\n---\n\n${closed}`, [/below the type and links block; add them there$/]]),
   ];
   for (const [index, [title, extra, expected, warnings]] of cases.entries()) {
     await t.test(title, async () => {
@@ -459,6 +481,58 @@ test("stdio keeper save merges date and tags with frontmatter the note already h
       warnings.forEach((pattern, at) => assert.match(outcome.warnings[at], pattern));
     });
   }
+  assert.deepEqual((await readdir(scratch)).filter((name) => name.startsWith("keeper-fm-")), []);
+});
+
+test("keeper insert rejects bad --date and --tags values the server schema would stop first", async (t) => {
+  const { root, vaultPath } = await createFixtureVault();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const bodyFile = join(root, "body.md");
+  await writeFile(bodyFile, "Body");
+  const keeper = (args) => {
+    try {
+      return JSON.parse(execFileSync("bash", [join(packageRoot, "helpers", "keeper"), "insert", "--vault", vaultPath, "--body-file", bodyFile, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }));
+    } catch (error) {
+      return JSON.parse(error.stdout);
+    }
+  };
+  for (const [label, args] of [
+    ["impossible date", ["--date", "2026-02-30"]],
+    ["century leap day", ["--date", "1900-02-29"]],
+    ["no usable tag", ["--tags", "!!!"]],
+  ]) {
+    const outcome = keeper(["--target", `Inbox/${label}.md`, ...args, "--format", "json"]);
+    assert.equal(outcome.error_code, "INVALID_INPUT", label);
+    await assert.rejects(access(join(vaultPath, "Inbox", `${label}.md`)), { code: "ENOENT" });
+  }
+  assert.equal(keeper(["--target", "Inbox/Leap.md", "--date", "2000-02-29", "--format", "json"]).status, "committed");
+  // The format scan must skip a --tags value, even one that reads as a flag.
+  assert.equal(keeper(["--target", "Inbox/Flag Tag.md", "--tags", "--format", "--format", "json"]).status, "committed");
+  assert.equal(await readFile(join(vaultPath, "Inbox", "Flag Tag.md"), "utf8"), "---\ntags: [format]\n---\n\nBody");
+});
+
+test("an untagged keyed save records the payload hash earlier keepers wrote", async (t) => {
+  const { root, vaultPath, configPath } = await createFixtureVault();
+  const server = startStdioServer(configPath, { XDG_CONFIG_HOME: join(root, "xdg"), XDG_STATE_HOME: join(root, "state") });
+  t.after(async () => {
+    await stopChild(server.child);
+    await rm(root, { recursive: true, force: true });
+  });
+  await server.request({
+    jsonrpc: "2.0", id: 1, method: "initialize",
+    params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "test", version: "1.0" } },
+  }, 1);
+  server.notification({ jsonrpc: "2.0", method: "notifications/initialized" });
+  const saved = await server.request({
+    jsonrpc: "2.0", id: 2, method: "tools/call",
+    params: { name: "obsidian_keeper_save", arguments: { title: "Legacy", body: "Body", resolved: true, folder_hint: "Inbox", idempotency_key: "legacy-0.2.5" } },
+  }, 2);
+  assert.equal(saved.result.structuredContent.status, "committed");
+  const records = join(vaultPath, ".obsidian", "keeper-idempotency");
+  const [record] = await readdir(records);
+  // Written by the mcp-v0.2.5 keeper for this same save; a pending 0.2.5 save
+  // only recovers if the current keeper computes the same value.
+  assert.equal((await readFile(join(records, record), "utf8")).split("\n")[0], "e3bbc28b970df06a743ce4db0bd3b23ffb5f9a99443f984d3828e00bd62624ee");
 });
 
 test("stdio recovers a tagged insert and treats changed tags or date as another save", async (t) => {

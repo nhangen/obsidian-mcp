@@ -854,13 +854,17 @@ keeper_fm_clean_tags() {
   printf '%s' "$out"
 }
 
+# Prints the top-level keys of the block that ends on line $2, or "!" when the
+# block is not plain "key: value" lines that this keeper can merge into safely.
 keeper_fm_block_keys() {
-  awk '
-    NR==1 && $0!="---" { exit }
-    NR==1 { infm=1; next }
-    infm && $0=="---" { exit }
-    infm { print }
-  ' "$1" | sed -n 's/^\([A-Za-z0-9_-]\{1,\}\):.*$/\1/p'
+  awk -v end="$2" '
+    NR == 1 { next }
+    NR >= end { exit }
+    /^[ \t]*$/ || /^#/ { next }
+    /^[A-Za-z0-9_-]+:([ \t]|$)/ { key = $0; sub(/:.*/, "", key); print key; seen = 1; next }
+    seen && (/^[ \t]/ || /^-([ \t]|$)/) { next }
+    { print "!"; exit }
+  ' "$1"
 }
 
 keeper_fm_warn() {
@@ -874,26 +878,44 @@ keeper_fm_warn() {
 # already carries win. The result depends only on the arguments and the body, so
 # a retry stages the same bytes that --recover compares against.
 keeper_stage_frontmatter() {
-  local body_file="$1" target="$2" tags="$3" date="$4"
-  local first_line="" keys_have="" closing="" lines="" out
+  local body_file="$1" tags="$2" date="$3" wrapped="$4"
+  local first_line="" keys_have="" closing="" closing_line="" lines="" out
+  local LC_ALL=C
 
   KEEPER_STAGED_FM=""
   out="$(mktemp "${TMPDIR:-/tmp}/keeper-fm-XXXXXX")" || return 1
   KEEPER_STAGED_FM="$out"
-  IFS= read -r first_line < "$body_file" || :
 
+  if [ "$wrapped" = 1 ]; then
+    keeper_fm_warn "tags and date were not added: the note body has frontmatter of its own below the type and links block; add them there"
+    cat "$body_file" > "$out"
+    return
+  fi
+
+  IFS= read -r first_line < "$body_file" || :
   case "$first_line" in
     ---)
-      closing="$(awk 'NR>1 && $0=="---" { print NR; exit }' "$body_file")"
+      closing="$(awk 'NR > 1 && /^(---|\.\.\.)[ \t\r]*$/ { print NR; exit }' "$body_file")"
       if [ -z "$closing" ]; then
-        keeper_fm_warn "tags and date were not added: $target has unclosed frontmatter"
+        keeper_fm_warn "tags and date were not added: the note body has unclosed frontmatter"
         cat "$body_file" > "$out"
         return
       fi
-      keys_have="$(keeper_fm_block_keys "$body_file")"
+      closing_line="$(sed -n "${closing}p" "$body_file")" || return 1
+      if [ "$closing_line" != "---" ]; then
+        keeper_fm_warn "tags and date were not added: the note body's frontmatter does not end with a bare --- line"
+        cat "$body_file" > "$out"
+        return
+      fi
+      keys_have="$(keeper_fm_block_keys "$body_file" "$closing")" || return 1
+      if printf '%s\n' "$keys_have" | grep -qxF '!'; then
+        keeper_fm_warn "tags and date were not added: the note body's frontmatter is not plain key: value lines; add them there"
+        cat "$body_file" > "$out"
+        return
+      fi
       ;;
-    ---*)
-      keeper_fm_warn "tags and date were not added: the first line of $target is not a bare --- line"
+    ---*|$'\xef\xbb\xbf'*)
+      keeper_fm_warn "tags and date were not added: the first line of the note body is not a bare --- line"
       cat "$body_file" > "$out"
       return
       ;;
@@ -901,14 +923,14 @@ keeper_stage_frontmatter() {
 
   if [ -n "$tags" ]; then
     if printf '%s\n' "$keys_have" | grep -qxF tags; then
-      keeper_fm_warn "tags ignored: $target already sets tags"
+      keeper_fm_warn "tags ignored: the note body already sets tags"
     else
       lines="tags: [$tags]"
     fi
   fi
   if [ -n "$date" ]; then
     if printf '%s\n' "$keys_have" | grep -qxF date; then
-      keeper_fm_warn "date ignored: $target already sets date"
+      keeper_fm_warn "date ignored: the note body already sets date"
     else
       lines="${lines:+$lines
 }date: $date"
@@ -926,7 +948,7 @@ keeper_stage_frontmatter() {
 
 cmd_insert() {
   local vault="" target="" body_file="" title="" sldate="" daily_path="Daily" recover=0 format="text"
-  local request_id="" idempotency_key="" tags="" date="" body_hash payload_hash staged_body="" staged_fm=""
+  local request_id="" idempotency_key="" tags="" date="" wrapped=0 body_hash payload_hash staged_body="" staged_fm=""
   keeper_select_format "$@"
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -938,6 +960,7 @@ cmd_insert() {
       --daily-path)         daily_path="${2:-}"; shift 2 ;;
       --tags)               tags="${2:-}";      shift 2 ;;
       --date)               date="${2:-}";      shift 2 ;;
+      --wrapped-frontmatter) wrapped=1;         shift ;;
       --request-id)         request_id="${2:-}"; shift 2 ;;
       --idempotency-key)    idempotency_key="${2:-}"; shift 2 ;;
       --recover)            recover=1;           shift ;;
@@ -995,7 +1018,7 @@ $daily_path/$sldate.md"
     fi
   fi
   if [ -n "$tags$date" ]; then
-    keeper_stage_frontmatter "$body_file" "$target" "$tags" "$date" \
+    keeper_stage_frontmatter "$body_file" "$tags" "$date" "$wrapped" \
       || { [ -z "$KEEPER_STAGED_FM" ] || rm -f "$KEEPER_STAGED_FM"; keeper_die "insert: could not stage frontmatter"; }
     staged_fm="$KEEPER_STAGED_FM"
     body_file="$staged_fm"

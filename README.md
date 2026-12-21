@@ -593,8 +593,10 @@ accepted as an alias for it), plus optional `type`,
 `date` (`YYYY-MM-DD`) and `tags` (up to 20 items, each at most 100 characters, with at least one ASCII letter or digit, and free of `,`, `[`, `]`, and control characters), plus optional `idempotency_key` and `request_id`.
 `date` and `tags` are written to the note's frontmatter. Tags are stored lowercase, with
 spaces and `_` turned into `-` and anything else outside `a-z0-9-` removed. A `date` or `tags`
-key already in the body's frontmatter wins, and the result's `warnings` says so. A save
-without either stores its body unchanged. This MCP adapter does not run
+key already in the body's frontmatter wins, and the result's `warnings` says so. When the
+body's frontmatter is not plain `key: value` lines closed by a bare `---`, or sits below the
+block that `type` and `links` add, the body is stored as sent and `warnings` says the
+values were not added. A save without `date` or `tags` stores its body as earlier releases did. This MCP adapter does not run
 librarian routing or deduplication. Streamable HTTP
 writes require `idempotency_key`; local stdio calls retain keyless compatibility.
 `obsidian_daily_append` accepts `content`, optional `section`, `date` or
