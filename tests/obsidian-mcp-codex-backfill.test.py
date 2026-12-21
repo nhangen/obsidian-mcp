@@ -919,6 +919,33 @@ for line in sys.stdin:
                 " https://s3.example/o?X-Amz-Signature=urlleak999",
                 ["urlleak777", "urlleak888", "urlleak999"],
             ),
+            (
+                '{"url":"postgres://db:5432/app","password":"p@mixleak1"}'
+                ' {"url":"http://localhost:3000","password":"p@ss mixleak2"}',
+                ["mixleak1", "mixleak2"],
+            ),
+            (
+                "http://localhost:8080/login?password=p@mixleak3"
+                " postgres://db:5432/app;password=p@mixleak4"
+                " https://h.example/?auth=Bearer mixleak5abcdefghijklmnop",
+                ["mixleak3", "mixleak4", "mixleak5"],
+            ),
+            (
+                'http://u:token=x@h.example?password="a mixleak6"'
+                ' https://h.example/a?key=https://u:pa"mixleak7@h.example',
+                ["mixleak6", "mixleak7"],
+            ),
+            (
+                r'{"dsn":"postgres:\/\/app:formleak1@db.example"}'
+                " https://h.example/cb#code=formleak2&sig=formleak3"
+                " https://h.example/?pw=formleak4&otp=formleak5",
+                ["formleak1", "formleak2", "formleak3", "formleak4", "formleak5"],
+            ),
+            (
+                "https://h.example/?x-credential=nameleak1&auth=nameleak2&pass=nameleak3"
+                "&passwd=nameleak4&jwt=nameleak5&code=nameleak6&signature=nameleak7",
+                [f"nameleak{number}" for number in range(1, 8)],
+            ),
         ]
         for index, (marker, secrets) in enumerate(cases):
             self.assertLess(len(marker), 200)
@@ -957,7 +984,7 @@ for line in sys.stdin:
 
     def test_ordinary_addresses_stay_in_excerpts(self):
         self.attach_user_profile()
-        text = "See https://example.com/a?page=2#top and http://localhost:3000 or me@example.com"
+        text = "Ask me@example.com or see http://localhost:3000 and https://example.com/a?page=2#top"
         self.assertIn(text, self.apply_and_read_note("codex-plain-address", text))
 
     def test_unexpected_error_keeps_the_batch_report(self):
