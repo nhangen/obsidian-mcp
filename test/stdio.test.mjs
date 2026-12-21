@@ -655,6 +655,12 @@ test("commit metadata requires the whole checkout to be inside an approved root"
 
   const wide = await connect([approved, parent]);
   assert.equal((await wide(approved)).payload.subject, "parent subject");
+
+  const alias = join(fixture, "alias");
+  await symlink(nested, alias);
+  const helper = join(repositoryRoot, "helpers", "commit-meta.sh");
+  const record = execFileSync("bash", [helper, "-C", nested, "--within", alias], { env, encoding: "utf8" });
+  assert.match(record, /nested subject/);
 });
 
 test("MCP_COMMIT_META_TIMEOUT_MS caps commit metadata independently of the keeper caps", { timeout: 30_000 }, async (t) => {
