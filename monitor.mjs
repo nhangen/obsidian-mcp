@@ -53,6 +53,10 @@ const CAPABILITY_FLAGS = {
 };
 // The SDK types these as maps whose every value is an object.
 const CAPABILITY_MAPS = ["experimental", "extensions"];
+// Nested fields the SDK types as objects when present, keyed by capability.
+const CAPABILITY_OBJECT_PATHS = {
+  tasks: [["list"], ["cancel"], ["requests"], ["requests", "tools"], ["requests", "tools", "call"]],
+};
 
 function validateCapabilities(capabilities) {
   for (const [field, flags] of Object.entries(CAPABILITY_FLAGS)) {
@@ -62,6 +66,13 @@ function validateCapabilities(capabilities) {
     for (const flag of flags) {
       if (value[flag] !== undefined && typeof value[flag] !== "boolean") {
         throw new Error(`health response capabilities.${field}.${flag} must be a boolean`);
+      }
+    }
+    for (const path of CAPABILITY_OBJECT_PATHS[field] ?? []) {
+      const parent = path.slice(0, -1).reduce((node, part) => node?.[part], value);
+      const nested = parent?.[path.at(-1)];
+      if (nested !== undefined && !isPlainObject(nested)) {
+        throw new Error(`health response capabilities.${field}.${path.join(".")} must be an object`);
       }
     }
     if (CAPABILITY_MAPS.includes(field)) {

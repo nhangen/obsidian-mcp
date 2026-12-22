@@ -528,6 +528,11 @@ test("monitor validates known capability fields and keeps extension capabilities
     ["extensions is not an object", { extensions: 1 }, "health response capabilities.extensions must be an object"],
     ["an experimental entry is not an object", { experimental: { vendor: 1 } }, "health response capabilities.experimental entries must be objects"],
     ["an extensions entry is not an object", { extensions: { "io.example/feature": [] } }, "health response capabilities.extensions entries must be objects"],
+    ["tasks.list is not an object", { tasks: { list: 1 } }, "health response capabilities.tasks.list must be an object"],
+    ["tasks.cancel is not an object", { tasks: { cancel: true } }, "health response capabilities.tasks.cancel must be an object"],
+    ["tasks.requests is not an object", { tasks: { requests: 1 } }, "health response capabilities.tasks.requests must be an object"],
+    ["tasks.requests.tools is not an object", { tasks: { requests: { tools: [] } } }, "health response capabilities.tasks.requests.tools must be an object"],
+    ["tasks.requests.tools.call is not an object", { tasks: { requests: { tools: { call: "yes" } } } }, "health response capabilities.tasks.requests.tools.call must be an object"],
   ];
   for (const [name, capabilities, message] of rejected) {
     await t.test(name, async (subtest) => {
@@ -547,7 +552,7 @@ test("monitor validates known capability fields and keeps extension capabilities
       logging: {},
       completions: {},
       experimental: { vendor: { anything: 1 } },
-      tasks: { list: {} },
+      tasks: { list: {}, cancel: {}, requests: { tools: { call: {} } }, vendorTask: 1 },
       extensions: { "io.example/feature": { enabled: true } },
       vendorExtension: "kept",
     };
