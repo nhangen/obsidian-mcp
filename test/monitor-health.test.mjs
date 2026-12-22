@@ -293,7 +293,7 @@ test("monitor health check rejects invalid serverInfo or mismatched expected ver
       name: "mismatched MCP_MONITOR_EXPECTED_VERSION",
       payload: validResponse(),
       expectedVersion: "9.9.9",
-      pattern: /server version 0\.2\.5 != 9\.9\.9/,
+      pattern: /health response serverInfo\.version does not match MCP_MONITOR_EXPECTED_VERSION \(expected 9\.9\.9\)$/,
     },
   ];
 
@@ -502,4 +502,96 @@ test("monitor requires an object-valued capabilities field", async (t) => {
       assert.equal(requests[1].headers["mcp-session-id"], sessionId);
     });
   }
+});
+
+test("monitor omits the server-supplied version from a version mismatch error", async (t) => {
+  const payload = validResponse();
+  payload.result.serverInfo.version = "0.2.5-untrusted\u001b[31m";
+  await startFixtureServer(t, payload);
+  process.env.MCP_MONITOR_EXPECTED_VERSION = "9.9.9";
+  const error = await checkHealth().then(() => assert.fail("expected rejection"), (rejection) => rejection);
+  assert.equal(error.message, "health response serverInfo.version does not match MCP_MONITOR_EXPECTED_VERSION (expected 9.9.9)");
+});
+
+test("monitor validates known capability fields and keeps extension capabilities", async (t) => {
+  const rejected = [
+    ["tools is not an object", { tools: true }, "health response capabilities.tools must be an object"],
+    ["tools.listChanged is not a boolean", { tools: { listChanged: "yes" } }, "health response capabilities.tools.listChanged must be a boolean"],
+    ["resources is an array", { resources: [] }, "health response capabilities.resources must be an object"],
+    ["resources.subscribe is not a boolean", { resources: { subscribe: 1 } }, "health response capabilities.resources.subscribe must be a boolean"],
+    ["resources.listChanged is not a boolean", { resources: { listChanged: null } }, "health response capabilities.resources.listChanged must be a boolean"],
+    ["prompts.listChanged is not a boolean", { prompts: { listChanged: "false" } }, "health response capabilities.prompts.listChanged must be a boolean"],
+    ["logging is not an object", { logging: "on" }, "health response capabilities.logging must be an object"],
+    ["completions is not an object", { completions: 1 }, "health response capabilities.completions must be an object"],
+    ["experimental is not an object", { experimental: [] }, "health response capabilities.experimental must be an object"],
+    ["tasks is not an object", { tasks: "on" }, "health response capabilities.tasks must be an object"],
+    ["extensions is not an object", { extensions: 1 }, "health response capabilities.extensions must be an object"],
+    ["an experimental entry is not an object", { experimental: { vendor: 1 } }, "health response capabilities.experimental entries must be objects"],
+    ["an extensions entry is not an object", { extensions: { "io.example/feature": [] } }, "health response capabilities.extensions entries must be objects"],
+    ["tasks.list is not an object", { tasks: { list: 1 } }, "health response capabilities.tasks.list must be an object"],
+    ["tasks.cancel is not an object", { tasks: { cancel: true } }, "health response capabilities.tasks.cancel must be an object"],
+    ["tasks.requests is not an object", { tasks: { requests: 1 } }, "health response capabilities.tasks.requests must be an object"],
+    ["tasks.requests.tools is not an object", { tasks: { requests: { tools: [] } } }, "health response capabilities.tasks.requests.tools must be an object"],
+    ["tasks.requests.tools.call is not an object", { tasks: { requests: { tools: { call: "yes" } } } }, "health response capabilities.tasks.requests.tools.call must be an object"],
+  ];
+  for (const [name, capabilities, message] of rejected) {
+    await t.test(name, async (subtest) => {
+      const payload = validResponse();
+      payload.result.capabilities = capabilities;
+      const { requests } = await startFixtureServer(subtest, payload);
+      await assert.rejects(() => checkHealth(), { message });
+      assert.deepEqual(requests.map(({ method }) => method), ["POST", "DELETE"]);
+    });
+  }
+  await t.test("valid known fields and an unknown extension", async (subtest) => {
+    const payload = validResponse();
+    payload.result.capabilities = {
+      tools: { listChanged: true },
+      resources: { subscribe: false, listChanged: false },
+      prompts: { listChanged: false },
+      logging: {},
+      completions: {},
+      experimental: { vendor: { anything: 1 } },
+      tasks: { list: {}, cancel: {}, requests: { tools: { call: {} } }, vendorTask: 1 },
+      extensions: { "io.example/feature": { enabled: true } },
+      vendorExtension: "kept",
+    };
+    await startFixtureServer(subtest, payload);
+    assert.deepEqual(await checkHealth(), { version: "0.2.5", protocol_version: "2025-11-25" });
+  });
+});
+
+test("monitor keeps the HTTP status when a non-success initialize body is interrupted", async (t) => {
+  const { requests } = await startFixtureServer(t, null, {
+    respond: async (_req, res) => {
+      res.writeHead(503, { "Content-Type": "application/json", "Content-Length": "100", "Mcp-Session-Id": "fixture-session-1", Connection: "close" });
+      res.write("{\"jsonrpc\"", () => setTimeout(() => res.destroy(), 20));
+    },
+  });
+  const error = await checkHealth().then(() => assert.fail("expected rejection"), (rejection) => rejection);
+  assert.equal(error.message, "health HTTP 503");
+  assert.ok(error.cause instanceof Error, "the read failure is kept as the cause");
+  assert.deepEqual(requests.map(({ method }) => method), ["POST", "DELETE"]);
+});
+
+test("monitor reports an interrupted successful initialize body as a read failure", async (t) => {
+  const { requests } = await startFixtureServer(t, null, {
+    respond: async (_req, res) => {
+      res.writeHead(200, { "Content-Type": "application/json", "Content-Length": "100", "Mcp-Session-Id": "fixture-session-1", Connection: "close" });
+      res.write("{\"jsonrpc\"", () => setTimeout(() => res.destroy(), 20));
+    },
+  });
+  const error = await checkHealth().then(() => assert.fail("expected rejection"), (rejection) => rejection);
+  assert.equal(error.message, "health response body could not be read");
+  assert.ok(error.cause instanceof Error, "the read failure is kept as the cause");
+  assert.deepEqual(requests.map(({ method }) => method), ["POST", "DELETE"]);
+});
+
+test("monitor keeps server-chosen capability keys out of error messages", async (t) => {
+  const payload = validResponse();
+  const key = `x-${"\u001b[31m".repeat(4)}${"k".repeat(2048)}`;
+  payload.result.capabilities = { experimental: { [key]: 1 } };
+  await startFixtureServer(t, payload);
+  const error = await checkHealth().then(() => assert.fail("expected rejection"), (rejection) => rejection);
+  assert.equal(error.message, "health response capabilities.experimental entries must be objects");
 });

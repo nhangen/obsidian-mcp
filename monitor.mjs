@@ -38,10 +38,55 @@ function isPlainObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+class ResponseTooLargeError extends Error {}
+
+// Server capability fields the MCP SDK defines. Keys it does not define pass unchecked.
+const CAPABILITY_FLAGS = {
+  tools: ["listChanged"],
+  resources: ["subscribe", "listChanged"],
+  prompts: ["listChanged"],
+  logging: [],
+  completions: [],
+  tasks: [],
+  experimental: [],
+  extensions: [],
+};
+// The SDK types these as maps whose every value is an object.
+const CAPABILITY_MAPS = ["experimental", "extensions"];
+// Nested fields the SDK types as objects when present, keyed by capability.
+const CAPABILITY_OBJECT_PATHS = {
+  tasks: [["list"], ["cancel"], ["requests"], ["requests", "tools"], ["requests", "tools", "call"]],
+};
+
+function validateCapabilities(capabilities) {
+  for (const [field, flags] of Object.entries(CAPABILITY_FLAGS)) {
+    const value = capabilities[field];
+    if (value === undefined) continue;
+    if (!isPlainObject(value)) throw new Error(`health response capabilities.${field} must be an object`);
+    for (const flag of flags) {
+      if (value[flag] !== undefined && typeof value[flag] !== "boolean") {
+        throw new Error(`health response capabilities.${field}.${flag} must be a boolean`);
+      }
+    }
+    for (const path of CAPABILITY_OBJECT_PATHS[field] ?? []) {
+      const parent = path.slice(0, -1).reduce((node, part) => node?.[part], value);
+      const nested = parent?.[path.at(-1)];
+      if (nested !== undefined && !isPlainObject(nested)) {
+        throw new Error(`health response capabilities.${field}.${path.join(".")} must be an object`);
+      }
+    }
+    if (CAPABILITY_MAPS.includes(field)) {
+      for (const entry of Object.values(value)) {
+        if (!isPlainObject(entry)) throw new Error(`health response capabilities.${field} entries must be objects`);
+      }
+    }
+  }
+}
+
 async function readBoundedBody(response, label, limit = MAX_RESPONSE_BYTES) {
   if (!response.body) {
     const body = await response.text();
-    if (Buffer.byteLength(body, "utf8") > limit) throw new Error(`${label} response too large`);
+    if (Buffer.byteLength(body, "utf8") > limit) throw new ResponseTooLargeError(`${label} response too large`);
     return body;
   }
   const reader = response.body.getReader();
@@ -56,7 +101,7 @@ async function readBoundedBody(response, label, limit = MAX_RESPONSE_BYTES) {
         // Stop consuming at the limit so an oversized or unbounded stream
         // cannot keep the server busy, then report the budget violation.
         await reader.cancel().catch(() => {});
-        throw new Error(`${label} response too large`);
+        throw new ResponseTooLargeError(`${label} response too large`);
       }
       chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
     }
@@ -142,7 +187,14 @@ async function checkHealth() {
   }
   let primaryError;
   try {
-    const body = await readBoundedBody(response, "health");
+    let body;
+    try {
+      body = await readBoundedBody(response, "health");
+    } catch (error) {
+      if (error instanceof ResponseTooLargeError) throw error;
+      if (response.ok) throw new Error("health response body could not be read", { cause: error });
+      throw new Error(`health HTTP ${response.status}`, { cause: error });
+    }
     if (!response.ok) throw new Error(`health HTTP ${response.status}`);
     let parsedBody;
     try {
@@ -172,13 +224,14 @@ async function checkHealth() {
     if (!isPlainObject(result.capabilities)) {
       throw new Error("health response had invalid capabilities");
     }
+    validateCapabilities(result.capabilities);
     const serverInfo = result.serverInfo;
     if (!isPlainObject(serverInfo) || serverInfo.name !== "claude-obsidian-mcp" || typeof serverInfo.version !== "string" || !serverInfo.version.trim()) {
       throw new Error("health response missing server identity");
     }
     const expectedVersion = process.env.MCP_MONITOR_EXPECTED_VERSION?.trim();
     if (expectedVersion && serverInfo.version !== expectedVersion) {
-      throw new Error(`server version ${serverInfo.version} != ${expectedVersion}`);
+      throw new Error(`health response serverInfo.version does not match MCP_MONITOR_EXPECTED_VERSION (expected ${expectedVersion})`);
     }
     return { version: serverInfo.version, protocol_version: result.protocolVersion };
   } catch (error) {
