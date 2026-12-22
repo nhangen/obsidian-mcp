@@ -180,7 +180,8 @@ async function checkHealth() {
     try {
       body = await readBoundedBody(response, "health");
     } catch (error) {
-      if (response.ok || error instanceof ResponseTooLargeError) throw error;
+      if (error instanceof ResponseTooLargeError) throw error;
+      if (response.ok) throw new Error("health response body could not be read", { cause: error });
       throw new Error(`health HTTP ${response.status}`, { cause: error });
     }
     if (!response.ok) throw new Error(`health HTTP ${response.status}`);

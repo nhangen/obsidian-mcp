@@ -571,12 +571,14 @@ test("monitor keeps the HTTP status when a non-success initialize body is interr
 });
 
 test("monitor reports an interrupted successful initialize body as a read failure", async (t) => {
-  await startFixtureServer(t, null, {
+  const { requests } = await startFixtureServer(t, null, {
     respond: async (_req, res) => {
       res.writeHead(200, { "Content-Type": "application/json", "Content-Length": "100", "Mcp-Session-Id": "fixture-session-1", Connection: "close" });
       res.write("{\"jsonrpc\"", () => setTimeout(() => res.destroy(), 20));
     },
   });
   const error = await checkHealth().then(() => assert.fail("expected rejection"), (rejection) => rejection);
-  assert.doesNotMatch(error.message, /health HTTP/);
+  assert.equal(error.message, "health response body could not be read");
+  assert.ok(error.cause instanceof Error, "the read failure is kept as the cause");
+  assert.deepEqual(requests.map(({ method }) => method), ["POST", "DELETE"]);
 });
