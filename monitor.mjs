@@ -65,8 +65,8 @@ function validateCapabilities(capabilities) {
       }
     }
     if (CAPABILITY_MAPS.includes(field)) {
-      for (const [key, entry] of Object.entries(value)) {
-        if (!isPlainObject(entry)) throw new Error(`health response capabilities.${field}.${key} must be an object`);
+      for (const entry of Object.values(value)) {
+        if (!isPlainObject(entry)) throw new Error(`health response capabilities.${field} entries must be objects`);
       }
     }
   }

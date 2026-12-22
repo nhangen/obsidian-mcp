@@ -526,8 +526,8 @@ test("monitor validates known capability fields and keeps extension capabilities
     ["experimental is not an object", { experimental: [] }, "health response capabilities.experimental must be an object"],
     ["tasks is not an object", { tasks: "on" }, "health response capabilities.tasks must be an object"],
     ["extensions is not an object", { extensions: 1 }, "health response capabilities.extensions must be an object"],
-    ["an experimental entry is not an object", { experimental: { vendor: 1 } }, "health response capabilities.experimental.vendor must be an object"],
-    ["an extensions entry is not an object", { extensions: { "io.example/feature": [] } }, "health response capabilities.extensions.io.example/feature must be an object"],
+    ["an experimental entry is not an object", { experimental: { vendor: 1 } }, "health response capabilities.experimental entries must be objects"],
+    ["an extensions entry is not an object", { extensions: { "io.example/feature": [] } }, "health response capabilities.extensions entries must be objects"],
   ];
   for (const [name, capabilities, message] of rejected) {
     await t.test(name, async (subtest) => {
@@ -580,4 +580,13 @@ test("monitor reports an interrupted successful initialize body as a read failur
   assert.equal(error.message, "health response body could not be read");
   assert.ok(error.cause instanceof Error, "the read failure is kept as the cause");
   assert.deepEqual(requests.map(({ method }) => method), ["POST", "DELETE"]);
+});
+
+test("monitor keeps server-chosen capability keys out of error messages", async (t) => {
+  const payload = validResponse();
+  const key = `x-${"\u001b[31m".repeat(4)}${"k".repeat(2048)}`;
+  payload.result.capabilities = { experimental: { [key]: 1 } };
+  await startFixtureServer(t, payload);
+  const error = await checkHealth().then(() => assert.fail("expected rejection"), (rejection) => rejection);
+  assert.equal(error.message, "health response capabilities.experimental entries must be objects");
 });
