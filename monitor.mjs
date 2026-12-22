@@ -220,7 +220,7 @@ async function checkHealth() {
     }
     const expectedVersion = process.env.MCP_MONITOR_EXPECTED_VERSION?.trim();
     if (expectedVersion && serverInfo.version !== expectedVersion) {
-      throw new Error("health response serverInfo.version does not match MCP_MONITOR_EXPECTED_VERSION");
+      throw new Error(`health response serverInfo.version does not match MCP_MONITOR_EXPECTED_VERSION (expected ${expectedVersion})`);
     }
     return { version: serverInfo.version, protocol_version: result.protocolVersion };
   } catch (error) {

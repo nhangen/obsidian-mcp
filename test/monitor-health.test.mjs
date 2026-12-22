@@ -293,7 +293,7 @@ test("monitor health check rejects invalid serverInfo or mismatched expected ver
       name: "mismatched MCP_MONITOR_EXPECTED_VERSION",
       payload: validResponse(),
       expectedVersion: "9.9.9",
-      pattern: /health response serverInfo\.version does not match MCP_MONITOR_EXPECTED_VERSION$/,
+      pattern: /health response serverInfo\.version does not match MCP_MONITOR_EXPECTED_VERSION \(expected 9\.9\.9\)$/,
     },
   ];
 
@@ -510,8 +510,7 @@ test("monitor omits the server-supplied version from a version mismatch error", 
   await startFixtureServer(t, payload);
   process.env.MCP_MONITOR_EXPECTED_VERSION = "9.9.9";
   const error = await checkHealth().then(() => assert.fail("expected rejection"), (rejection) => rejection);
-  assert.equal(error.message, "health response serverInfo.version does not match MCP_MONITOR_EXPECTED_VERSION");
-  assert.doesNotMatch(error.message, /untrusted|9\.9\.9/);
+  assert.equal(error.message, "health response serverInfo.version does not match MCP_MONITOR_EXPECTED_VERSION (expected 9.9.9)");
 });
 
 test("monitor validates known capability fields and keeps extension capabilities", async (t) => {
