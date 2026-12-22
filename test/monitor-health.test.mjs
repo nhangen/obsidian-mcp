@@ -293,7 +293,7 @@ test("monitor health check rejects invalid serverInfo or mismatched expected ver
       name: "mismatched MCP_MONITOR_EXPECTED_VERSION",
       payload: validResponse(),
       expectedVersion: "9.9.9",
-      pattern: /server version 0\.2\.5 != 9\.9\.9/,
+      pattern: /serverInfo\.version does not match MCP_MONITOR_EXPECTED_VERSION$/,
     },
   ];
 
@@ -502,4 +502,75 @@ test("monitor requires an object-valued capabilities field", async (t) => {
       assert.equal(requests[1].headers["mcp-session-id"], sessionId);
     });
   }
+});
+
+test("monitor omits the server-supplied version from a version mismatch error", async (t) => {
+  const payload = validResponse();
+  payload.result.serverInfo.version = "0.2.5-untrusted\u001b[31m";
+  await startFixtureServer(t, payload);
+  process.env.MCP_MONITOR_EXPECTED_VERSION = "9.9.9";
+  const error = await checkHealth().then(() => assert.fail("expected rejection"), (rejection) => rejection);
+  assert.equal(error.message, "serverInfo.version does not match MCP_MONITOR_EXPECTED_VERSION");
+  assert.doesNotMatch(error.message, /untrusted|9\.9\.9/);
+});
+
+test("monitor validates known capability fields and keeps extension capabilities", async (t) => {
+  const rejected = [
+    ["tools is not an object", { tools: true }, "capabilities.tools must be an object"],
+    ["tools.listChanged is not a boolean", { tools: { listChanged: "yes" } }, "capabilities.tools.listChanged must be a boolean"],
+    ["resources is an array", { resources: [] }, "capabilities.resources must be an object"],
+    ["resources.subscribe is not a boolean", { resources: { subscribe: 1 } }, "capabilities.resources.subscribe must be a boolean"],
+    ["resources.listChanged is not a boolean", { resources: { listChanged: null } }, "capabilities.resources.listChanged must be a boolean"],
+    ["prompts.listChanged is not a boolean", { prompts: { listChanged: "false" } }, "capabilities.prompts.listChanged must be a boolean"],
+    ["logging is not an object", { logging: "on" }, "capabilities.logging must be an object"],
+    ["completions is not an object", { completions: 1 }, "capabilities.completions must be an object"],
+    ["experimental is not an object", { experimental: [] }, "capabilities.experimental must be an object"],
+  ];
+  for (const [name, capabilities, message] of rejected) {
+    await t.test(name, async (subtest) => {
+      const payload = validResponse();
+      payload.result.capabilities = capabilities;
+      const { requests } = await startFixtureServer(subtest, payload);
+      await assert.rejects(() => checkHealth(), { message });
+      assert.deepEqual(requests.map(({ method }) => method), ["POST", "DELETE"]);
+    });
+  }
+  await t.test("valid known fields and an unknown extension", async (subtest) => {
+    const payload = validResponse();
+    payload.result.capabilities = {
+      tools: { listChanged: true },
+      resources: { subscribe: false, listChanged: false },
+      prompts: { listChanged: false },
+      logging: {},
+      completions: {},
+      experimental: { vendor: { anything: 1 } },
+      vendorExtension: "kept",
+    };
+    await startFixtureServer(subtest, payload);
+    assert.deepEqual(await checkHealth(), { version: "0.2.5", protocol_version: "2025-11-25" });
+  });
+});
+
+test("monitor keeps the HTTP status when a non-success initialize body is interrupted", async (t) => {
+  const { requests } = await startFixtureServer(t, null, {
+    respond: async (_req, res) => {
+      res.writeHead(503, { "Content-Type": "application/json", "Content-Length": "100", "Mcp-Session-Id": "fixture-session-1", Connection: "close" });
+      res.write("{\"jsonrpc\"", () => setTimeout(() => res.destroy(), 20));
+    },
+  });
+  const error = await checkHealth().then(() => assert.fail("expected rejection"), (rejection) => rejection);
+  assert.equal(error.message, "health HTTP 503");
+  assert.ok(error.cause instanceof Error, "the read failure is kept as the cause");
+  assert.deepEqual(requests.map(({ method }) => method), ["POST", "DELETE"]);
+});
+
+test("monitor reports an interrupted successful initialize body as a read failure", async (t) => {
+  await startFixtureServer(t, null, {
+    respond: async (_req, res) => {
+      res.writeHead(200, { "Content-Type": "application/json", "Content-Length": "100", "Mcp-Session-Id": "fixture-session-1", Connection: "close" });
+      res.write("{\"jsonrpc\"", () => setTimeout(() => res.destroy(), 20));
+    },
+  });
+  const error = await checkHealth().then(() => assert.fail("expected rejection"), (rejection) => rejection);
+  assert.doesNotMatch(error.message, /health HTTP/);
 });
