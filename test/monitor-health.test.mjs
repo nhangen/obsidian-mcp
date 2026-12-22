@@ -525,6 +525,10 @@ test("monitor validates known capability fields and keeps extension capabilities
     ["logging is not an object", { logging: "on" }, "capabilities.logging must be an object"],
     ["completions is not an object", { completions: 1 }, "capabilities.completions must be an object"],
     ["experimental is not an object", { experimental: [] }, "capabilities.experimental must be an object"],
+    ["tasks is not an object", { tasks: "on" }, "capabilities.tasks must be an object"],
+    ["extensions is not an object", { extensions: 1 }, "capabilities.extensions must be an object"],
+    ["an experimental entry is not an object", { experimental: { vendor: 1 } }, "capabilities.experimental.vendor must be an object"],
+    ["an extensions entry is not an object", { extensions: { "io.example/feature": [] } }, "capabilities.extensions.io.example/feature must be an object"],
   ];
   for (const [name, capabilities, message] of rejected) {
     await t.test(name, async (subtest) => {
@@ -544,6 +548,8 @@ test("monitor validates known capability fields and keeps extension capabilities
       logging: {},
       completions: {},
       experimental: { vendor: { anything: 1 } },
+      tasks: { list: {} },
+      extensions: { "io.example/feature": { enabled: true } },
       vendorExtension: "kept",
     };
     await startFixtureServer(subtest, payload);

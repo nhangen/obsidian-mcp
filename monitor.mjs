@@ -40,15 +40,19 @@ function isPlainObject(value) {
 
 class ResponseTooLargeError extends Error {}
 
-// Known MCP server capability fields. Unknown keys are extensions and pass unchecked.
+// Server capability fields the MCP SDK defines. Keys it does not define pass unchecked.
 const CAPABILITY_FLAGS = {
   tools: ["listChanged"],
   resources: ["subscribe", "listChanged"],
   prompts: ["listChanged"],
   logging: [],
   completions: [],
+  tasks: [],
   experimental: [],
+  extensions: [],
 };
+// The SDK types these as maps whose every value is an object.
+const CAPABILITY_MAPS = ["experimental", "extensions"];
 
 function validateCapabilities(capabilities) {
   for (const [field, flags] of Object.entries(CAPABILITY_FLAGS)) {
@@ -58,6 +62,11 @@ function validateCapabilities(capabilities) {
     for (const flag of flags) {
       if (value[flag] !== undefined && typeof value[flag] !== "boolean") {
         throw new Error(`capabilities.${field}.${flag} must be a boolean`);
+      }
+    }
+    if (CAPABILITY_MAPS.includes(field)) {
+      for (const [key, entry] of Object.entries(value)) {
+        if (!isPlainObject(entry)) throw new Error(`capabilities.${field}.${key} must be an object`);
       }
     }
   }
