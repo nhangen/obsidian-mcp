@@ -293,7 +293,7 @@ test("monitor health check rejects invalid serverInfo or mismatched expected ver
       name: "mismatched MCP_MONITOR_EXPECTED_VERSION",
       payload: validResponse(),
       expectedVersion: "9.9.9",
-      pattern: /serverInfo\.version does not match MCP_MONITOR_EXPECTED_VERSION$/,
+      pattern: /health response serverInfo\.version does not match MCP_MONITOR_EXPECTED_VERSION$/,
     },
   ];
 
@@ -510,25 +510,25 @@ test("monitor omits the server-supplied version from a version mismatch error", 
   await startFixtureServer(t, payload);
   process.env.MCP_MONITOR_EXPECTED_VERSION = "9.9.9";
   const error = await checkHealth().then(() => assert.fail("expected rejection"), (rejection) => rejection);
-  assert.equal(error.message, "serverInfo.version does not match MCP_MONITOR_EXPECTED_VERSION");
+  assert.equal(error.message, "health response serverInfo.version does not match MCP_MONITOR_EXPECTED_VERSION");
   assert.doesNotMatch(error.message, /untrusted|9\.9\.9/);
 });
 
 test("monitor validates known capability fields and keeps extension capabilities", async (t) => {
   const rejected = [
-    ["tools is not an object", { tools: true }, "capabilities.tools must be an object"],
-    ["tools.listChanged is not a boolean", { tools: { listChanged: "yes" } }, "capabilities.tools.listChanged must be a boolean"],
-    ["resources is an array", { resources: [] }, "capabilities.resources must be an object"],
-    ["resources.subscribe is not a boolean", { resources: { subscribe: 1 } }, "capabilities.resources.subscribe must be a boolean"],
-    ["resources.listChanged is not a boolean", { resources: { listChanged: null } }, "capabilities.resources.listChanged must be a boolean"],
-    ["prompts.listChanged is not a boolean", { prompts: { listChanged: "false" } }, "capabilities.prompts.listChanged must be a boolean"],
-    ["logging is not an object", { logging: "on" }, "capabilities.logging must be an object"],
-    ["completions is not an object", { completions: 1 }, "capabilities.completions must be an object"],
-    ["experimental is not an object", { experimental: [] }, "capabilities.experimental must be an object"],
-    ["tasks is not an object", { tasks: "on" }, "capabilities.tasks must be an object"],
-    ["extensions is not an object", { extensions: 1 }, "capabilities.extensions must be an object"],
-    ["an experimental entry is not an object", { experimental: { vendor: 1 } }, "capabilities.experimental.vendor must be an object"],
-    ["an extensions entry is not an object", { extensions: { "io.example/feature": [] } }, "capabilities.extensions.io.example/feature must be an object"],
+    ["tools is not an object", { tools: true }, "health response capabilities.tools must be an object"],
+    ["tools.listChanged is not a boolean", { tools: { listChanged: "yes" } }, "health response capabilities.tools.listChanged must be a boolean"],
+    ["resources is an array", { resources: [] }, "health response capabilities.resources must be an object"],
+    ["resources.subscribe is not a boolean", { resources: { subscribe: 1 } }, "health response capabilities.resources.subscribe must be a boolean"],
+    ["resources.listChanged is not a boolean", { resources: { listChanged: null } }, "health response capabilities.resources.listChanged must be a boolean"],
+    ["prompts.listChanged is not a boolean", { prompts: { listChanged: "false" } }, "health response capabilities.prompts.listChanged must be a boolean"],
+    ["logging is not an object", { logging: "on" }, "health response capabilities.logging must be an object"],
+    ["completions is not an object", { completions: 1 }, "health response capabilities.completions must be an object"],
+    ["experimental is not an object", { experimental: [] }, "health response capabilities.experimental must be an object"],
+    ["tasks is not an object", { tasks: "on" }, "health response capabilities.tasks must be an object"],
+    ["extensions is not an object", { extensions: 1 }, "health response capabilities.extensions must be an object"],
+    ["an experimental entry is not an object", { experimental: { vendor: 1 } }, "health response capabilities.experimental.vendor must be an object"],
+    ["an extensions entry is not an object", { extensions: { "io.example/feature": [] } }, "health response capabilities.extensions.io.example/feature must be an object"],
   ];
   for (const [name, capabilities, message] of rejected) {
     await t.test(name, async (subtest) => {

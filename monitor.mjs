@@ -58,15 +58,15 @@ function validateCapabilities(capabilities) {
   for (const [field, flags] of Object.entries(CAPABILITY_FLAGS)) {
     const value = capabilities[field];
     if (value === undefined) continue;
-    if (!isPlainObject(value)) throw new Error(`capabilities.${field} must be an object`);
+    if (!isPlainObject(value)) throw new Error(`health response capabilities.${field} must be an object`);
     for (const flag of flags) {
       if (value[flag] !== undefined && typeof value[flag] !== "boolean") {
-        throw new Error(`capabilities.${field}.${flag} must be a boolean`);
+        throw new Error(`health response capabilities.${field}.${flag} must be a boolean`);
       }
     }
     if (CAPABILITY_MAPS.includes(field)) {
       for (const [key, entry] of Object.entries(value)) {
-        if (!isPlainObject(entry)) throw new Error(`capabilities.${field}.${key} must be an object`);
+        if (!isPlainObject(entry)) throw new Error(`health response capabilities.${field}.${key} must be an object`);
       }
     }
   }
@@ -220,7 +220,7 @@ async function checkHealth() {
     }
     const expectedVersion = process.env.MCP_MONITOR_EXPECTED_VERSION?.trim();
     if (expectedVersion && serverInfo.version !== expectedVersion) {
-      throw new Error("serverInfo.version does not match MCP_MONITOR_EXPECTED_VERSION");
+      throw new Error("health response serverInfo.version does not match MCP_MONITOR_EXPECTED_VERSION");
     }
     return { version: serverInfo.version, protocol_version: result.protocolVersion };
   } catch (error) {
