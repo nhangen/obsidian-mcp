@@ -13,13 +13,15 @@ const released = JSON.stringify({ contractVersion: "0.1.9" });
 const cases = [
   ["the released contract", { version: "0.1.9", sha: sha256(released) }, 0, /^$/],
   ["a newer contract awaiting release", { version: "0.1.10" }, 0, /::notice::Contract 0\.1\.10 is newer/],
+  ["the released contract in strict mode", { version: "0.1.9", sha: sha256(released), strict: true }, 0, /^$/],
+  ["a newer contract in strict mode", { version: "0.1.10", strict: true }, 1, /catalog contract 0\.1\.10 does not match released contract 0\.1\.9/],
   ["changed bytes under the released version", { version: "0.1.9" }, 1, /without a higher contractVersion/],
   ["an older version", { version: "0.1.8" }, 1, /without a higher contractVersion/],
   ["a malformed version", { version: "next" }, 1, /not X\.Y\.Z/],
   ["metadata for another contract", { version: "0.1.10", metadataSha: "0".repeat(64) }, 1, /does not match its release metadata/],
 ];
 
-for (const [label, { version, sha = "f".repeat(64), metadataSha = sha256(released) }, status, output] of cases) {
+for (const [label, { version, sha = "f".repeat(64), metadataSha = sha256(released), strict = false }, status, output] of cases) {
   test(`released contract check: ${label}`, async (t) => {
     const root = await mkdtemp(join(tmpdir(), "released-contract-"));
     t.after(() => rm(root, { recursive: true, force: true }));
@@ -27,7 +29,8 @@ for (const [label, { version, sha = "f".repeat(64), metadataSha = sha256(release
     await writeFile(paths[0], JSON.stringify({ contract: { contractVersion: version, sha256: sha } }));
     await writeFile(paths[1], JSON.stringify({ contract_sha256: metadataSha }));
     await writeFile(paths[2], released);
-    const result = spawnSync("bash", [script, ...paths], { encoding: "utf8" });
+    const args = strict ? ["--require-exact", ...paths] : paths;
+    const result = spawnSync("bash", [script, ...args], { encoding: "utf8" });
     assert.equal(result.status, status, result.stderr);
     assert.match(result.stdout + result.stderr, output);
   });

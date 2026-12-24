@@ -10,8 +10,32 @@ trap 'rm -rf "$tmp"' EXIT
 
 fail() { echo "FAIL: $1" >&2; exit 1; }
 
-mkdir -p "$tmp/repo/scripts" "$tmp/home" "$tmp/work"
-cp "$ROOT/scripts/release-client.sh" "$tmp/repo/scripts/"
+mkdir -p "$tmp/repo/scripts" "$tmp/repo/packages/client" "$tmp/home" "$tmp/work" "$tmp/bin" "$tmp/package"
+cp "$ROOT/scripts/"{release-client,check-released-contract}.sh "$tmp/repo/scripts/"
+catalog="$tmp/repo/packages/client/catalog.json"
+printf '%s\n' '{"contractVersion":"0.1.9"}' > "$tmp/package/contract.json"
+contract_sha=$(shasum -a 256 < "$tmp/package/contract.json" | cut -d ' ' -f1)
+tar -czf "$tmp/server.tgz" -C "$tmp" package
+jq -n --arg sha "$contract_sha" '{contract_sha256: $sha}' > "$tmp/server.json"
+asset_sha=$(shasum -a 256 < "$tmp/server.tgz" | cut -d ' ' -f1)
+metadata_sha=$(shasum -a 256 < "$tmp/server.json" | cut -d ' ' -f1)
+jq -n --arg contract "$contract_sha" --arg asset "$asset_sha" --arg metadata "$metadata_sha" '{
+  contract: {contractVersion: "0.1.9", sha256: $contract},
+  release: {
+    asset: {url: "https://example.invalid/server.tgz", sha256: $asset},
+    metadata: {url: "https://example.invalid/server.json", sha256: $metadata}
+  }
+}' > "$catalog"
+cat > "$tmp/bin/curl" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+case "${!#}" in
+  https://example.invalid/server.tgz) cat "$RELEASE_FIXTURES/server.tgz" ;;
+  https://example.invalid/server.json) cat "$RELEASE_FIXTURES/server.json" ;;
+  *) exit 1 ;;
+esac
+SH
+chmod +x "$tmp/bin/curl"
 cat > "$tmp/repo/scripts/pack-obsidian-mcp-client.py" <<'PY'
 import json, os, sys
 from pathlib import Path
@@ -38,7 +62,10 @@ if os.environ.get("FAKE_NO_SHA") != "1":
     print("unrelated digest " + "c" * 64)
 PY
 
-run() { env HOME="$tmp/home" TMPDIR="$tmp/work" "$@" bash "$tmp/repo/scripts/release-client.sh"; }
+run() {
+  env HOME="$tmp/home" TMPDIR="$tmp/work" PATH="$tmp/bin:$PATH" RELEASE_FIXTURES="$tmp" \
+    "$@" bash "$tmp/repo/scripts/release-client.sh"
+}
 no_leftovers() { [ -z "$(ls -A "$tmp/work")" ] || fail "$1 left a temp directory"; }
 
 run FAKE_UNUSED=1 > "$tmp/out" 2>&1 || fail "matching install should succeed: $(cat "$tmp/out")"
@@ -61,5 +88,22 @@ no_leftovers "missing pin"
 if run FAKE_NO_SHA=1 > "$tmp/out" 2>&1; then fail "missing sha line should fail"; fi
 grep -q 'could not extract release sha256' "$tmp/out" || fail "sha reason missing: $(cat "$tmp/out")"
 no_leftovers "missing sha"
+
+jq '.release.asset.sha256 = null' "$catalog" > "$tmp/new-catalog.json"
+mv "$tmp/new-catalog.json" "$catalog"
+if run > "$tmp/out" 2>&1; then fail "invalid asset digest should fail release"; fi
+grep -q 'pinned server asset digest does not match the catalog' "$tmp/out" ||
+  fail "asset digest reason missing: $(cat "$tmp/out")"
+no_leftovers "invalid asset digest"
+
+jq --arg asset "$asset_sha" '
+  .release.asset.sha256 = $asset | .contract = {contractVersion: "0.1.10", sha256: ("f" * 64)}
+' "$catalog" > "$tmp/new-catalog.json"
+mv "$tmp/new-catalog.json" "$catalog"
+if run > "$tmp/out" 2>&1; then fail "newer catalog contract should fail release"; fi
+grep -q 'catalog contract 0.1.10 does not match released contract 0.1.9' "$tmp/out" ||
+  fail "contract mismatch reason missing: $(cat "$tmp/out")"
+if grep -q 'Packing client bundle' "$tmp/out"; then fail "contract mismatch reached the packer"; fi
+no_leftovers "contract mismatch"
 
 echo "PASS"

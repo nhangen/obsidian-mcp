@@ -10,6 +10,29 @@ trap 'rm -rf "${WORK_DIR}"' EXIT
 # The packer refuses a pre-created directory with mktemp's mode, so let it create this one.
 OUTPUT_DIR="${WORK_DIR}/bundle"
 
+echo "==> Verifying pinned server contract"
+CATALOG="${REPO_ROOT}/packages/client/catalog.json"
+ASSET_URL=$(jq -er '.release.asset.url' "${CATALOG}")
+METADATA_URL=$(jq -er '.release.metadata.url' "${CATALOG}")
+curl --fail --silent --show-error --location -- "${ASSET_URL}" > "${WORK_DIR}/server.tgz"
+curl --fail --silent --show-error --location -- "${METADATA_URL}" > "${WORK_DIR}/server.json"
+python3 - "${CATALOG}" "${WORK_DIR}" <<'PY'
+import hashlib
+import json
+from pathlib import Path
+import sys
+
+catalog, work_dir = map(Path, sys.argv[1:])
+release = json.loads(catalog.read_text())["release"]
+for field, filename in (("asset", "server.tgz"), ("metadata", "server.json")):
+    digest = hashlib.sha256((work_dir / filename).read_bytes()).hexdigest()
+    if digest != release[field]["sha256"]:
+        sys.exit(f"ERROR: pinned server {field} digest does not match the catalog")
+PY
+tar -xOzf "${WORK_DIR}/server.tgz" package/contract.json > "${WORK_DIR}/contract.json"
+bash "${REPO_ROOT}/scripts/check-released-contract.sh" --require-exact \
+  "${CATALOG}" "${WORK_DIR}/server.json" "${WORK_DIR}/contract.json"
+
 echo "==> Packing client bundle to ${OUTPUT_DIR}"
 PACK_OUTPUT=$(python3 "${REPO_ROOT}/scripts/pack-obsidian-mcp-client.py" --output "${OUTPUT_DIR}")
 echo "${PACK_OUTPUT}"
