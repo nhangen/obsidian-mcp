@@ -16,11 +16,6 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-TEST_ROOT = Path(os.environ["OBSIDIAN_MCP_CAPTURE_TEST_ROOT"])
-DEFAULT_BUNDLE = TEST_ROOT / "default-client"
-PINNED_RELEASE = json.loads((DEFAULT_BUNDLE / "manifest.json").read_text())["pinnedServer"]["release"]
-assert PINNED_RELEASE.startswith("mcp-v"), PINNED_RELEASE
-PINNED_VERSION = PINNED_RELEASE.removeprefix("mcp-v")
 IDENTITY = {
     "GIT_AUTHOR_NAME": "Test Author",
     "GIT_AUTHOR_EMAIL": "author@example.invalid",
@@ -143,6 +138,15 @@ for line in sys.stdin:
 
 
 class CaptureCommitTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        test_root = Path(os.environ["OBSIDIAN_MCP_CAPTURE_TEST_ROOT"])
+        cls.default_bundle = test_root / "default-client"
+        manifest = json.loads((cls.default_bundle / "manifest.json").read_text())
+        pinned_release = manifest["pinnedServer"]["release"]
+        assert pinned_release.startswith("mcp-v"), pinned_release
+        cls.pinned_version = pinned_release.removeprefix("mcp-v")
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
@@ -211,7 +215,7 @@ class CaptureCommitTest(unittest.TestCase):
     def bundle(self):
         self.bundle_counter += 1
         destination = self.root / f"bundle-{self.bundle_counter}"
-        shutil.copytree(DEFAULT_BUNDLE, destination)
+        shutil.copytree(self.default_bundle, destination)
         bridge = destination / "bin/obsidian-mcp-write"
         bridge.write_text(FAKE_BRIDGE)
         bridge.chmod(0o755)
@@ -259,7 +263,7 @@ class CaptureCommitTest(unittest.TestCase):
             FAKE_BRIDGE_PID=str(self.bridge_pid),
             FAKE_SECRET=secret,
         )
-        env["FAKE_VERSION"] = version if version is not None else PINNED_VERSION
+        env["FAKE_VERSION"] = version if version is not None else self.pinned_version
         if bridge_timeout is not None:
             env["OBSIDIAN_MCP_CAPTURE_BRIDGE_TIMEOUT_SECONDS"] = bridge_timeout
         input_text = (
@@ -366,7 +370,7 @@ class CaptureCommitTest(unittest.TestCase):
                 OBSIDIAN_MCP_WRITE_TOKEN_ENV="PAIRING_TOKEN",
                 PAIRING_TOKEN=(signed + b"." + signature).decode(),
             )
-            result = subprocess.run([str(DEFAULT_BUNDLE / "bin/obsidian-mcp-capture-commit")],
+            result = subprocess.run([str(self.default_bundle / "bin/obsidian-mcp-capture-commit")],
                                     input=json.dumps(self.event()), env=env, capture_output=True,
                                     text=True, timeout=30)
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -386,7 +390,7 @@ class CaptureCommitTest(unittest.TestCase):
         self.assertEqual(json.loads(result.stdout)["status"], "skipped")
 
     def test_bundle_keeps_legacy_hash_interoperability_unproven(self):
-        manifest = json.loads((DEFAULT_BUNDLE / "manifest.json").read_text())
+        manifest = json.loads((self.default_bundle / "manifest.json").read_text())
         capture = manifest["commitCapture"]
         self.assertIs(capture["defaultActivated"], False)
         self.assertEqual(capture["legacyHashInteroperability"], "unproven")
@@ -560,7 +564,7 @@ class CaptureCommitTest(unittest.TestCase):
         self.assertEqual(len(self.call_records()), 1)
 
     def test_server_version_never_decides_acceptance(self):
-        for version in ("0.0.1", "0.1.15", PINNED_VERSION, "99.0.0", "9.9.9-rc.1", "dev", ""):
+        for version in ("0.0.1", "0.1.15", self.pinned_version, "99.0.0", "9.9.9-rc.1", "dev", ""):
             with self.subTest(version=version):
                 self.calls.unlink(missing_ok=True)
                 result = self.run_capture(self.event(), version=version)

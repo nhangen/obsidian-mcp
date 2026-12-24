@@ -1,0 +1,39 @@
+import argparse
+import ast
+from pathlib import Path
+import runpy
+import sys
+import unittest
+
+
+def misplaced_methods(path):
+    tree = ast.parse(path.read_bytes(), filename=str(path))
+    namespace = runpy.run_path(str(path))
+    test_case_members = set()
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef):
+            cls = namespace.get(node.name)
+            if isinstance(cls, type) and issubclass(cls, unittest.TestCase):
+                test_case_members.update(node.body)
+
+    for node in ast.walk(tree):
+        if (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and node.name.startswith("test_") and node not in test_case_members):
+            yield node
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Check unittest method placement")
+    parser.add_argument("suites", type=Path, nargs="+")
+    args = parser.parse_args()
+    failed = False
+    for path in args.suites:
+        for method in misplaced_methods(path):
+            print(f"{path}:{method.lineno}: {method.name} must be a method of a TestCase",
+                  file=sys.stderr)
+            failed = True
+    return int(failed)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
