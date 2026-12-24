@@ -31,6 +31,15 @@ class CheckUnittestMethodsTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("misplaced.test.py:4: test_misplaced", result.stderr)
 
+    def test_reports_early_exit_and_checks_later_suites(self):
+        result = self.check_suites(
+            exiting="raise SystemExit(0)\n",
+            misplaced="def test_misplaced(): pass\n",
+        )
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("exiting.test.py: suite exited during inspection", result.stderr)
+        self.assertIn("misplaced.test.py:1: test_misplaced", result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

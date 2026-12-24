@@ -28,9 +28,13 @@ def main():
     args = parser.parse_args()
     failed = False
     for path in args.suites:
-        for method in misplaced_methods(path):
-            print(f"{path}:{method.lineno}: {method.name} must be a method of a TestCase",
-                  file=sys.stderr)
+        try:
+            for method in misplaced_methods(path):
+                print(f"{path}:{method.lineno}: {method.name} must be a method of a TestCase",
+                      file=sys.stderr)
+                failed = True
+        except SystemExit:
+            print(f"{path}: suite exited during inspection", file=sys.stderr)
             failed = True
     return int(failed)
 
