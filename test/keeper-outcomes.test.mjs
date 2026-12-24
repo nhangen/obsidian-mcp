@@ -105,7 +105,7 @@ test("a stop after the note is written carries the keeper's stderr warnings", ()
   const stderr = [
     "keeper: warning: tags ignored: the note body already sets tags",
     "keeper-progress tok: note-written pending=index",
-    "keeper: warning — write lock released for Inbox/Note.md",
+    "keeper: injected fault at after_note",
     "not a warning",
   ].join("\n");
   const downgraded = noteWrittenStopOutcome(keyless, "KEEPER_PROTOCOL_ERROR", ["INDEX"], "MCP_KEEPER_SAVE_TIMEOUT_MS", stderr);
@@ -188,6 +188,11 @@ test("a keyless save that crashes after the note is written returns the keeper's
     "date ignored: the note body already sets date",
     "partial write has no idempotency key; verify affected_paths before manual recovery",
   ]);
+});
+
+test("a keyless save that crashes after a failed lock release returns the manual cleanup warning", { timeout: 30_000 }, async (t) => {
+  const outcome = await crashedKeylessSave(t, { KEEPER_TEST_LOCK_RELEASE_FAIL: "1" });
+  assert.ok(outcome.warnings.includes("local write lock release failed; manual cleanup may be required"), JSON.stringify(outcome.warnings));
 });
 
 test("retrying a refused keyed insert preserves the note, index and daily links", async (t) => {
