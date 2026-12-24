@@ -265,7 +265,8 @@ async function checkHealth() {
       } catch (cleanupError) {
         if (!primaryError) throw cleanupError;
         const primaryMessage = primaryError instanceof Error ? primaryError.message : "health check failed";
-        throw new AggregateError([primaryError, cleanupError], `${primaryMessage}. ${cleanupError.message}`);
+        const cause = primaryError.cause ?? cleanupError.cause;
+        throw new AggregateError([primaryError, cleanupError], `${primaryMessage}. ${cleanupError.message}`, { cause });
       }
     }
   }
@@ -364,6 +365,27 @@ async function writeState(state) {
   await rename(temporary, target);
 }
 
+function safeCauseMessage(failure) {
+  const message = failure instanceof Error ? failure.cause?.message : undefined;
+  if (typeof message !== "string") return undefined;
+  // Fetch errors can quote credentials and header values in their messages.
+  if (message.startsWith("Request cannot be constructed from a URL that includes credentials:")) {
+    return "request URL includes credentials";
+  }
+  if (message.startsWith("Headers.append:") || message.startsWith("Cannot convert argument to a ByteString")) {
+    return "request header is invalid";
+  }
+  switch (message) {
+    case "fetch failed":
+    case "terminated":
+    case "The operation was aborted due to timeout":
+    case "This operation was aborted":
+      return message;
+    default:
+      return "underlying error details withheld";
+  }
+}
+
 async function collectState({ healthCheck = checkHealth, usageReader = readUsage } = {}) {
   let health;
   let usage;
@@ -378,11 +400,13 @@ async function collectState({ healthCheck = checkHealth, usageReader = readUsage
   } catch (error) {
     failure ??= error;
   }
+  const causeMessage = safeCauseMessage(failure);
   return {
     status: failure ? "failed" : "ok",
     ...(health ?? {}),
     ...(usage ?? {}),
     ...(failure ? { error: failure instanceof Error ? failure.message : "monitor failed" } : {}),
+    ...(typeof causeMessage === "string" ? { cause: causeMessage } : {}),
   };
 }
 

@@ -1,9 +1,17 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { once } from "node:events";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 
-import { checkHealth, collectState } from "../monitor.mjs";
+import { checkHealth, collectState, writeState } from "../monitor.mjs";
+
+const execFileAsync = promisify(execFile);
 
 const MONITOR_ENV_KEYS = [
   "MCP_MONITOR_URL",
@@ -168,9 +176,77 @@ test("monitor health check rejects incomplete initialize response and cleans up 
   });
   assert.equal(state.status, "failed");
   assert.match(state.error, /invalid JSON-RPC envelope/);
+  assert.equal(Object.hasOwn(state, "cause"), false);
   assert.equal(state.protocol_version, undefined);
   assert.equal(requests.length, 4);
   assert.equal(requests[3].method, "DELETE");
+});
+
+async function readSavedState(t, state) {
+  const directory = await mkdtemp(join(tmpdir(), "monitor-state-"));
+  const path = join(directory, "monitor.json");
+  const previousPath = process.env.MCP_MONITOR_STATE_PATH;
+  process.env.MCP_MONITOR_STATE_PATH = path;
+  t.after(async () => {
+    if (previousPath === undefined) delete process.env.MCP_MONITOR_STATE_PATH;
+    else process.env.MCP_MONITOR_STATE_PATH = previousPath;
+    await rm(directory, { recursive: true, force: true });
+  });
+  await writeState(state);
+  return JSON.parse(await readFile(path, "utf8"));
+}
+
+test("monitor saves only the immediate health failure cause message", async (t) => {
+  const cause = new Error("terminated", { cause: new Error("nested detail") });
+  cause.headers = { "x-fixture": "header value" };
+  cause.body = "response body";
+  const state = await collectState({
+    healthCheck: async () => {
+      throw new Error("health response body could not be read", { cause });
+    },
+    usageReader: async () => ({ window_minutes: 15 }),
+  });
+  assert.deepEqual(await readSavedState(t, state), {
+    status: "failed",
+    window_minutes: 15,
+    error: "health response body could not be read",
+    cause: "terminated",
+  });
+});
+
+test("monitor CLI keeps request configuration values out of state and stderr", async (t) => {
+  const { baseUrl } = await startFixtureServer(t, validResponse());
+  const credentialedUrl = new URL(baseUrl);
+  credentialedUrl.username = "fixture-user";
+  credentialedUrl.password = "fixture-password";
+  const cases = [
+    {
+      name: "invalid header",
+      env: { MCP_MONITOR_ORIGIN: "https://fixture-origin.example\nfixture-header-value" },
+      cause: "request header is invalid",
+    },
+    {
+      name: "credentialed URL",
+      env: { MCP_MONITOR_URL: credentialedUrl.href },
+      cause: "request URL includes credentials",
+    },
+  ];
+  const directory = await mkdtemp(join(tmpdir(), "monitor-cli-state-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const monitor = fileURLToPath(new URL("../monitor.mjs", import.meta.url));
+  for (const fixture of cases) {
+    await t.test(fixture.name, async () => {
+      const path = join(directory, `${fixture.name}.json`);
+      const result = await execFileAsync(process.execPath, [monitor], {
+        env: { ...process.env, ...fixture.env, PATH: directory, MCP_MONITOR_STATE_PATH: path },
+      }).then(() => assert.fail("expected monitor to exit with failure"), (error) => error);
+      assert.equal(result.code, 1);
+      const saved = JSON.parse(await readFile(path, "utf8"));
+      assert.equal(saved.error, "health fetch failed after 3 attempts");
+      assert.ok(saved.cause === fixture.cause, "expected the fixed request diagnostic");
+      assert.ok(result.stderr === `mcp-monitor ${JSON.stringify(saved)}\n`, "stderr should match the safe saved state");
+    });
+  }
 });
 
 test("monitor health check rejects mismatched JSON-RPC envelopes and cleans up session", async (t) => {
@@ -329,6 +405,18 @@ test("monitor preserves validation and cleanup failures", async (t) => {
       assert.equal(requests[1].headers["mcp-session-id"], sessionId);
     });
   }
+});
+
+test("monitor saves the cleanup cause when initialization also fails", async (t) => {
+  const { requests } = await startFixtureServer(t, validResponse({ id: 2 }), { interruptCleanup: true });
+  const state = await collectState({ usageReader: async () => ({ window_minutes: 15 }) });
+  assert.deepEqual(await readSavedState(t, state), {
+    status: "failed",
+    window_minutes: 15,
+    error: "health response had invalid JSON-RPC envelope. health session cleanup response could not be read",
+    cause: "terminated",
+  });
+  assert.deepEqual(requests.map(({ method }) => method), ["POST", "DELETE"]);
 });
 
 test("monitor health check reassembles chunked initialize responses", async (t) => {
