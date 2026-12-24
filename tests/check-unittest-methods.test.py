@@ -74,6 +74,26 @@ class CheckUnittestMethodsTest(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_accepts_test_case_in_module_level_conditional(self):
+        result = self.check_suites(
+            conditional="import unittest\n"
+            "if True:\n"
+            "    class Example(unittest.TestCase):\n"
+            "        def test_visible(self): pass\n",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_rejects_test_case_in_function_scope(self):
+        result = self.check_suites(
+            local="import unittest\n"
+            "def define():\n"
+            "    class Example(unittest.TestCase):\n"
+            "        def test_hidden(self): pass\n"
+            "define()\n",
+        )
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("local.test.py:4: test_hidden", result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

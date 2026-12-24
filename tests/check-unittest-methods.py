@@ -25,15 +25,22 @@ def test_case_definitions(path):
     return definitions
 
 
+def module_classes(node):
+    for child in ast.iter_child_nodes(node):
+        if isinstance(child, ast.ClassDef):
+            yield child
+        elif not isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            yield from module_classes(child)
+
+
 def misplaced_methods(path):
     tree = ast.parse(path.read_bytes(), filename=str(path))
     definitions = test_case_definitions(path)
     test_case_members = set()
-    for node in tree.body:
-        if isinstance(node, ast.ClassDef):
-            first_line = node.decorator_list[0].lineno if node.decorator_list else node.lineno
-            if (node.name, first_line) in definitions:
-                test_case_members.update(node.body)
+    for node in module_classes(tree):
+        first_line = node.decorator_list[0].lineno if node.decorator_list else node.lineno
+        if (node.name, first_line) in definitions:
+            test_case_members.update(node.body)
 
     for node in ast.walk(tree):
         if (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
