@@ -43,7 +43,7 @@ function helperPath(...segments) {
   return join(packagedHelperRoot, ...segments);
 }
 
-const helperDiagnostic = Symbol("helper diagnostic");
+export const helperDiagnostic = Symbol("helper diagnostic");
 
 function unavailableHelper(helperFile, reason) {
   const message = `Required helper script ${reason}: ${helperFile}`;
