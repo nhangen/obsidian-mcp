@@ -1053,7 +1053,7 @@ test("extracted package builds, tests, and runs without sibling plugin or repo",
 
   const { stdout: testOutput } = await run("npm", ["test"], {
     cwd: extractedRoot,
-    env: standaloneEnv,
+    env: { ...standaloneEnv, NODE_OPTIONS: "--test-reporter=tap" },
   });
   assert.match(testOutput, /^# tests [1-9]\d*$/m, "standalone npm test must report a non-zero test count");
 
