@@ -364,6 +364,27 @@ async function writeState(state) {
   await rename(temporary, target);
 }
 
+function safeCauseMessage(failure) {
+  const message = failure instanceof Error ? failure.cause?.message : undefined;
+  if (typeof message !== "string") return undefined;
+  // Fetch errors can quote credentials and header values in their messages.
+  if (message.startsWith("Request cannot be constructed from a URL that includes credentials:")) {
+    return "request URL includes credentials";
+  }
+  if (message.startsWith("Headers.append:") || message.startsWith("Cannot convert argument to a ByteString")) {
+    return "request header is invalid";
+  }
+  switch (message) {
+    case "fetch failed":
+    case "terminated":
+    case "The operation was aborted due to timeout":
+    case "This operation was aborted":
+      return message;
+    default:
+      return "underlying error details withheld";
+  }
+}
+
 async function collectState({ healthCheck = checkHealth, usageReader = readUsage } = {}) {
   let health;
   let usage;
@@ -378,7 +399,7 @@ async function collectState({ healthCheck = checkHealth, usageReader = readUsage
   } catch (error) {
     failure ??= error;
   }
-  const causeMessage = failure instanceof Error ? failure.cause?.message : undefined;
+  const causeMessage = safeCauseMessage(failure);
   return {
     status: failure ? "failed" : "ok",
     ...(health ?? {}),
