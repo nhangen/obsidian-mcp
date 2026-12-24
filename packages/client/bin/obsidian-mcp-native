@@ -4776,7 +4776,7 @@ def normalize_claude(event, state):
             if isinstance(response, str):
                 try:
                     response = json.loads(response)
-                except ValueError:
+                except (ValueError, RecursionError):
                     response = None
             if isinstance(response, list):
                 normalized["tool_response"] = {"content": response}
