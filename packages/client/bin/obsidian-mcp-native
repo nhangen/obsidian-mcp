@@ -4126,7 +4126,7 @@ def observe_session(state, event):
     state.setdefault("session_payload_digest", digest(encode(arguments)))
     try:
         success = not reason and session_receipt(event, plan)
-    except (ValueError, TypeError, KeyError, AttributeError):
+    except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
         success = False
     state["session_recovery"] = not success
     state["session_in_flight"] = False
@@ -4776,7 +4776,7 @@ def normalize_claude(event, state):
             if isinstance(response, str):
                 try:
                     response = json.loads(response)
-                except ValueError:
+                except (ValueError, RecursionError):
                     response = None
             if isinstance(response, list):
                 normalized["tool_response"] = {"content": response}
@@ -5743,7 +5743,7 @@ def observe_commit(state, event, *, attached=False, routes=None):
         pending["recovery"] = error.envelope or consumer["unknown_outcome"](
             code, pending["path"], arguments
         )
-    except (NativeError, OSError, ValueError, TypeError, KeyError):
+    except (NativeError, OSError, ValueError, TypeError, KeyError, RecursionError):
         pending["recovery"] = consumer["unknown_outcome"](
             "RECEIPT_INVALID", pending["path"], arguments
         )
@@ -6665,7 +6665,7 @@ class BackfillMcpClient:
                 continue
             try:
                 msg = json.loads(line)
-            except ValueError:
+            except (ValueError, RecursionError):
                 return {"error": {"message": "MCP server sent invalid JSON"}}
             if not isinstance(msg, dict):
                 return {"error": {"message": "MCP server sent a non-object message"}}
