@@ -611,6 +611,23 @@ except namespace['NativeError'] as error:
                     "COMMIT_RECOVERY_REVIEW_REQUIRED",
                 )
 
+    def assert_over_nested_session_receipts_need_recovery(self, path, tool_name):
+        event = dict(
+            tool_name=tool_name,
+            tool_use_id="over-nested-session",
+            tool_input=self.session_arguments(path),
+        )
+        self.assertEqual(self.hook("PreToolUse", **event), {})
+        in_flight = path.read_bytes()
+        for shape, response in self.over_nested_receipts().items():
+            with self.subTest(shape=shape):
+                path.write_bytes(in_flight)
+                self.hook("PostToolUse", **event, tool_response=response)
+                state = json.loads(path.read_text())
+                self.assertIs(state["session_in_flight"], False)
+                self.assertIs(state["session_recovery"], True)
+                self.assertEqual(state["session_outcome"]["status"], "unresolved")
+
     def append_event(self, arguments, status="committed", call="append-1"):
         target = arguments["target_path"]
         partial = status == "partial"
@@ -1028,6 +1045,14 @@ class NativeCaptureTest(NativeCaptureFixture):
             tool_input=json.loads(self.prepare(path, commit).stdout)["arguments"],
         )
         self.assert_over_nested_commit_receipts_need_recovery(path, commit, event)
+
+    def test_over_nested_session_receipt_records_recovery(self):
+        self.configure()
+        self.hook("UserPromptSubmit", prompt="work")
+        [path] = self.state_paths()
+        self.assert_over_nested_session_receipts_need_recovery(
+            path, "mcp__obsidian_write__obsidian_keeper_save"
+        )
 
     def test_partial_commit_outcome_stays_visible_and_blocks_automatic_retry(self):
         self.configure()
@@ -3646,6 +3671,11 @@ class ClaudePluginCaptureTest(NativeCaptureFixture):
         arguments = json.loads(self.prepare(path, commit).stdout)["arguments"]
         self.assert_over_nested_commit_receipts_need_recovery(
             path, commit, self.commit_event(arguments)
+        )
+
+    def test_over_nested_claude_session_receipt_records_recovery(self):
+        self.assert_over_nested_session_receipts_need_recovery(
+            self.start(), "mcp__obsidian-write__obsidian_keeper_save"
         )
 
     def drain(self):

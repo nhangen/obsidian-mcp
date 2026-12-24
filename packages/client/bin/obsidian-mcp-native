@@ -4126,7 +4126,7 @@ def observe_session(state, event):
     state.setdefault("session_payload_digest", digest(encode(arguments)))
     try:
         success = not reason and session_receipt(event, plan)
-    except (ValueError, TypeError, KeyError, AttributeError):
+    except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
         success = False
     state["session_recovery"] = not success
     state["session_in_flight"] = False
