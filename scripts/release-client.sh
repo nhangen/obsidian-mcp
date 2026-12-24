@@ -11,7 +11,8 @@ trap 'rm -rf "${WORK_DIR}"' EXIT
 OUTPUT_DIR="${WORK_DIR}/bundle"
 
 echo "==> Verifying pinned server contract"
-CATALOG="${REPO_ROOT}/packages/client/catalog.json"
+CATALOG="${WORK_DIR}/catalog.json"
+cp "${REPO_ROOT}/packages/client/catalog.json" "${CATALOG}"
 ASSET_URL=$(jq -er '.release.asset.url' "${CATALOG}")
 METADATA_URL=$(jq -er '.release.metadata.url' "${CATALOG}")
 curl --fail --silent --show-error --location -- "${ASSET_URL}" > "${WORK_DIR}/server.tgz"
@@ -34,7 +35,7 @@ bash "${REPO_ROOT}/scripts/check-released-contract.sh" --require-exact \
   "${CATALOG}" "${WORK_DIR}/server.json" "${WORK_DIR}/contract.json"
 
 echo "==> Packing client bundle to ${OUTPUT_DIR}"
-PACK_OUTPUT=$(python3 "${REPO_ROOT}/scripts/pack-obsidian-mcp-client.py" --output "${OUTPUT_DIR}")
+PACK_OUTPUT=$(python3 "${REPO_ROOT}/scripts/pack-obsidian-mcp-client.py" --output "${OUTPUT_DIR}" --catalog "${CATALOG}")
 echo "${PACK_OUTPUT}"
 
 RELEASE_SHA256=$(echo "${PACK_OUTPUT}" | sed -n 's/^obsidian-mcp-client: release\.json sha256 \([0-9a-f]\{64\}\)$/\1/p')

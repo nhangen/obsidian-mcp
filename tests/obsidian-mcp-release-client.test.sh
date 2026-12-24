@@ -22,6 +22,7 @@ metadata_sha=$(shasum -a 256 < "$tmp/server.json" | cut -d ' ' -f1)
 jq -n --arg contract "$contract_sha" --arg asset "$asset_sha" --arg metadata "$metadata_sha" '{
   contract: {contractVersion: "0.1.9", sha256: $contract},
   release: {
+    tag: "mcp-v9.9.9",
     asset: {url: "https://example.invalid/server.tgz", sha256: $asset},
     metadata: {url: "https://example.invalid/server.json", sha256: $metadata}
   }
@@ -39,12 +40,23 @@ chmod +x "$tmp/bin/curl"
 cat > "$tmp/repo/scripts/pack-obsidian-mcp-client.py" <<'PY'
 import json, os, sys
 from pathlib import Path
-assert sys.argv[1] == "--output" and len(sys.argv) == 3, sys.argv
-output = Path(sys.argv[2])
+import argparse
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--output", required=True, type=Path)
+checkout_catalog = Path(__file__).resolve().parents[1] / "packages/client/catalog.json"
+parser.add_argument("--catalog", type=Path, default=checkout_catalog)
+args = parser.parse_args()
+if os.environ.get("FAKE_REPIN") == "1":
+    catalog = json.loads(checkout_catalog.read_text())
+    catalog["release"]["tag"] = "mcp-v0.0.1"
+    checkout_catalog.write_text(json.dumps(catalog))
+release = json.loads(args.catalog.read_text())["release"]["tag"]
+output = args.output
 if output.exists():
     sys.exit("output exists but has incorrect directory permissions")
 (output / "bin").mkdir(parents=True)
-pinned = {} if os.environ.get("FAKE_NO_PIN") == "1" else {"pinnedServer": {"release": "mcp-v9.9.9"}}
+pinned = {} if os.environ.get("FAKE_NO_PIN") == "1" else {"pinnedServer": {"release": release}}
 (output / "manifest.json").write_text(json.dumps(pinned))
 (output / "bin/obsidian-mcp-client-install").write_text('''
 import json, os, sys
@@ -70,6 +82,12 @@ no_leftovers() { [ -z "$(ls -A "$tmp/work")" ] || fail "$1 left a temp directory
 
 run FAKE_UNUSED=1 > "$tmp/out" 2>&1 || fail "matching install should succeed: $(cat "$tmp/out")"
 no_leftovers "success"
+
+cp "$catalog" "$tmp/verified-catalog.json"
+run FAKE_REPIN=1 > "$tmp/out" 2>&1 ||
+  fail "packing should keep the verified pin: $(cat "$tmp/out")"
+no_leftovers "catalog changed after validation"
+mv "$tmp/verified-catalog.json" "$catalog"
 
 for installed in mcp-v0.0.1 ""; do
   if run FAKE_INSTALLED_RELEASE="$installed" > "$tmp/out" 2>&1; then
