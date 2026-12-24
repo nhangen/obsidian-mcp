@@ -294,7 +294,10 @@ def validate_helper_vendor(files: dict[str, bytes]) -> dict:
             f"shell-capture-parser-{artifact['goos']}-{artifact['goarch']}"
         ):
             fail(f"helper provenance mislabels platform: {artifact['path']}")
-        listed[f"{HELPER_VENDOR}/{artifact['path']}"] = artifact
+        platform_path = f"{HELPER_VENDOR}/{artifact['path']}"
+        if platform_path in listed:
+            fail(f"helper provenance lists a repeated platform path: {artifact['path']}")
+        listed[platform_path] = artifact
     expected_paths = {
         f"{HELPER_VENDOR}/shell-capture-parser-{goos}-{goarch}"
         for goos, goarch in HELPER_PLATFORMS
@@ -327,10 +330,12 @@ def validate_helper_vendor(files: dict[str, bytes]) -> dict:
                    for item in license_items)
     ):
         fail(f"{HELPER_PROVENANCE} must carry a licenses array of objects")
-    licenses = {
-        f"{HELPER_VENDOR}/{item['path']}": item
-        for item in license_items
-    }
+    licenses = {}
+    for item in license_items:
+        license_path = f"{HELPER_VENDOR}/{item['path']}"
+        if license_path in licenses:
+            fail(f"helper provenance lists a repeated license path: {item['path']}")
+        licenses[license_path] = item
     expected_licenses = {
         f"{HELPER_VENDOR}/LICENSE-go-runtime.txt",
         f"{HELPER_VENDOR}/LICENSE-mvdan-sh.txt",
