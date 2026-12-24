@@ -1836,6 +1836,31 @@ test("a keyless keeper save that times out after the note is written returns the
   assert.ok(outcome.warnings.includes("tags ignored: the note body already sets tags"), JSON.stringify(outcome.warnings));
 });
 
+test("a daily append that crashes after a failed lock release returns the manual cleanup warning", { timeout: 30_000 }, async (t) => {
+  const { root, vaultPath, configPath } = await createFixtureVault();
+  const server = startStdioServer(configPath, { KEEPER_FAULT_INJECT: "after_append", KEEPER_FAULT_MODE: "crash", KEEPER_TEST_LOCK_RELEASE_FAIL: "1" });
+  t.after(async () => {
+    await stopChild(server.child);
+    await rm(root, { recursive: true, force: true });
+  });
+  await server.request({
+    jsonrpc: "2.0", id: 1, method: "initialize",
+    params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "test", version: "1.0" } },
+  }, 1);
+  server.notification({ jsonrpc: "2.0", method: "notifications/initialized" });
+  const response = await server.request({
+    jsonrpc: "2.0", id: 2, method: "tools/call",
+    params: { name: "obsidian_daily_append", arguments: { content: "crashed append", section: "Log", date: "2026-01-02" } },
+  }, 2);
+  assert.equal(response.result.isError, true);
+  assert.match(await readFile(join(vaultPath, "Daily", "2026-01-02.md"), "utf8"), /crashed append/);
+  assert.deepEqual(JSON.parse(response.result.content[0].text).warnings, [
+    "local write lock release failed; manual cleanup may be required",
+    "keeper result was missing or invalid",
+    "write may have committed; verify affected_paths before any manual retry",
+  ]);
+});
+
 test("MCP_KEEPER_SAVE_TIMEOUT_MS is the cap a keeper save runs under", { timeout: 30_000 }, async (t) => {
   // The other two caps are far out of reach: a save that used either one
   // would outlast the 10 s wait and fail here.

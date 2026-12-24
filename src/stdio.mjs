@@ -789,6 +789,7 @@ async function executeKeeperWrite(args, bodyContent, signal, fallback, timeoutMs
         } catch {
           // Malformed stdout is handled below via the stop code, progress markers, or KEEPER_PROTOCOL_ERROR.
         }
+        const warnedFallback = { ...fallback, warnings: [...fallback.warnings, ...keeperStderrWarnings(stderrOutput)] };
         if (stopping) {
           const errorCode = stopError?.code || "WRITE_FAILED";
           const detail = errorCode === "CANCELLED"
@@ -802,7 +803,7 @@ async function executeKeeperWrite(args, bodyContent, signal, fallback, timeoutMs
             return;
           }
           const recoverable = Boolean(fallback.idempotency_key);
-          const outcome = failedWriteOutcome(fallback, errorCode, detail, parsed, recoverable, true);
+          const outcome = failedWriteOutcome(warnedFallback, errorCode, detail, parsed, recoverable, true);
           finish(reject, codedError(errorCode, detail, outcome));
           return;
         }
@@ -816,7 +817,7 @@ async function executeKeeperWrite(args, bodyContent, signal, fallback, timeoutMs
             return;
           }
           const recoverable = Boolean(fallback.idempotency_key);
-          const outcome = failedWriteOutcome(fallback, "KEEPER_PROTOCOL_ERROR", "keeper result was missing or invalid", undefined, recoverable, true);
+          const outcome = failedWriteOutcome(warnedFallback, "KEEPER_PROTOCOL_ERROR", "keeper result was missing or invalid", undefined, recoverable, true);
           finish(reject, codedError("KEEPER_PROTOCOL_ERROR", "keeper result was missing or invalid", outcome));
           return;
         }
