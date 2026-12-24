@@ -1,0 +1,36 @@
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+
+CHECKER = Path(__file__).with_name("check-unittest-methods.py")
+
+
+class CheckUnittestMethodsTest(unittest.TestCase):
+    def check_suites(self, **sources):
+        with tempfile.TemporaryDirectory() as directory:
+            paths = []
+            for name, source in sources.items():
+                path = Path(directory) / f"{name}.test.py"
+                path.write_text(source, encoding="utf-8")
+                paths.append(path)
+            return subprocess.run(
+                [sys.executable, str(CHECKER), *paths],
+                capture_output=True, text=True, timeout=10,
+            )
+
+    def test_rejects_test_definition_after_runner(self):
+        result = self.check_suites(
+            misplaced="import unittest\n"
+            "if __name__ == \"__main__\":\n"
+            "    unittest.main()\n"
+            "    def test_misplaced(): pass\n",
+        )
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("misplaced.test.py:4: test_misplaced", result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -68,7 +68,9 @@ jobs:
       - name: Verify Python prerequisite
         run: python3 -c 'import sys; assert sys.version_info >= (3, 11)'
       - name: Check Python unittest method placement
-        run: python3 tests/check-unittest-methods.py tests/*.test.py
+        run: |
+          python3 tests/check-unittest-methods.test.py
+          python3 tests/check-unittest-methods.py tests/*.test.py
       - name: Build the bundled stdio server
         run: |
           npm ci
