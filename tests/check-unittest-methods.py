@@ -1,35 +1,44 @@
 import argparse
 import ast
-from collections import Counter
+import builtins
 from pathlib import Path
 import runpy
 import sys
 import unittest
+from unittest.mock import patch
+
+
+def test_case_definitions(path):
+    definitions = set()
+    build_class = builtins.__build_class__
+
+    def record_class(body, name, *bases, **kwargs):
+        cls = build_class(body, name, *bases, **kwargs)
+        code = body.__code__
+        if (code.co_filename == str(path) and isinstance(cls, type)
+                and issubclass(cls, unittest.TestCase)):
+            definitions.add((name, code.co_firstlineno))
+        return cls
+
+    with patch.object(builtins, "__build_class__", record_class):
+        runpy.run_path(str(path))
+    return definitions
 
 
 def misplaced_methods(path):
     tree = ast.parse(path.read_bytes(), filename=str(path))
-    namespace = runpy.run_path(str(path))
-    classes = [node for node in tree.body if isinstance(node, ast.ClassDef)]
-    class_counts = Counter(node.name for node in classes)
+    definitions = test_case_definitions(path)
     test_case_members = set()
-    ambiguous_members = {}
-    for node in classes:
-        if class_counts[node.name] > 1:
-            ambiguous_members.update((member, node.name) for member in node.body)
-            continue
-        cls = namespace.get(node.name)
-        if isinstance(cls, type) and issubclass(cls, unittest.TestCase):
-            test_case_members.update(node.body)
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef):
+            first_line = node.decorator_list[0].lineno if node.decorator_list else node.lineno
+            if (node.name, first_line) in definitions:
+                test_case_members.update(node.body)
 
     for node in ast.walk(tree):
         if (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
                 and node.name.startswith("test_") and node not in test_case_members):
-            class_name = ambiguous_members.get(node)
-            if class_name is not None:
-                yield node, f"cannot be verified with repeated class name {class_name}"
-            else:
-                yield node, "must be a method of a TestCase"
+            yield node
 
 
 def main():
@@ -39,8 +48,8 @@ def main():
     failed = False
     for path in args.suites:
         try:
-            for method, reason in misplaced_methods(path):
-                print(f"{path}:{method.lineno}: {method.name} {reason}",
+            for method in misplaced_methods(path):
+                print(f"{path}:{method.lineno}: {method.name} must be a method of a TestCase",
                       file=sys.stderr)
                 failed = True
         except SystemExit:

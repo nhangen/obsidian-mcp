@@ -50,7 +50,29 @@ class CheckUnittestMethodsTest(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("shadowed.test.py:3: test_hidden", result.stderr)
-        self.assertIn("repeated class name Example", result.stderr)
+        self.assertNotIn("test_visible", result.stderr)
+
+    def test_rejects_test_in_class_replaced_by_assignment(self):
+        result = self.check_suites(
+            rebound="import unittest\n"
+            "class Example:\n"
+            "    def test_hidden(self): pass\n"
+            "Example = unittest.TestCase\n",
+        )
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("rebound.test.py:3: test_hidden", result.stderr)
+
+    def test_accepts_decorated_test_cases_with_reused_class_name(self):
+        result = self.check_suites(
+            valid="import unittest\n"
+            "def decorate(cls): return cls\n"
+            "@decorate\n"
+            "class Example(unittest.TestCase):\n"
+            "    def test_first(self): pass\n"
+            "class Example(Example):\n"
+            "    def test_second(self): pass\n",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 if __name__ == "__main__":
