@@ -8,6 +8,9 @@ import unittest
 from unittest.mock import patch
 
 
+DEFINITIONS = (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+
+
 def test_case_definitions(path):
     definitions = set()
     build_class = builtins.__build_class__
@@ -25,22 +28,23 @@ def test_case_definitions(path):
     return definitions
 
 
-def module_classes(node):
+def definitions_in_scope(node):
     for child in ast.iter_child_nodes(node):
-        if isinstance(child, ast.ClassDef):
+        if isinstance(child, DEFINITIONS):
             yield child
-        elif not isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            yield from module_classes(child)
+        else:
+            yield from definitions_in_scope(child)
 
 
 def misplaced_methods(path):
     tree = ast.parse(path.read_bytes(), filename=str(path))
     definitions = test_case_definitions(path)
     test_case_members = set()
-    for node in module_classes(tree):
+    classes = (node for node in definitions_in_scope(tree) if isinstance(node, ast.ClassDef))
+    for node in classes:
         first_line = node.decorator_list[0].lineno if node.decorator_list else node.lineno
         if (node.name, first_line) in definitions:
-            test_case_members.update(node.body)
+            test_case_members.update(definitions_in_scope(node))
 
     for node in ast.walk(tree):
         if (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))

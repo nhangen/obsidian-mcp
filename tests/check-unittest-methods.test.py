@@ -94,6 +94,27 @@ class CheckUnittestMethodsTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("local.test.py:4: test_hidden", result.stderr)
 
+    def test_accepts_test_method_in_class_level_conditional(self):
+        result = self.check_suites(
+            conditional="import unittest\n"
+            "class Example(unittest.TestCase):\n"
+            "    if True:\n"
+            "        def test_visible(self): pass\n",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_rejects_test_method_in_nested_class(self):
+        result = self.check_suites(
+            nested="import unittest\n"
+            "class Example(unittest.TestCase):\n"
+            "    class Nested(unittest.TestCase):\n"
+            "        def test_hidden(self): pass\n"
+            "    def test_visible(self): pass\n",
+        )
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("nested.test.py:4: test_hidden", result.stderr)
+        self.assertNotIn("test_visible", result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
