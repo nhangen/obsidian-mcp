@@ -628,7 +628,9 @@ except namespace['NativeError'] as error:
                 self.assertIs(state["session_recovery"], True)
                 self.assertEqual(state["session_outcome"]["status"], "unresolved")
 
-    def append_event(self, arguments, status="committed", call="append-1"):
+    def append_event(
+        self, arguments, status="committed", call="append-1", text_block=False
+    ):
         target = arguments["target_path"]
         partial = status == "partial"
         receipt = dict(
@@ -655,7 +657,9 @@ except namespace['NativeError'] as error:
         return self.hook(
             "PostToolUse",
             **event,
-            tool_response={"structuredContent": receipt, "isError": partial},
+            tool_response={"content": [{"type": "text", "text": json.dumps(receipt)}]}
+            if text_block
+            else {"structuredContent": receipt, "isError": partial},
         )
 
 
@@ -1054,6 +1058,16 @@ class NativeCaptureTest(NativeCaptureFixture):
             path, "mcp__obsidian_write__obsidian_keeper_save"
         )
 
+    def test_text_block_commit_receipt_settles_capture(self):
+        self.configure()
+        self.hook("UserPromptSubmit", prompt="work")
+        path, _state, commit = self.pending_commit()
+        arguments = json.loads(self.prepare(path, commit).stdout)["arguments"]
+        self.append_event(arguments, text_block=True)
+        pending = json.loads(path.read_text())["commits"][commit]
+        self.assertEqual(pending["status"], "committed")
+        self.assertIsNone(pending["recovery"])
+
     def test_partial_commit_outcome_stays_visible_and_blocks_automatic_retry(self):
         self.configure()
         self.hook("UserPromptSubmit", prompt="work")
@@ -1063,6 +1077,8 @@ class NativeCaptureTest(NativeCaptureFixture):
         pending = json.loads(path.read_text())["commits"][commit]
         self.assertEqual(pending["status"], "pending")
         self.assertTrue(pending["recovery"]["recovery"]["required"])
+        self.assertEqual(pending["recovery"]["error_code"], "PARTIAL")
+        self.assertEqual(pending["recovery"]["client_error"], "WRITE_REJECTED")
         denied = self.hook(
             "PreToolUse",
             tool_name="mcp__obsidian_write__obsidian_daily_append",
