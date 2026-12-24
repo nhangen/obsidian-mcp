@@ -123,7 +123,7 @@ test("a stop after the note is written carries the keeper's stderr warnings", ()
     "tags ignored: the note body already sets tags",
   ]);
 
-  // A keyed retry outcome already carries the warnings; the stop must not repeat them.
+  // Keeper writes start with no fallback warnings today; one that had them must not repeat.
   const deduped = noteWrittenStopOutcome(
     { ...keyed, warnings: ["tags ignored: the note body already sets tags"] },
     "SUBPROCESS_TIMEOUT",

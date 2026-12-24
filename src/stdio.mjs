@@ -654,9 +654,8 @@ export function keeperDiagnostics(stderrOutput) {
 }
 
 // Warning lines the keeper printed on its stderr (see keeper_fm_warn in
-// helpers/keeper). A keyed save also carries them in its JSON warnings; when
-// the keeper stops before writing the JSON, stderr is all that remains, so a
-// stop outcome must carry them too.
+// helpers/keeper). Its JSON outcome carries them too; when the keeper stops
+// before printing the JSON, stderr has the only copy.
 function keeperStderrWarnings(stderrOutput) {
   return stderrOutput
     .split(/\r?\n/)
