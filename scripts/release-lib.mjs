@@ -35,6 +35,8 @@ export async function createReleaseMetadata({
   nodeVersion,
   sourceCommit,
   releaseTag,
+  licenses = [],
+  platforms = [],
 }) {
   if (!commitPattern.test(sourceCommit)) {
     throw new Error("source commit must be a full lowercase commit SHA");
@@ -50,6 +52,30 @@ export async function createReleaseMetadata({
 
   if (!digestPattern.test(contractSha256) || !digestPattern.test(artifactSha256)) {
     throw new Error("release hashes must be SHA-256 digests");
+  }
+
+  // Validate and deduplicate licenses by path
+  const licensePaths = new Set();
+  for (const entry of licenses) {
+    if (typeof entry.path !== "string" || entry.path.length === 0) {
+      throw new Error(`license entry must have a non-empty string path, got: ${JSON.stringify(entry)}`);
+    }
+    if (licensePaths.has(entry.path)) {
+      throw new Error(`duplicate license path detected: ${entry.path}`);
+    }
+    licensePaths.add(entry.path);
+  }
+
+  // Validate and deduplicate platforms by path
+  const platformPaths = new Set();
+  for (const entry of platforms) {
+    if (typeof entry.path !== "string" || entry.path.length === 0) {
+      throw new Error(`platform entry must have a non-empty string path, got: ${JSON.stringify(entry)}`);
+    }
+    if (platformPaths.has(entry.path)) {
+      throw new Error(`duplicate platform path detected: ${entry.path}`);
+    }
+    platformPaths.add(entry.path);
   }
 
   return {
@@ -69,6 +95,8 @@ export async function createReleaseMetadata({
       node: nodeVersion,
       npm: npmVersion,
     },
+    licenses: licenses.length > 0 ? licenses : undefined,
+    platforms: platforms.length > 0 ? platforms : undefined,
   };
 }
 

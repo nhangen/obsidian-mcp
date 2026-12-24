@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "source_commit": "def456",
+  "release_tag": "v0.0.2",
+  "licenses": [
+    {
+      "path": "/licenses/apache.txt"
+    }
+  ],
+  "platforms": [
+    {
+      "path": "/platforms/python-3.11"
+    },
+    {
+      "path": "/platforms/ruby-3.2"
+    }
+  ]
+}

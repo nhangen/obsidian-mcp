@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "source_commit": "abc123",
+  "release_tag": "v0.0.1",
+  "licenses": [
+    {
+      "path": "/licenses/mit.txt"
+    },
+    {
+      "path": "/licenses/bsd.txt"
+    }
+  ],
+  "platforms": [
+    {
+      "path": "/platforms/node-22"
+    }
+  ]
+}
