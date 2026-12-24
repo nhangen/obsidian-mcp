@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { access, chmod, copyFile, cp, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { access, chmod, copyFile, cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -1045,8 +1045,18 @@ test("extracted package builds, tests, and runs without sibling plugin or repo",
     },
   });
 
-  const dependencies = await realpath(join(packageRoot, "node_modules"));
-  await cp(dependencies, join(extractedRoot, "node_modules"), { recursive: true, verbatimSymlinks: true });
+  const dependencyTarget = join(fixture, "dependencies");
+  const dependencyLink = join(fixture, "source-node_modules");
+  const extractedDependencies = join(extractedRoot, "node_modules");
+  await cp(await realpath(join(packageRoot, "node_modules")), dependencyTarget, {
+    recursive: true,
+    verbatimSymlinks: true,
+  });
+  await symlink(dependencyTarget, dependencyLink, "dir");
+  const marker = join(dependencyTarget, ".standalone-source");
+  await writeFile(marker, "keep");
+  await cp(await realpath(dependencyLink), extractedDependencies, { recursive: true, verbatimSymlinks: true });
+  assert.ok((await lstat(extractedDependencies)).isDirectory(), "extracted dependencies must be a real directory");
 
   const { stdout: headSha } = await run("git", ["rev-parse", "HEAD"], { cwd: extractedRoot });
   const revision = headSha.trim();
@@ -1070,6 +1080,7 @@ test("extracted package builds, tests, and runs without sibling plugin or repo",
     env: standaloneEnv,
   });
 
+  assert.equal(await readFile(marker, "utf8"), "keep");
   const releaseEntries = await readdir(join(extractedRoot, "release"));
   const { version } = JSON.parse(await readFile(join(packageRoot, "package.json"), "utf8"));
   assert.deepEqual(releaseEntries.sort(), [
