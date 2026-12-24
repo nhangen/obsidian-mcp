@@ -101,6 +101,44 @@ test("a stop after the note is written is worded by its cause and keeps the writ
   assert.equal(exited.warnings[0], "keeper write exited without a result after the note was written to Inbox/Note.md; unfinished: INDEX");
 });
 
+test("a stop after the note is written carries the keeper's stderr warnings", () => {
+  const stderr = [
+    "keeper: warning: tags ignored: the note body already sets tags",
+    "keeper-progress tok: note-written pending=index",
+    "keeper: warning — write lock released for Inbox/Note.md",
+    "not a warning",
+  ].join("\n");
+  const downgraded = noteWrittenStopOutcome(keyless, "KEEPER_PROTOCOL_ERROR", ["INDEX"], "MCP_KEEPER_SAVE_TIMEOUT_MS", stderr);
+  assertContract(downgraded);
+  assert.deepEqual(downgraded.warnings, [
+    "keeper write exited without a result after the note was written to Inbox/Note.md; unfinished: INDEX",
+    "tags ignored: the note body already sets tags",
+    "partial write has no idempotency key; verify affected_paths before manual recovery",
+  ]);
+
+  const keyedStop = noteWrittenStopOutcome(keyed, "CANCELLED", ["INDEX"], "MCP_KEEPER_SAVE_TIMEOUT_MS", stderr);
+  assertContract(keyedStop);
+  assert.deepEqual(keyedStop.warnings, [
+    "keeper write was cancelled after the note was written to Inbox/Note.md; unfinished: INDEX",
+    "tags ignored: the note body already sets tags",
+  ]);
+
+  // A keyed retry outcome already carries the warnings; the stop must not repeat them.
+  const deduped = noteWrittenStopOutcome(
+    { ...keyed, warnings: ["tags ignored: the note body already sets tags"] },
+    "SUBPROCESS_TIMEOUT",
+    ["INDEX"],
+    "MCP_KEEPER_SAVE_TIMEOUT_MS",
+    stderr,
+  );
+  assertContract(deduped);
+  assert.deepEqual(deduped.warnings, [
+    "tags ignored: the note body already sets tags",
+    "keeper write timed out after the note was written to Inbox/Note.md; unfinished: INDEX",
+    "raise MCP_KEEPER_SAVE_TIMEOUT_MS before retrying; the same cap would stop the retry at the same step",
+  ]);
+});
+
 test("a keeper that fails after writing the note reports its diagnostics without progress markers", { timeout: 30_000 }, async (t) => {
   const root = await mkdtemp(join(tmpdir(), "mcp-keeper-detail-"));
   const vault = join(root, "vault");

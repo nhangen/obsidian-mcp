@@ -653,6 +653,17 @@ export function keeperDiagnostics(stderrOutput) {
   return stderrOutput.split(/\r?\n/).filter((line) => !line.startsWith("keeper-progress ")).join("\n").trim();
 }
 
+// Warning lines the keeper printed on its stderr (see keeper_fm_warn in
+// helpers/keeper). A keyed save also carries them in its JSON warnings; when
+// the keeper stops before writing the JSON, stderr is all that remains, so a
+// stop outcome must carry them too.
+function keeperStderrWarnings(stderrOutput) {
+  return stderrOutput
+    .split(/\r?\n/)
+    .filter((line) => line.startsWith("keeper: warning: "))
+    .map((line) => line.slice("keeper: warning: ".length));
+}
+
 const keeperStopReasons = Object.freeze({
   SUBPROCESS_TIMEOUT: "timed out",
   SUBPROCESS_OUTPUT_LIMIT: "exceeded its output limit",
@@ -665,7 +676,7 @@ const keeperStopReasons = Object.freeze({
 // rewriting the note by hand duplicates it. A keyed save is still safely
 // retryable with its key (the keeper recovers the written note); a keyless one
 // is not.
-export function noteWrittenStopOutcome(fallback, errorCode, unfinished, capSetting) {
+export function noteWrittenStopOutcome(fallback, errorCode, unfinished, capSetting, stderrOutput = "") {
   const steps = unfinished.join(" and ");
   const reason = keeperStopReasons[errorCode] || "stopped";
   const warnings = [
@@ -674,6 +685,9 @@ export function noteWrittenStopOutcome(fallback, errorCode, unfinished, capSetti
       ? `keeper write ${reason} after the note was written to ${fallback.path}; unfinished: ${steps}`
       : `keeper write ${reason} after the note was written to ${fallback.path}; nothing known unfinished`,
   ];
+  for (const warning of keeperStderrWarnings(stderrOutput)) {
+    if (!warnings.includes(warning)) warnings.push(warning);
+  }
   if (errorCode === "SUBPROCESS_TIMEOUT") {
     warnings.push(`raise ${capSetting} before retrying; the same cap would stop the retry at the same step`);
   }
@@ -785,7 +799,7 @@ async function executeKeeperWrite(args, bodyContent, signal, fallback, timeoutMs
               : "keeper write timed out";
           const progress = parsed ? undefined : keeperProgress(stderrOutput, progressToken);
           if (progress?.noteWritten) {
-            finish(reject, codedError(errorCode, detail, noteWrittenStopOutcome(fallback, errorCode, progress.unfinished, capSetting)));
+            finish(reject, codedError(errorCode, detail, noteWrittenStopOutcome(fallback, errorCode, progress.unfinished, capSetting, stderrOutput)));
             return;
           }
           const recoverable = Boolean(fallback.idempotency_key);
@@ -798,7 +812,7 @@ async function executeKeeperWrite(args, bodyContent, signal, fallback, timeoutMs
           // markers still say what is left.
           const progress = keeperProgress(stderrOutput, progressToken);
           if (progress.noteWritten) {
-            const outcome = noteWrittenStopOutcome(fallback, "KEEPER_PROTOCOL_ERROR", progress.unfinished, capSetting);
+            const outcome = noteWrittenStopOutcome(fallback, "KEEPER_PROTOCOL_ERROR", progress.unfinished, capSetting, stderrOutput);
             finish(reject, codedError("KEEPER_PROTOCOL_ERROR", "keeper result was missing or invalid", outcome));
             return;
           }
