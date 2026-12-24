@@ -157,6 +157,39 @@ test("a keeper that fails after writing the note reports its diagnostics without
   assert.doesNotMatch(error.message, /keeper-progress/);
 });
 
+// A keyless save the real keeper commits and then dies on before it prints its
+// JSON outcome. The body sets tags and date itself, so the keeper warns twice.
+async function crashedKeylessSave(t, env = {}) {
+  const root = await mkdtemp(join(tmpdir(), "mcp-keeper-crash-"));
+  const vault = join(root, "vault");
+  await mkdir(join(vault, "Inbox"), { recursive: true });
+  const faults = { KEEPER_FAULT_INJECT: "after_note", KEEPER_FAULT_MODE: "crash", ...env };
+  Object.assign(process.env, faults);
+  t.after(async () => {
+    for (const name of Object.keys(faults)) delete process.env[name];
+    await rm(root, { recursive: true, force: true });
+  });
+  const input = {
+    title: "Crashed", folder_hint: "Inbox", tags: ["ignored"], date: "2026-01-02",
+    body: "---\ntags: [own]\ndate: 2026-01-01\n---\n\nBody",
+  };
+  const error = await keeperSave(input, vault)
+    .then(() => assert.fail("keeper save succeeded despite the injected crash"), (rejection) => rejection);
+  assert.equal(error.outcome?.error_code, "KEEPER_PROTOCOL_ERROR", error.message);
+  assertContract(error.outcome);
+  return error.outcome;
+}
+
+test("a keyless save that crashes after the note is written returns the keeper's warnings", { timeout: 30_000 }, async (t) => {
+  const outcome = await crashedKeylessSave(t);
+  assert.deepEqual(outcome.warnings, [
+    "keeper write exited without a result after the note was written to Inbox/Crashed.md; unfinished: INDEX",
+    "tags ignored: the note body already sets tags",
+    "date ignored: the note body already sets date",
+    "partial write has no idempotency key; verify affected_paths before manual recovery",
+  ]);
+});
+
 test("retrying a refused keyed insert preserves the note, index and daily links", async (t) => {
   const vault = await mkdtemp(join(tmpdir(), "keeper-conflict-"));
   t.after(() => rm(vault, { recursive: true, force: true }));

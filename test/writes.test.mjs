@@ -1828,6 +1828,14 @@ test("a timed-out keeper save with session_link_date still names the daily note 
   assert.ok(outcome.affected_paths.includes("Daily/2026-10-08.md"), JSON.stringify(outcome.affected_paths));
 });
 
+test("a keyless keeper save that times out after the note is written returns the keeper's warnings", { timeout: 60_000 }, async (t) => {
+  const { outcome } = await hungKeeperSave(t, {
+    fault: "after_note", title: "Tagged Hang", extraArgs: { tags: ["ignored"], body: "---\ntags: [own]\n---\n\nBody" },
+  });
+  assert.equal(outcome.code, "SUBPROCESS_TIMEOUT");
+  assert.ok(outcome.warnings.includes("tags ignored: the note body already sets tags"), JSON.stringify(outcome.warnings));
+});
+
 test("MCP_KEEPER_SAVE_TIMEOUT_MS is the cap a keeper save runs under", { timeout: 30_000 }, async (t) => {
   // The other two caps are far out of reach: a save that used either one
   // would outlast the 10 s wait and fail here.
