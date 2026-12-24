@@ -101,6 +101,44 @@ test("a stop after the note is written is worded by its cause and keeps the writ
   assert.equal(exited.warnings[0], "keeper write exited without a result after the note was written to Inbox/Note.md; unfinished: INDEX");
 });
 
+test("a stop after the note is written carries the keeper's stderr warnings", () => {
+  const stderr = [
+    "keeper: warning: tags ignored: the note body already sets tags",
+    "keeper-progress tok: note-written pending=index",
+    "keeper: injected fault at after_note",
+    "not a warning",
+  ].join("\n");
+  const downgraded = noteWrittenStopOutcome(keyless, "KEEPER_PROTOCOL_ERROR", ["INDEX"], "MCP_KEEPER_SAVE_TIMEOUT_MS", stderr);
+  assertContract(downgraded);
+  assert.deepEqual(downgraded.warnings, [
+    "keeper write exited without a result after the note was written to Inbox/Note.md; unfinished: INDEX",
+    "tags ignored: the note body already sets tags",
+    "partial write has no idempotency key; verify affected_paths before manual recovery",
+  ]);
+
+  const keyedStop = noteWrittenStopOutcome(keyed, "CANCELLED", ["INDEX"], "MCP_KEEPER_SAVE_TIMEOUT_MS", stderr);
+  assertContract(keyedStop);
+  assert.deepEqual(keyedStop.warnings, [
+    "keeper write was cancelled after the note was written to Inbox/Note.md; unfinished: INDEX",
+    "tags ignored: the note body already sets tags",
+  ]);
+
+  // Keeper writes start with no fallback warnings today; one that had them must not repeat.
+  const deduped = noteWrittenStopOutcome(
+    { ...keyed, warnings: ["tags ignored: the note body already sets tags"] },
+    "SUBPROCESS_TIMEOUT",
+    ["INDEX"],
+    "MCP_KEEPER_SAVE_TIMEOUT_MS",
+    stderr,
+  );
+  assertContract(deduped);
+  assert.deepEqual(deduped.warnings, [
+    "tags ignored: the note body already sets tags",
+    "keeper write timed out after the note was written to Inbox/Note.md; unfinished: INDEX",
+    "raise MCP_KEEPER_SAVE_TIMEOUT_MS before retrying; the same cap would stop the retry at the same step",
+  ]);
+});
+
 test("a keeper that fails after writing the note reports its diagnostics without progress markers", { timeout: 30_000 }, async (t) => {
   const root = await mkdtemp(join(tmpdir(), "mcp-keeper-detail-"));
   const vault = join(root, "vault");
@@ -117,6 +155,44 @@ test("a keeper that fails after writing the note reports its diagnostics without
   assert.equal(error.outcome?.status, "partial", error.message);
   assert.match(error.message, /injected fault at after_note/);
   assert.doesNotMatch(error.message, /keeper-progress/);
+});
+
+// A keyless save the real keeper commits and then dies on before it prints its
+// JSON outcome. The body sets tags and date itself, so the keeper warns twice.
+async function crashedKeylessSave(t, env = {}) {
+  const root = await mkdtemp(join(tmpdir(), "mcp-keeper-crash-"));
+  const vault = join(root, "vault");
+  await mkdir(join(vault, "Inbox"), { recursive: true });
+  const faults = { KEEPER_FAULT_INJECT: "after_note", KEEPER_FAULT_MODE: "crash", ...env };
+  Object.assign(process.env, faults);
+  t.after(async () => {
+    for (const name of Object.keys(faults)) delete process.env[name];
+    await rm(root, { recursive: true, force: true });
+  });
+  const input = {
+    title: "Crashed", folder_hint: "Inbox", tags: ["ignored"], date: "2026-01-02",
+    body: "---\ntags: [own]\ndate: 2026-01-01\n---\n\nBody",
+  };
+  const error = await keeperSave(input, vault)
+    .then(() => assert.fail("keeper save succeeded despite the injected crash"), (rejection) => rejection);
+  assert.equal(error.outcome?.error_code, "KEEPER_PROTOCOL_ERROR", error.message);
+  assertContract(error.outcome);
+  return error.outcome;
+}
+
+test("a keyless save that crashes after the note is written returns the keeper's warnings", { timeout: 30_000 }, async (t) => {
+  const outcome = await crashedKeylessSave(t);
+  assert.deepEqual(outcome.warnings, [
+    "keeper write exited without a result after the note was written to Inbox/Crashed.md; unfinished: INDEX",
+    "tags ignored: the note body already sets tags",
+    "date ignored: the note body already sets date",
+    "partial write has no idempotency key; verify affected_paths before manual recovery",
+  ]);
+});
+
+test("a keyless save that crashes after a failed lock release returns the manual cleanup warning", { timeout: 30_000 }, async (t) => {
+  const outcome = await crashedKeylessSave(t, { KEEPER_TEST_LOCK_RELEASE_FAIL: "1" });
+  assert.ok(outcome.warnings.includes("local write lock release failed; manual cleanup may be required"), JSON.stringify(outcome.warnings));
 });
 
 test("retrying a refused keyed insert preserves the note, index and daily links", async (t) => {

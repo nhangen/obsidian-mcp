@@ -571,7 +571,66 @@ except namespace['NativeError'] as error:
             },
         )
 
-    def append_event(self, arguments, status="committed", call="append-1"):
+    def session_arguments(self, path):
+        plan = json.loads(path.read_text())["session_save"]
+        return dict(
+            title=plan["title"],
+            folder_hint=plan["folder"],
+            body="Private session context",
+            resolved=True,
+            session_link_date=plan["date"],
+            idempotency_key=plan["idempotency_key"],
+        )
+
+    def over_nested_receipts(self):
+        # Unclosed on purpose: Python 3.14 decodes a balanced fixture that fits the input limit.
+        nested = "[" * 200_000
+        with self.assertRaises(RecursionError):
+            json.loads(nested)
+        return {
+            "string": nested,
+            "text block": {"content": [{"type": "text", "text": nested}]},
+        }
+
+    def assert_over_nested_commit_receipts_need_recovery(self, path, commit, event):
+        self.assertEqual(self.hook("PreToolUse", **event), {})
+        in_flight = path.read_bytes()
+        for shape, response in self.over_nested_receipts().items():
+            with self.subTest(shape=shape):
+                path.write_bytes(in_flight)
+                self.hook("PostToolUse", **event, tool_response=response)
+                pending = json.loads(path.read_text())["commits"][commit]
+                self.assertEqual(pending["status"], "pending")
+                self.assertIs(pending["in_flight"], False)
+                self.assertEqual(
+                    pending["recovery"]["client_error"], "RECEIPT_INVALID"
+                )
+                denied = self.hook("PreToolUse", **event)
+                self.assertEqual(
+                    denied["hookSpecificOutput"]["permissionDecisionReason"],
+                    "COMMIT_RECOVERY_REVIEW_REQUIRED",
+                )
+
+    def assert_over_nested_session_receipts_need_recovery(self, path, tool_name):
+        event = dict(
+            tool_name=tool_name,
+            tool_use_id="over-nested-session",
+            tool_input=self.session_arguments(path),
+        )
+        self.assertEqual(self.hook("PreToolUse", **event), {})
+        in_flight = path.read_bytes()
+        for shape, response in self.over_nested_receipts().items():
+            with self.subTest(shape=shape):
+                path.write_bytes(in_flight)
+                self.hook("PostToolUse", **event, tool_response=response)
+                state = json.loads(path.read_text())
+                self.assertIs(state["session_in_flight"], False)
+                self.assertIs(state["session_recovery"], True)
+                self.assertEqual(state["session_outcome"]["status"], "unresolved")
+
+    def append_event(
+        self, arguments, status="committed", call="append-1", text_block=False
+    ):
         target = arguments["target_path"]
         partial = status == "partial"
         receipt = dict(
@@ -598,7 +657,9 @@ except namespace['NativeError'] as error:
         return self.hook(
             "PostToolUse",
             **event,
-            tool_response={"structuredContent": receipt, "isError": partial},
+            tool_response={"content": [{"type": "text", "text": json.dumps(receipt)}]}
+            if text_block
+            else {"structuredContent": receipt, "isError": partial},
         )
 
 
@@ -978,6 +1039,35 @@ class NativeCaptureTest(NativeCaptureFixture):
         self.assertEqual(pending["status"], "pending")
         self.assertFalse(pending["in_flight"])
 
+    def test_over_nested_commit_receipt_records_recovery(self):
+        self.configure()
+        self.hook("UserPromptSubmit", prompt="work")
+        path, _state, commit = self.pending_commit()
+        event = dict(
+            tool_name="mcp__obsidian_write__obsidian_daily_append",
+            tool_use_id="over-nested-commit",
+            tool_input=json.loads(self.prepare(path, commit).stdout)["arguments"],
+        )
+        self.assert_over_nested_commit_receipts_need_recovery(path, commit, event)
+
+    def test_over_nested_session_receipt_records_recovery(self):
+        self.configure()
+        self.hook("UserPromptSubmit", prompt="work")
+        [path] = self.state_paths()
+        self.assert_over_nested_session_receipts_need_recovery(
+            path, "mcp__obsidian_write__obsidian_keeper_save"
+        )
+
+    def test_text_block_commit_receipt_settles_capture(self):
+        self.configure()
+        self.hook("UserPromptSubmit", prompt="work")
+        path, _state, commit = self.pending_commit()
+        arguments = json.loads(self.prepare(path, commit).stdout)["arguments"]
+        self.append_event(arguments, text_block=True)
+        pending = json.loads(path.read_text())["commits"][commit]
+        self.assertEqual(pending["status"], "committed")
+        self.assertIsNone(pending["recovery"])
+
     def test_partial_commit_outcome_stays_visible_and_blocks_automatic_retry(self):
         self.configure()
         self.hook("UserPromptSubmit", prompt="work")
@@ -987,6 +1077,8 @@ class NativeCaptureTest(NativeCaptureFixture):
         pending = json.loads(path.read_text())["commits"][commit]
         self.assertEqual(pending["status"], "pending")
         self.assertTrue(pending["recovery"]["recovery"]["required"])
+        self.assertEqual(pending["recovery"]["error_code"], "PARTIAL")
+        self.assertEqual(pending["recovery"]["client_error"], "WRITE_REJECTED")
         denied = self.hook(
             "PreToolUse",
             tool_name="mcp__obsidian_write__obsidian_daily_append",
@@ -3506,17 +3598,6 @@ class ClaudePluginCaptureTest(NativeCaptureFixture):
             json.loads(path.read_text())["session_in_flight"], "failure-envelope"
         )
 
-    def session_arguments(self, path):
-        plan = json.loads(path.read_text())["session_save"]
-        return dict(
-            title=plan["title"],
-            folder_hint=plan["folder"],
-            body="Private session context",
-            resolved=True,
-            session_link_date=plan["date"],
-            idempotency_key=plan["idempotency_key"],
-        )
-
     def save(
         self,
         path,
@@ -3599,6 +3680,19 @@ class ClaudePluginCaptureTest(NativeCaptureFixture):
         pending = json.loads(path.read_text())["commits"][commit]
         self.assertEqual(pending["status"], "committed")
         self.assertFalse(pending.get("recovery"))
+
+    def test_over_nested_claude_commit_receipt_records_recovery(self):
+        path = self.start()
+        _path, _state, commit = self.pending_commit()
+        arguments = json.loads(self.prepare(path, commit).stdout)["arguments"]
+        self.assert_over_nested_commit_receipts_need_recovery(
+            path, commit, self.commit_event(arguments)
+        )
+
+    def test_over_nested_claude_session_receipt_records_recovery(self):
+        self.assert_over_nested_session_receipts_need_recovery(
+            self.start(), "mcp__obsidian-write__obsidian_keeper_save"
+        )
 
     def drain(self):
         return self.cli("drain-status", "--home", str(self.home))

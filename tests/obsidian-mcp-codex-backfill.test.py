@@ -833,7 +833,11 @@ for line in sys.stdin:
 
     def test_malformed_server_output_still_records_the_attempted_write(self):
         self.attach_user_profile()
-        for name, output in (("garbage", "'not json'"), ("array", "'[1]'")):
+        for name, output in (
+            ("garbage", "'not json'"),
+            ("array", "'[1]'"),
+            ("over-nested", "'[' * 200_000"),
+        ):
             with self.subTest(output=name):
                 session_hash, _, state_path = self.enroll_record(
                     f"codex-bad-{name}", self.project

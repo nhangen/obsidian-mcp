@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { access, chmod, copyFile, cp, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { access, chmod, copyFile, cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -979,13 +979,21 @@ test("source entrypoint uses canonical helpers before a build exists", async (t)
   assertMcpOutput(output);
 });
 
-test("extracted package builds, tests, and runs without sibling plugin or repo", { timeout: 120_000 }, async (t) => {
+test("extracted package builds, tests, and runs without sibling plugin or repo", { timeout: 600_000 }, async (t) => {
   if (process.env.OBSIDIAN_MCP_STANDALONE_FIXTURE) {
     t.skip("Skipping recursive standalone package extraction test inside standalone fixture");
     return;
   }
 
   const fixture = await mkdtemp(join(tmpdir(), "mcp-standalone-extracted-"));
+  let stopServer;
+  t.after(async () => {
+    try {
+      await stopServer?.();
+    } finally {
+      await rm(fixture, { recursive: true, force: true });
+    }
+  });
   const extractedRoot = join(fixture, "obsidian-mcp");
   const vault = join(fixture, "vault");
   const config = join(fixture, "obsidian.local.md");
@@ -1037,7 +1045,18 @@ test("extracted package builds, tests, and runs without sibling plugin or repo",
     },
   });
 
-  await cp(join(packageRoot, "node_modules"), join(extractedRoot, "node_modules"), { recursive: true });
+  const dependencyTarget = join(fixture, "dependencies");
+  const dependencyLink = join(fixture, "source-node_modules");
+  const extractedDependencies = join(extractedRoot, "node_modules");
+  await cp(await realpath(join(packageRoot, "node_modules")), dependencyTarget, {
+    recursive: true,
+    verbatimSymlinks: true,
+  });
+  await symlink(dependencyTarget, dependencyLink, "dir");
+  const marker = join(dependencyTarget, ".standalone-source");
+  await writeFile(marker, "keep");
+  await cp(await realpath(dependencyLink), extractedDependencies, { recursive: true, verbatimSymlinks: true });
+  assert.ok((await lstat(extractedDependencies)).isDirectory(), "extracted dependencies must be a real directory");
 
   const { stdout: headSha } = await run("git", ["rev-parse", "HEAD"], { cwd: extractedRoot });
   const revision = headSha.trim();
@@ -1047,22 +1066,21 @@ test("extracted package builds, tests, and runs without sibling plugin or repo",
   await stat(join(extractedRoot, "dist", "helpers", "keeper"));
   await stat(join(extractedRoot, "dist", "helpers", "lib", "note-hash.sh"));
 
-  await run("npm", ["test"], {
+  const standaloneEnv = { ...process.env, OBSIDIAN_MCP_STANDALONE_FIXTURE: "1" };
+  delete standaloneEnv.NODE_TEST_CONTEXT;
+
+  const { stdout: testOutput } = await run("npm", ["test"], {
     cwd: extractedRoot,
-    env: {
-      ...process.env,
-      OBSIDIAN_MCP_STANDALONE_FIXTURE: "1",
-    },
+    env: { ...standaloneEnv, NODE_OPTIONS: "--test-reporter=tap" },
   });
+  assert.match(testOutput, /^# tests [1-9]\d*$/m, "standalone npm test must report a non-zero test count");
 
   await run(process.execPath, ["scripts/release.mjs", "--revision", revision], {
     cwd: extractedRoot,
-    env: {
-      ...process.env,
-      OBSIDIAN_MCP_STANDALONE_FIXTURE: "1",
-    },
+    env: standaloneEnv,
   });
 
+  assert.equal(await readFile(marker, "utf8"), "keep");
   const releaseEntries = await readdir(join(extractedRoot, "release"));
   const { version } = JSON.parse(await readFile(join(packageRoot, "package.json"), "utf8"));
   assert.deepEqual(releaseEntries.sort(), [
@@ -1077,10 +1095,9 @@ test("extracted package builds, tests, and runs without sibling plugin or repo",
     stdio: ["pipe", "pipe", "pipe"],
   });
   const output = collectOutput(child);
-  t.after(async () => {
+  stopServer = async () => {
     if (child.exitCode === null) await close(child, output);
-    await rm(fixture, { recursive: true, force: true });
-  });
+  };
 
   await initialize(child, output);
   child.stdin.write(`${JSON.stringify({
