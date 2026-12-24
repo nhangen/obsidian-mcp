@@ -241,6 +241,35 @@ class CodexUserCaptureTest(NativeCaptureFixture):
                 self.save(path, turn_id=turn)
         self.assertEqual(journal.read_bytes(), journal_before)
 
+    def test_paused_user_turn_skips_malformed_unjournaled_watch_miss(self):
+        path, _, _ = self.seed_legacy_watcher_miss()
+        journal = path.parent.parent / "watch-resolutions.jsonl"
+        journal.touch(mode=0o644)
+        journal.chmod(0o644)
+        self.save(path)
+        state = json.loads(path.read_bytes())
+        [valid] = state["watch_misses"]
+        self.assertIs(valid["journaled"], False)
+        state["watch_misses"].append(dict(valid, observed_head="invalid"))
+        path.write_text(json.dumps(state))
+        binding_path = self.home / "bindings" / path.name
+        binding = json.loads(binding_path.read_bytes())
+        binding["paused"] = True
+        binding_path.write_text(json.dumps(binding))
+
+        result = self.cli(
+            "hook", "--home", str(self.home),
+            payload=dict(self.event("UserPromptSubmit", prompt="Next work"), turn_id="turn-2"),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("obsidian_keeper_save", result.stdout)
+        self.assertIn("Discarded 1 malformed unjournaled watcher miss", result.stderr)
+        self.assertFalse(json.loads(binding_path.read_bytes())["paused"])
+        state = json.loads(path.read_bytes())
+        self.assertEqual(state["turn"], "turn-2")
+        self.assertEqual(state["watch_misses"], [valid])
+        self.assertTrue(self.load_native().has_commit_or_snapshot_evidence(state))
+
     def test_legacy_watcher_miss_cannot_block_keeper_write_after_worktree_switch(self):
         self.git("commit", "--allow-empty", "-m", "base")
         old_state_path, active, _ = self.seed_legacy_watcher_miss()

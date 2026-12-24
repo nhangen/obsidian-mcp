@@ -2364,6 +2364,25 @@ def valid_unjournaled_watch_miss(record):
     )
 
 
+def carried_watch_misses(state):
+    misses = (state or {}).get("watch_misses")
+    if not isinstance(misses, list):
+        return []
+    unjournaled = [
+        record
+        for record in misses
+        if isinstance(record, dict) and record.get("journaled") is False
+    ]
+    valid = [record for record in unjournaled if valid_unjournaled_watch_miss(record)]
+    discarded = len(unjournaled) - len(valid)
+    if discarded:
+        print(
+            f"Discarded {discarded} malformed unjournaled watcher miss record(s)",
+            file=sys.stderr,
+        )
+    return valid[-MAX_PENDING:]
+
+
 def validate_initial_state(profile, session, state):
     if not isinstance(state, dict) or not isinstance(state.get("session_save"), dict):
         raise NativeError("ENROLLMENT_PUBLICATION_INVALID")
@@ -5038,16 +5057,7 @@ def engine_hook(home, profile, event):
                     if outside_open(entry)
                 }
                 transcript_rebinds = state.get("transcript_rebinds") if state else None
-                misses = (state or {}).get("watch_misses")
-                unjournaled_misses = (
-                    [
-                        record
-                        for record in misses
-                        if isinstance(record, dict) and record.get("journaled") is False
-                    ]
-                    if isinstance(misses, list)
-                    else []
-                )
+                unjournaled_misses = carried_watch_misses(state)
                 state = initial_session_state(
                     profile,
                     session,
