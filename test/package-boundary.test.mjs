@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { access, chmod, copyFile, cp, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { access, chmod, copyFile, cp, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -979,7 +979,7 @@ test("source entrypoint uses canonical helpers before a build exists", async (t)
   assertMcpOutput(output);
 });
 
-test("extracted package builds, tests, and runs without sibling plugin or repo", { timeout: 120_000 }, async (t) => {
+test("extracted package builds, tests, and runs without sibling plugin or repo", { timeout: 600_000 }, async (t) => {
   if (process.env.OBSIDIAN_MCP_STANDALONE_FIXTURE) {
     t.skip("Skipping recursive standalone package extraction test inside standalone fixture");
     return;
@@ -1037,7 +1037,8 @@ test("extracted package builds, tests, and runs without sibling plugin or repo",
     },
   });
 
-  await cp(join(packageRoot, "node_modules"), join(extractedRoot, "node_modules"), { recursive: true });
+  const dependencies = await realpath(join(packageRoot, "node_modules"));
+  await cp(dependencies, join(extractedRoot, "node_modules"), { recursive: true, verbatimSymlinks: true });
 
   const { stdout: headSha } = await run("git", ["rev-parse", "HEAD"], { cwd: extractedRoot });
   const revision = headSha.trim();
@@ -1047,20 +1048,18 @@ test("extracted package builds, tests, and runs without sibling plugin or repo",
   await stat(join(extractedRoot, "dist", "helpers", "keeper"));
   await stat(join(extractedRoot, "dist", "helpers", "lib", "note-hash.sh"));
 
-  await run("npm", ["test"], {
+  const standaloneEnv = { ...process.env, OBSIDIAN_MCP_STANDALONE_FIXTURE: "1" };
+  delete standaloneEnv.NODE_TEST_CONTEXT;
+
+  const { stdout: testOutput } = await run("npm", ["test"], {
     cwd: extractedRoot,
-    env: {
-      ...process.env,
-      OBSIDIAN_MCP_STANDALONE_FIXTURE: "1",
-    },
+    env: standaloneEnv,
   });
+  assert.match(testOutput, /^# tests [1-9]\d*$/m, "standalone npm test must report a non-zero test count");
 
   await run(process.execPath, ["scripts/release.mjs", "--revision", revision], {
     cwd: extractedRoot,
-    env: {
-      ...process.env,
-      OBSIDIAN_MCP_STANDALONE_FIXTURE: "1",
-    },
+    env: standaloneEnv,
   });
 
   const releaseEntries = await readdir(join(extractedRoot, "release"));
