@@ -5,7 +5,7 @@ import { createServer as createHttpServer } from "node:http";
 import { WebStandardStreamableHTTPServerTransport, validateHostHeader } from "@modelcontextprotocol/server";
 import { integerSetting } from "./settings.mjs";
 import {
-  childTerminationGraceMs, closeActiveChildren, createServer, subprocessTimeoutSettings, subprocessTimeouts,
+  childTerminationGraceMs, closeActiveChildren, createServer, helperDiagnostic, subprocessTimeoutSettings, subprocessTimeouts,
 } from "./stdio.mjs";
 
 const protocolVersions = ["2025-11-25"];
@@ -586,11 +586,15 @@ async function sendWebResponse(response, res, maximumBytes, signal) {
 }
 
 function sendBoundaryError(error, res) {
+  const diagnostic = error?.[helperDiagnostic];
+  if (diagnostic) {
+    process.stderr.write(`mcp-http-error ${JSON.stringify({ code: "CONFIG_INVALID", detail: diagnostic })}\n`);
+    const detail = "HELPER_UNAVAILABLE";
+    return sendWebResponse(jsonResponse(500, -32603, detail, {}, { code: "CONFIG_INVALID", detail }), res, 64 * 1024);
+  }
   const response = error instanceof HttpBoundaryError
     ? jsonResponse(error.status, error.code, error.message, error.status === 405 ? { Allow: "GET, POST, DELETE" } : {})
-    : error?.code === "CONFIG_INVALID" && typeof error?.publicDetail === "string"
-      ? jsonResponse(500, -32603, error.publicDetail, {}, { code: error.code, detail: error.publicDetail })
-      : jsonResponse(500, -32603, "Internal server error");
+    : jsonResponse(500, -32603, "Internal server error");
   return sendWebResponse(response, res, 64 * 1024);
 }
 

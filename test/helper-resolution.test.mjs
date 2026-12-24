@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHmac } from "node:crypto";
-import { copyFile, mkdir, mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
@@ -14,7 +14,7 @@ const issuer = "https://issuer.example";
 const audience = "claude-obsidian";
 
 async function createIsolatedLayout() {
-  const root = await mkdtemp(join(tmpdir(), `mcp-no-helpers-${"x".repeat(190)}-`));
+  const root = await mkdtemp(join(await realpath(tmpdir()), `mcp-no-helpers-${"x".repeat(190)}-`));
   const serverDir = join(root, "server");
   const vaultDir = join(root, "vault");
   const repoDir = join(root, "repo");
@@ -157,8 +157,10 @@ function startHttp(entrypoint, startupTimeout = 5000) {
   const ready = new Promise((resolveReady, rejectReady) => {
     const timer = setTimeout(() => rejectReady(new Error("timed out waiting for HTTP readiness")), startupTimeout);
     child.stderr.setEncoding("utf8");
-    const onStderr = (chunk) => {
+    child.stderr.on("data", (chunk) => {
       stderr += chunk;
+    });
+    const onStderr = () => {
       const match = stderr.match(/mcp-http-listening (http:\/\/[^\s]+)/);
       if (match) resolveReady(match[1]);
     };
@@ -172,7 +174,7 @@ function startHttp(entrypoint, startupTimeout = 5000) {
       child.stderr.off("data", onStderr);
     };
   }).finally(() => cleanup());
-  return { child, ready };
+  return { child, ready, stderr: () => stderr };
 }
 
 for (const [name, source, error] of [
@@ -242,7 +244,7 @@ test("stdio uses the stable config when the literal override is missing", async 
   assert.equal(response.result?.contents[0]?.text, "Stable vault note");
 });
 
-test("HTTP initialize without --vault names missing resolve-config.sh", async (t) => {
+test("HTTP initialize reports an unavailable helper and logs its full path to stderr", async (t) => {
   const layout = await createIsolatedLayout();
   t.after(async () => {
     await rm(layout.root, { recursive: true, force: true });
@@ -266,11 +268,18 @@ test("HTTP initialize without --vault names missing resolve-config.sh", async (t
   assert.equal(response.status, 500);
   const body = await response.json();
   const expectedPath = layout.expectedHelper("lib", "resolve-config.sh");
-  assert.equal(body.error?.code, -32603);
-  assert.notEqual(body.error?.message, "Internal server error");
-  assert.equal(body.error?.data?.code, "CONFIG_INVALID");
-  assert.ok(body.error?.message?.includes(expectedPath), `expected ${expectedPath} in ${body.error?.message}`);
-  assert.ok(body.error?.data?.detail?.includes(expectedPath), `expected ${expectedPath} in ${body.error?.data?.detail}`);
+  assert.deepEqual(body.error, {
+    code: -32603,
+    message: "HELPER_UNAVAILABLE",
+    data: { code: "CONFIG_INVALID", detail: "HELPER_UNAVAILABLE" },
+  });
+  await stopChild(server.child, { graceful: (c) => c.kill("SIGTERM") });
+  const diagnostic = server.stderr().split("\n").find((line) => line.startsWith("mcp-http-error "));
+  assert.ok(diagnostic, server.stderr());
+  assert.deepEqual(JSON.parse(diagnostic.slice("mcp-http-error ".length)), {
+    code: "CONFIG_INVALID",
+    detail: `Required helper script is missing: ${expectedPath}`,
+  });
 });
 
 for (const [condition, diagnostic] of [["directory", "is not a file"], ["symlink loop", "could not be inspected"]]) {
