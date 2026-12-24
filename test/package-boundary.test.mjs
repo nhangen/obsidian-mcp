@@ -986,6 +986,14 @@ test("extracted package builds, tests, and runs without sibling plugin or repo",
   }
 
   const fixture = await mkdtemp(join(tmpdir(), "mcp-standalone-extracted-"));
+  let stopServer;
+  t.after(async () => {
+    try {
+      await stopServer?.();
+    } finally {
+      await rm(fixture, { recursive: true, force: true });
+    }
+  });
   const extractedRoot = join(fixture, "obsidian-mcp");
   const vault = join(fixture, "vault");
   const config = join(fixture, "obsidian.local.md");
@@ -1076,10 +1084,9 @@ test("extracted package builds, tests, and runs without sibling plugin or repo",
     stdio: ["pipe", "pipe", "pipe"],
   });
   const output = collectOutput(child);
-  t.after(async () => {
+  stopServer = async () => {
     if (child.exitCode === null) await close(child, output);
-    await rm(fixture, { recursive: true, force: true });
-  });
+  };
 
   await initialize(child, output);
   child.stdin.write(`${JSON.stringify({
