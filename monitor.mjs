@@ -265,7 +265,8 @@ async function checkHealth() {
       } catch (cleanupError) {
         if (!primaryError) throw cleanupError;
         const primaryMessage = primaryError instanceof Error ? primaryError.message : "health check failed";
-        throw new AggregateError([primaryError, cleanupError], `${primaryMessage}. ${cleanupError.message}`);
+        const cause = primaryError.cause ?? cleanupError.cause;
+        throw new AggregateError([primaryError, cleanupError], `${primaryMessage}. ${cleanupError.message}`, { cause });
       }
     }
   }

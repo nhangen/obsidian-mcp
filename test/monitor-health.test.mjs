@@ -182,7 +182,7 @@ test("monitor health check rejects incomplete initialize response and cleans up 
   assert.equal(requests[3].method, "DELETE");
 });
 
-test("monitor saves only the immediate health failure cause message", async (t) => {
+async function readSavedState(t, state) {
   const directory = await mkdtemp(join(tmpdir(), "monitor-state-"));
   const path = join(directory, "monitor.json");
   const previousPath = process.env.MCP_MONITOR_STATE_PATH;
@@ -192,7 +192,11 @@ test("monitor saves only the immediate health failure cause message", async (t) 
     else process.env.MCP_MONITOR_STATE_PATH = previousPath;
     await rm(directory, { recursive: true, force: true });
   });
+  await writeState(state);
+  return JSON.parse(await readFile(path, "utf8"));
+}
 
+test("monitor saves only the immediate health failure cause message", async (t) => {
   const cause = new Error("terminated", { cause: new Error("nested detail") });
   cause.headers = { "x-fixture": "header value" };
   cause.body = "response body";
@@ -202,8 +206,7 @@ test("monitor saves only the immediate health failure cause message", async (t) 
     },
     usageReader: async () => ({ window_minutes: 15 }),
   });
-  await writeState(state);
-  assert.deepEqual(JSON.parse(await readFile(path, "utf8")), {
+  assert.deepEqual(await readSavedState(t, state), {
     status: "failed",
     window_minutes: 15,
     error: "health response body could not be read",
@@ -402,6 +405,18 @@ test("monitor preserves validation and cleanup failures", async (t) => {
       assert.equal(requests[1].headers["mcp-session-id"], sessionId);
     });
   }
+});
+
+test("monitor saves the cleanup cause when initialization also fails", async (t) => {
+  const { requests } = await startFixtureServer(t, validResponse({ id: 2 }), { interruptCleanup: true });
+  const state = await collectState({ usageReader: async () => ({ window_minutes: 15 }) });
+  assert.deepEqual(await readSavedState(t, state), {
+    status: "failed",
+    window_minutes: 15,
+    error: "health response had invalid JSON-RPC envelope. health session cleanup response could not be read",
+    cause: "terminated",
+  });
+  assert.deepEqual(requests.map(({ method }) => method), ["POST", "DELETE"]);
 });
 
 test("monitor health check reassembles chunked initialize responses", async (t) => {
