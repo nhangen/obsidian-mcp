@@ -11192,6 +11192,26 @@ raise SystemExit(namespace['main']())
             [self.head()],
         )
 
+    def test_unjournaled_watch_miss_survives_project_turn_rollover(self):
+        path = self.stop_watched_then_two_commits()
+        journal = self.home / "watch-resolutions.jsonl"
+        journal.touch(mode=0o644)
+        journal.chmod(0o644)
+        self.hook("Stop", stop_hook_active=True)
+        [miss] = self.watched_state()["watch_misses"]
+        self.assertIs(miss["journaled"], False)
+
+        result = self.cli(
+            "hook", "--home", str(self.home),
+            payload=dict(self.event("UserPromptSubmit", prompt="Next work"), turn_id="turn-2"),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        state = json.loads(path.read_bytes())
+        self.assertEqual(state["turn"], "turn-2")
+        self.assertEqual(state.get("watch_misses"), [miss])
+        self.assertTrue(self.load_native().has_commit_or_snapshot_evidence(state))
+        self.assertEqual(journal.read_text(), "")
+
     def test_stop_watch_miss_write_failure_preserves_state_and_retries(self):
         self.stop_watched_then_two_commits()
         before = self.watched_state()["git_watch"]

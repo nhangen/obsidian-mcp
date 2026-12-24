@@ -2343,6 +2343,46 @@ def valid_transcript_rebind_history(value):
     return True
 
 
+def valid_unjournaled_watch_miss(record):
+    return (
+        isinstance(record, dict)
+        and set(record)
+        == {"snapshot", "before", "observed_head", "source", "status", "journaled"}
+        and isinstance(record["snapshot"], str)
+        and bool(record["snapshot"])
+        and isinstance(record["before"], dict)
+        and (
+            record["observed_head"] is None
+            or (
+                isinstance(record["observed_head"], str)
+                and HASH.fullmatch(record["observed_head"]) is not None
+            )
+        )
+        and record["source"] == "watcher"
+        and record["status"] == "not_captured"
+        and record["journaled"] is False
+    )
+
+
+def carried_watch_misses(state):
+    misses = (state or {}).get("watch_misses")
+    if not isinstance(misses, list):
+        return []
+    unjournaled = [
+        record
+        for record in misses
+        if isinstance(record, dict) and record.get("journaled") is False
+    ]
+    valid = [record for record in unjournaled if valid_unjournaled_watch_miss(record)]
+    discarded = len(unjournaled) - len(valid)
+    if discarded:
+        print(
+            f"Discarded {discarded} malformed unjournaled watcher miss record(s)",
+            file=sys.stderr,
+        )
+    return valid[-MAX_PENDING:]
+
+
 def validate_initial_state(profile, session, state):
     if not isinstance(state, dict) or not isinstance(state.get("session_save"), dict):
         raise NativeError("ENROLLMENT_PUBLICATION_INVALID")
@@ -2368,6 +2408,14 @@ def validate_initial_state(profile, session, state):
         or not valid_transcript_rebind_history(state["transcript_rebinds"])
     ):
         raise NativeError("ENROLLMENT_PUBLICATION_INVALID")
+    if "watch_misses" in state:
+        misses = state["watch_misses"]
+        if (
+            not isinstance(misses, list)
+            or not 1 <= len(misses) <= MAX_PENDING
+            or not all(valid_unjournaled_watch_miss(record) for record in misses)
+        ):
+            raise NativeError("ENROLLMENT_PUBLICATION_INVALID")
     if (
         not capture_identity_valid(profile, turn, transcript)
         or not isinstance(date, str)
@@ -2375,7 +2423,7 @@ def validate_initial_state(profile, session, state):
         or {
             key: value
             for key, value in state.items()
-            if key not in ("git_watch", "outside_commits", "transcript_rebinds")
+            if key not in ("git_watch", "outside_commits", "transcript_rebinds", "watch_misses")
         }
         != initial_session_state(profile, session, turn, transcript, date=date)
     ):
@@ -5009,6 +5057,7 @@ def engine_hook(home, profile, event):
                     if outside_open(entry)
                 }
                 transcript_rebinds = state.get("transcript_rebinds") if state else None
+                unjournaled_misses = carried_watch_misses(state)
                 state = initial_session_state(
                     profile,
                     session,
@@ -5023,6 +5072,8 @@ def engine_hook(home, profile, event):
                     state["outside_commits"] = carried
                 if transcript_rebinds:
                     state["transcript_rebinds"] = transcript_rebinds
+                if unjournaled_misses:
+                    state["watch_misses"] = unjournaled_misses
                 if mode == "git":
                     try:
                         state["git_watch"] = unresolved_watch or git_position(
