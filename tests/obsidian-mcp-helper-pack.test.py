@@ -295,49 +295,49 @@ class PackerHelperValidationTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "mislabels platform"):
             packer.validate_helper_vendor(files)
 
-    def test_rejects_repeated_platform_path_earlier_then_later(self):
+    def test_rejects_repeated_platform_path_valid_then_forged(self):
         packer = self.load_packer()
         files = self.files_from_vendor(packer)
 
         def change(provenance):
             platforms = provenance["build"]["platforms"]
-            platforms.append(dict(platforms[0]))
+            platforms.append(dict(platforms[0], sha256="0" * 64))
 
         self.forged_provenance(files, change)
         with self.assertRaisesRegex(ValueError, "repeated platform path"):
             packer.validate_helper_vendor(files)
 
-    def test_rejects_repeated_platform_path_later_then_earlier(self):
+    def test_rejects_repeated_platform_path_forged_then_valid(self):
         packer = self.load_packer()
         files = self.files_from_vendor(packer)
 
         def change(provenance):
             platforms = provenance["build"]["platforms"]
-            platforms.insert(0, dict(platforms[-1]))
+            platforms.insert(0, dict(platforms[-1], sha256="0" * 64))
 
         self.forged_provenance(files, change)
         with self.assertRaisesRegex(ValueError, "repeated platform path"):
             packer.validate_helper_vendor(files)
 
-    def test_rejects_repeated_license_path_earlier_then_later(self):
+    def test_rejects_repeated_license_path_valid_then_forged(self):
         packer = self.load_packer()
         files = self.files_from_vendor(packer)
 
         def change(provenance):
             licenses = provenance["licenses"]
-            licenses.append(dict(licenses[0]))
+            licenses.append(dict(licenses[0], sha256="0" * 64))
 
         self.forged_provenance(files, change)
         with self.assertRaisesRegex(ValueError, "repeated license path"):
             packer.validate_helper_vendor(files)
 
-    def test_rejects_repeated_license_path_later_then_earlier(self):
+    def test_rejects_repeated_license_path_forged_then_valid(self):
         packer = self.load_packer()
         files = self.files_from_vendor(packer)
 
         def change(provenance):
             licenses = provenance["licenses"]
-            licenses.insert(0, dict(licenses[-1]))
+            licenses.insert(0, dict(licenses[-1], sha256="0" * 64))
 
         self.forged_provenance(files, change)
         with self.assertRaisesRegex(ValueError, "repeated license path"):
