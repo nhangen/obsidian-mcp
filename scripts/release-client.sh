@@ -29,6 +29,15 @@ for field, filename in (("asset", "server.tgz"), ("metadata", "server.json")):
     digest = hashlib.sha256((work_dir / filename).read_bytes()).hexdigest()
     if digest != release[field]["sha256"]:
         sys.exit(f"ERROR: pinned server {field} digest does not match the catalog")
+
+metadata = json.loads((work_dir / "server.json").read_bytes())
+for field, actual, expected in (
+    ("release_tag", metadata["release_tag"], release["tag"]),
+    ("source_commit", metadata["source_commit"], release["sourceCommit"]),
+    ("artifact.sha256", metadata["artifact"]["sha256"], release["asset"]["sha256"]),
+):
+    if actual != expected:
+        sys.exit(f"ERROR: pinned server metadata {field} does not match the catalog")
 PY
 tar -xOzf "${WORK_DIR}/server.tgz" package/contract.json > "${WORK_DIR}/contract.json"
 bash "${REPO_ROOT}/scripts/check-released-contract.sh" --require-exact \

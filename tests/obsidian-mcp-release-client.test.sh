@@ -16,13 +16,15 @@ catalog="$tmp/repo/packages/client/catalog.json"
 printf '%s\n' '{"contractVersion":"0.1.9"}' > "$tmp/package/contract.json"
 contract_sha=$(shasum -a 256 < "$tmp/package/contract.json" | cut -d ' ' -f1)
 tar -czf "$tmp/server.tgz" -C "$tmp" package
-jq -n --arg sha "$contract_sha" '{contract_sha256: $sha}' > "$tmp/server.json"
 asset_sha=$(shasum -a 256 < "$tmp/server.tgz" | cut -d ' ' -f1)
+jq -n --arg sha "$contract_sha" --arg asset "$asset_sha" '{
+  contract_sha256: $sha, release_tag: "mcp-v9.9.9", source_commit: ("a" * 40), artifact: {sha256: $asset}
+}' > "$tmp/server.json"
 metadata_sha=$(shasum -a 256 < "$tmp/server.json" | cut -d ' ' -f1)
 jq -n --arg contract "$contract_sha" --arg asset "$asset_sha" --arg metadata "$metadata_sha" '{
   contract: {contractVersion: "0.1.9", sha256: $contract},
   release: {
-    tag: "mcp-v9.9.9",
+    tag: "mcp-v9.9.9", sourceCommit: ("a" * 40),
     asset: {url: "https://example.invalid/server.tgz", sha256: $asset},
     metadata: {url: "https://example.invalid/server.json", sha256: $metadata}
   }
@@ -106,6 +108,28 @@ no_leftovers "missing pin"
 if run FAKE_NO_SHA=1 > "$tmp/out" 2>&1; then fail "missing sha line should fail"; fi
 grep -q 'could not extract release sha256' "$tmp/out" || fail "sha reason missing: $(cat "$tmp/out")"
 no_leftovers "missing sha"
+
+reject_before_pack() {
+  local diagnostic=$1
+  if run > "$tmp/out" 2>&1; then fail "expected release failure: $diagnostic"; fi
+  grep -Fq "$diagnostic" "$tmp/out" || fail "missing diagnostic: $(cat "$tmp/out")"
+  if grep -q 'Packing client bundle' "$tmp/out"; then fail "validation failure reached the packer"; fi
+  no_leftovers "$diagnostic"
+}
+
+cp "$catalog" "$tmp/original-catalog.json"
+cp "$tmp/server.json" "$tmp/original-metadata.json"
+jq '.release.metadata.sha256 = ("f" * 64)' "$tmp/original-catalog.json" > "$catalog"
+reject_before_pack 'pinned server metadata digest does not match the catalog'
+
+for field in release_tag source_commit artifact.sha256; do
+  jq --arg field "$field" 'setpath($field | split("."); "mismatch")' "$tmp/original-metadata.json" > "$tmp/server.json"
+  wrong_identity_sha=$(shasum -a 256 < "$tmp/server.json" | cut -d ' ' -f1)
+  jq --arg sha "$wrong_identity_sha" '.release.metadata.sha256 = $sha' "$tmp/original-catalog.json" > "$catalog"
+  reject_before_pack "pinned server metadata $field does not match the catalog"
+done
+mv "$tmp/original-catalog.json" "$catalog"
+mv "$tmp/original-metadata.json" "$tmp/server.json"
 
 jq '.release.asset.sha256 = null' "$catalog" > "$tmp/new-catalog.json"
 mv "$tmp/new-catalog.json" "$catalog"
