@@ -69,7 +69,7 @@ case "$*" in
   *empty-key*) exit 0 ;;
   *missing-output*) exit 0 ;;
   *Pipe\\ Error*) printf '{"status":"committed","request_id":"request-pipe-error","idempotency_key":"pipe-error-key","path":"Inbox/Pipe Error.md","affected_paths":["Inbox/Pipe Error.md","Inbox/INDEX.md"],"warnings":[],"recovery":{"required":false,"action":""},"error_code":null,"retryable":false}\\n'; exit 0 ;;
-  *overflow-key*) head -c 65537 /dev/zero | tr '\\0' x >&2; exit 1 ;;
+  *overflow-key*) printf 'keeper: warning: stub warning\\n' >&2; head -c 65537 /dev/zero | tr '\\0' x >&2; exit 1 ;;
   *malformed-key*) printf 'not-json\\n'; exit 0 ;;
   *multiple-key*) printf '%s\\n%s\\n' '{"status":"failed"}' '{"status":"failed"}'; exit 1 ;;
   *unknown-key*) printf '{"status":"mystery"}\\n'; exit 0 ;;
@@ -202,6 +202,7 @@ exit 9
   assert.equal(overflowResult.status, "partial");
   assert.equal(overflowResult.recovery.required, true);
   assert.equal(overflowResult.retryable, true);
+  assert.deepEqual(overflowResult.warnings, ["stub warning", "keeper exceeded output limit"]);
 });
 
 // A keeper stopped after it wrote the note: what the adapter reports depends on

@@ -206,7 +206,7 @@ keeper_with_lock() {
   KEEPER_DEFER_OUTPUT=1
   if "$@"; then rc=0; else rc=$?; fi
   if ! keeper_lock_release "$lock"; then
-    printf 'keeper: warning — local write lock release failed; manual cleanup may be required\n' >&2
+    printf 'keeper: warning: local write lock release failed; manual cleanup may be required\n' >&2
     KEEPER_WARNINGS="${KEEPER_WARNINGS:-}${KEEPER_WARNINGS:+$'\n'}local write lock release failed; manual cleanup may be required"
   fi
   if [ "${KEEPER_CRASH_AFTER_LOCK:-0}" = 1 ]; then
