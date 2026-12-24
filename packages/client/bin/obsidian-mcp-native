@@ -6665,7 +6665,7 @@ class BackfillMcpClient:
                 continue
             try:
                 msg = json.loads(line)
-            except ValueError:
+            except (ValueError, RecursionError):
                 return {"error": {"message": "MCP server sent invalid JSON"}}
             if not isinstance(msg, dict):
                 return {"error": {"message": "MCP server sent a non-object message"}}
