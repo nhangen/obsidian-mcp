@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 
-import { checkHealth, collectState } from "../monitor.mjs";
+import { checkHealth, collectState, writeState } from "../monitor.mjs";
 
 const MONITOR_ENV_KEYS = [
   "MCP_MONITOR_URL",
@@ -168,9 +171,39 @@ test("monitor health check rejects incomplete initialize response and cleans up 
   });
   assert.equal(state.status, "failed");
   assert.match(state.error, /invalid JSON-RPC envelope/);
+  assert.equal(Object.hasOwn(state, "cause"), false);
   assert.equal(state.protocol_version, undefined);
   assert.equal(requests.length, 4);
   assert.equal(requests[3].method, "DELETE");
+});
+
+test("monitor saves only the immediate health failure cause message", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "monitor-state-"));
+  const path = join(directory, "monitor.json");
+  const previousPath = process.env.MCP_MONITOR_STATE_PATH;
+  process.env.MCP_MONITOR_STATE_PATH = path;
+  t.after(async () => {
+    if (previousPath === undefined) delete process.env.MCP_MONITOR_STATE_PATH;
+    else process.env.MCP_MONITOR_STATE_PATH = previousPath;
+    await rm(directory, { recursive: true, force: true });
+  });
+
+  const cause = new Error("connection interrupted", { cause: new Error("nested detail") });
+  cause.headers = { "x-fixture": "header value" };
+  cause.body = "response body";
+  const state = await collectState({
+    healthCheck: async () => {
+      throw new Error("health response body could not be read", { cause });
+    },
+    usageReader: async () => ({ window_minutes: 15 }),
+  });
+  await writeState(state);
+  assert.deepEqual(JSON.parse(await readFile(path, "utf8")), {
+    status: "failed",
+    window_minutes: 15,
+    error: "health response body could not be read",
+    cause: "connection interrupted",
+  });
 });
 
 test("monitor health check rejects mismatched JSON-RPC envelopes and cleans up session", async (t) => {

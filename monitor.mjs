@@ -378,11 +378,13 @@ async function collectState({ healthCheck = checkHealth, usageReader = readUsage
   } catch (error) {
     failure ??= error;
   }
+  const causeMessage = failure instanceof Error ? failure.cause?.message : undefined;
   return {
     status: failure ? "failed" : "ok",
     ...(health ?? {}),
     ...(usage ?? {}),
     ...(failure ? { error: failure instanceof Error ? failure.message : "monitor failed" } : {}),
+    ...(typeof causeMessage === "string" ? { cause: causeMessage } : {}),
   };
 }
 
