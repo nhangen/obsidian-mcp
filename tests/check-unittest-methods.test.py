@@ -40,6 +40,18 @@ class CheckUnittestMethodsTest(unittest.TestCase):
         self.assertIn("exiting.test.py: suite exited during inspection", result.stderr)
         self.assertIn("misplaced.test.py:1: test_misplaced", result.stderr)
 
+    def test_rejects_test_in_shadowed_plain_class(self):
+        result = self.check_suites(
+            shadowed="import unittest\n"
+            "class Example:\n"
+            "    def test_hidden(self): pass\n"
+            "class Example(unittest.TestCase):\n"
+            "    def test_visible(self): pass\n",
+        )
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("shadowed.test.py:3: test_hidden", result.stderr)
+        self.assertIn("repeated class name Example", result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
