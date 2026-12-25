@@ -857,7 +857,9 @@ The watch has these limits:
 - A reflog reason is self-reported, so `GIT_REFLOG_ACTION` set to a listed word
   hides a commit from the watch.
 - If the check fails, the hook reports `history check unavailable` and the
-  command still runs.
+  command still runs. If the first read of a turn or a state repair fails, the
+  next check that succeeds starts from the HEAD it finds and reports the same
+  message once, because a commit made in between isn't captured.
 
 Claude Code ignores
 `StopFailure` output, so that event returns nothing and capture state is kept;
