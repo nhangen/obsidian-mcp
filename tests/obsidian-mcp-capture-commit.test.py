@@ -78,6 +78,8 @@ for line in sys.stdin:
     elif request.get("method") == "tools/list":
         if scenario == "exit-on-tools-list":
             sys.exit(64)
+        if scenario == "stdin-closed-after-tools-list":
+            os.close(0)
         if scenario == "stdout-closed-on-tools-list":
             os.close(1)
             time.sleep(60)
@@ -96,6 +98,8 @@ for line in sys.stdin:
             tool["inputSchema"] = {"type":"object"}
         tools = {"no-tool": [], "duplicate-tool": [tool, tool], "tools-not-list": {}}.get(scenario, [tool])
         send({"jsonrpc":"2.0","id":request["id"],"result":{"tools":tools}})
+        if scenario == "stdin-closed-after-tools-list":
+            os._exit(64)
     elif request.get("method") == "tools/call":
         arguments = request["params"]["arguments"]
         with Path(os.environ["FAKE_CALLS"]).open("a") as handle:
@@ -878,10 +882,13 @@ class CaptureCommitTest(unittest.TestCase):
         self.assertFalse(self.calls.exists())
 
     def test_launcher_exit_after_dispatch_stays_ambiguous(self):
-        result = self.run_capture(self.event(), scenario="exit-after-dispatch")
-        envelope = self.failure_envelope(result)
-        self.assertEqual(envelope["status"], "ambiguous")
-        self.assertEqual(envelope["client_error"], "BRIDGE_PROTOCOL")
+        for scenario in ("exit-after-dispatch", "stdin-closed-after-tools-list"):
+            with self.subTest(scenario=scenario):
+                result = self.run_capture(self.event(), scenario=scenario)
+                envelope = self.failure_envelope(result)
+                self.assertEqual(envelope["status"], "ambiguous")
+                self.assertEqual(envelope["client_error"], "BRIDGE_PROTOCOL")
+                self.assertNotIn("detail", envelope)
 
     def test_diagnostics_never_echo_bridge_or_context_secrets(self):
         secret = "do-not-print-this-secret"
