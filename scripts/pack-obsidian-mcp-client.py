@@ -141,8 +141,8 @@ def unique_object(pairs):
 def read_json_object(data: bytes, label: str) -> dict:
     try:
         value = json.loads(data, object_pairs_hook=unique_object)
-    except (ValueError, RecursionError):
-        fail(f"{label} is not valid JSON")
+    except (ValueError, RecursionError) as error:
+        fail(f"{label} is not valid JSON: {error}")
     if not isinstance(value, dict):
         fail(f"{label} must be a JSON object")
     return value

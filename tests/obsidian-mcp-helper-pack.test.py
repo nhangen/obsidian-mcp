@@ -535,7 +535,9 @@ class PackerHelperValidationTest(unittest.TestCase):
             provenance.write_bytes(original.replace(b'{', b'{"licenses": [{"path": "evil"}],', 1))
             result = pack(output)
             self.assertEqual(result.returncode, 64, result.stderr)
-            self.assertIn("BUILD-PROVENANCE.json is not valid JSON", result.stderr)
+            self.assertIn(
+                "BUILD-PROVENANCE.json is not valid JSON: repeated JSON key", result.stderr
+            )
             self.assertNotIn("Traceback", result.stderr)
             self.assertFalse(output.exists())
 
