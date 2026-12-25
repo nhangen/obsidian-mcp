@@ -129,6 +129,13 @@ class NativeError(Exception):
     pass
 
 
+class WatchNoticeError(NativeError):
+    def __init__(self, code, notices):
+        self.code = code
+        self.notices = tuple(notices)
+        super().__init__("; ".join([code, *self.notices]).rstrip("."))
+
+
 class ShellParseError(NativeError):
     """A shell command cannot be analyzed with the supported grammar."""
 
@@ -2761,9 +2768,10 @@ def user_hook(home, profile, event):
                 if event.get("hook_event_name") == "UserPromptSubmit":
                     record["paused"] = True
                     atomic_write(path, encode(record))
+                    code = error.code if isinstance(error, WatchNoticeError) else str(error)
                     if (
                         isinstance(error, NativeError)
-                        and str(error) == "PREVIOUS_CAPTURE_UNRESOLVED"
+                        and code == "PREVIOUS_CAPTURE_UNRESOLVED"
                     ):
                         with state_lock(child, session) as (retained, _):
                             normalize_host_event(descriptor, event, retained)
@@ -2775,6 +2783,8 @@ def user_hook(home, profile, event):
                                 retained=True,
                                 offer_add_commit=project_mode(descriptor) == "git",
                             )
+                        if isinstance(error, WatchNoticeError):
+                            guidance = "\n".join([guidance, *error.notices])
                         return context(
                             "UserPromptSubmit",
                             "Obsidian capture advisory: PREVIOUS_CAPTURE_UNRESOLVED; "
@@ -4958,7 +4968,7 @@ def engine_hook(home, profile, event):
             raise
         # The baseline is already saved, so no later check repeats the notice.
         code = str(error) if isinstance(error, NativeError) else type(error).__name__
-        raise NativeError("; ".join([code, *notices]).rstrip(".")) from error
+        raise WatchNoticeError(code, notices) from error
     if notices:
         specific = result.setdefault(
             "hookSpecificOutput", {"hookEventName": event.get("hook_event_name")}
