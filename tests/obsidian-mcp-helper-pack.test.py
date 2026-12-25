@@ -466,7 +466,7 @@ class PackerHelperValidationTest(unittest.TestCase):
                     self.assertNotIn("Traceback", result.stderr)
                     self.assertFalse(output.exists())
 
-    def test_cli_refuses_repeated_paths_and_writes_no_release_metadata(self):
+    def test_cli_refuses_repeated_keys_and_paths_and_writes_no_release_metadata(self):
         with tempfile.TemporaryDirectory(prefix="helper-pack-repeated-") as directory:
             root = Path(directory)
             fixture = root / "repo"
@@ -528,6 +528,14 @@ class PackerHelperValidationTest(unittest.TestCase):
                 provenance.write_bytes(original)
             self.assertEqual(result.returncode, 64, result.stderr)
             self.assertIn("repeated license path", result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+            self.assertFalse(output.exists())
+
+            output = root / "rejected-bundle-keys"
+            provenance.write_bytes(original.replace(b'{', b'{"licenses": [{"path": "evil"}],', 1))
+            result = pack(output)
+            self.assertEqual(result.returncode, 64, result.stderr)
+            self.assertIn("BUILD-PROVENANCE.json is not valid JSON", result.stderr)
             self.assertNotIn("Traceback", result.stderr)
             self.assertFalse(output.exists())
 

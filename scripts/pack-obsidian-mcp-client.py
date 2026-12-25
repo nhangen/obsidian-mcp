@@ -129,9 +129,18 @@ def bundled_server_bytes(path: Path) -> bytes:
     return contents
 
 
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            fail("repeated JSON key")
+        result[key] = value
+    return result
+
+
 def read_json_object(data: bytes, label: str) -> dict:
     try:
-        value = json.loads(data)
+        value = json.loads(data, object_pairs_hook=unique_object)
     except (ValueError, RecursionError):
         fail(f"{label} is not valid JSON")
     if not isinstance(value, dict):
