@@ -8635,10 +8635,8 @@ module.hook(home, descriptor, json.loads(event))
         native = self.load_native()
         home, profile = native.load_profile(self.home)
         idle = self.state_paths()[0]
-        pending = json.loads(idle.read_bytes())
-        pending["disposition"] = "pending"
-        pending_bytes = json.dumps(pending).encode()
-        idle.write_bytes(pending_bytes)
+        pending_bytes = idle.read_bytes()
+        self.assertEqual(json.loads(pending_bytes)["disposition"], "pending")
         with mock.patch.object(native, "MAX_DRAIN_SESSIONS", 1):
             admitted = native.hook(
                 home,
@@ -8657,6 +8655,41 @@ module.hook(home, descriptor, json.loads(event))
         self.assertNotIn("decision", output)
         self.assertIn("DRAIN_SESSION_LIMIT", json.dumps(output))
         self.assertEqual(len(list((self.home / "bindings").iterdir())), 2)
+
+    def test_unresolved_work_without_a_started_write_still_uses_the_budget(self):
+        self.configure()
+        self.hook("UserPromptSubmit", prompt="work")
+        native = self.load_native()
+        home, profile = native.load_profile(self.home)
+        [path] = self.state_paths()
+        idle = json.loads(path.read_bytes())
+        self.assertNotIn("session_in_flight", idle)
+        unresolved = {
+            "commit snapshot": {
+                "snapshots": {"0" * 64: {"call": "commit", "command": "git commit"}}
+            },
+            "save request": {"session_request": self.session_arguments(path)},
+        }
+        for name, fields in unresolved.items():
+            with self.subTest(name):
+                path.write_bytes(json.dumps(dict(idle, **fields)).encode())
+                for limit, refused in ((1, True), (2, False)):
+                    with mock.patch.object(native, "MAX_DRAIN_SESSIONS", limit):
+                        output = native.hook(
+                            home,
+                            profile,
+                            self.event(
+                                "UserPromptSubmit",
+                                session_id=name.replace(" ", "-"),
+                                prompt="work",
+                            ),
+                        )
+                    self.assertEqual(
+                        "DRAIN_SESSION_LIMIT" in json.dumps(output), refused
+                    )
+                    self.assertEqual(
+                        "obsidian_keeper_save" in json.dumps(output), not refused
+                    )
 
     def test_missing_enrolled_state_or_unknown_parent_state_is_not_drained(self):
         self.configure()
