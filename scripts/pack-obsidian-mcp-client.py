@@ -129,11 +129,20 @@ def bundled_server_bytes(path: Path) -> bytes:
     return contents
 
 
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            fail("repeated JSON key")
+        result[key] = value
+    return result
+
+
 def read_json_object(data: bytes, label: str) -> dict:
     try:
-        value = json.loads(data)
-    except (ValueError, RecursionError):
-        fail(f"{label} is not valid JSON")
+        value = json.loads(data, object_pairs_hook=unique_object)
+    except (ValueError, RecursionError) as error:
+        fail(f"{label} is not valid JSON: {error}")
     if not isinstance(value, dict):
         fail(f"{label} must be a JSON object")
     return value
@@ -381,6 +390,8 @@ def source_files(catalog_path: Path, contract_path: Path) -> dict[str, bytes]:
             != contents
         ):
             fail(f"bundle source changed during verification: {relative}")
+        if relative.endswith(".json"):
+            read_json_object(contents, relative)
     files.update(verified_vendor)
     manifest["pinnedServer"] = server_reference(catalog, contract_bytes)
     files["contract.json"] = contract_bytes

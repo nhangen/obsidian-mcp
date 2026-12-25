@@ -466,7 +466,7 @@ class PackerHelperValidationTest(unittest.TestCase):
                     self.assertNotIn("Traceback", result.stderr)
                     self.assertFalse(output.exists())
 
-    def test_cli_refuses_repeated_paths_and_writes_no_release_metadata(self):
+    def test_cli_refuses_repeated_keys_and_paths_and_writes_no_release_metadata(self):
         with tempfile.TemporaryDirectory(prefix="helper-pack-repeated-") as directory:
             root = Path(directory)
             fixture = root / "repo"
@@ -531,6 +531,36 @@ class PackerHelperValidationTest(unittest.TestCase):
             self.assertNotIn("Traceback", result.stderr)
             self.assertFalse(output.exists())
 
+            output = root / "rejected-bundle-keys"
+            provenance.write_bytes(original.replace(b'{', b'{"licenses": [{"path": "evil"}],', 1))
+            result = pack(output)
+            self.assertEqual(result.returncode, 64, result.stderr)
+            self.assertIn(
+                "BUILD-PROVENANCE.json is not valid JSON: repeated JSON key", result.stderr
+            )
+            self.assertNotIn("Traceback", result.stderr)
+            self.assertFalse(output.exists())
+            provenance.write_bytes(original)
+
+            output = root / "rejected-bundle-bridge-keys"
+            bridge = client / "vendor/mcp-remote-read/provenance.json"
+            original = bridge.read_bytes()
+            changed = original.replace(b'{', b'{"package": "evil",', 1)
+            bridge.write_bytes(changed)
+            old_pin, new_pin = (hashlib.sha256(data).hexdigest() for data in (original, changed))
+            for name in ("manifest.json", "catalog.json"):
+                text = (client / name).read_text(encoding="utf-8")
+                self.assertIn(old_pin, text)
+                (client / name).write_text(text.replace(old_pin, new_pin), encoding="utf-8")
+            result = pack(output)
+            self.assertEqual(result.returncode, 64, result.stderr)
+            self.assertIn(
+                "mcp-remote-read/provenance.json is not valid JSON: repeated JSON key",
+                result.stderr,
+            )
+            self.assertNotIn("Traceback", result.stderr)
+            self.assertFalse(output.exists())
+
     def test_read_json_object_validates_mapping_shape(self):
         packer = self.load_packer()
         self.assertEqual(
@@ -543,6 +573,8 @@ class PackerHelperValidationTest(unittest.TestCase):
             packer.read_json_object(b'"string"', "test")
         with self.assertRaisesRegex(ValueError, "test is not valid JSON"):
             packer.read_json_object(b"not json", "test")
+        with self.assertRaisesRegex(ValueError, "repeated JSON key"):
+            packer.read_json_object(b'{"a": {"b": 1, "b": 2}}', "test")
 
     def test_server_reference_rejects_non_mapping_inputs(self):
         packer = self.load_packer()
