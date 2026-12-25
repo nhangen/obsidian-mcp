@@ -6,6 +6,7 @@ import { dirname, join, resolve } from "node:path";
 import { execFileSync, spawn } from "node:child_process";
 import { createHmac } from "node:crypto";
 import { test } from "node:test";
+import { closeWithin, stopChild } from "./helpers/child.mjs";
 
 const packageRoot = resolve(dirname(new URL(import.meta.url).pathname), "..");
 let repositoryRoot = packageRoot;
@@ -58,39 +59,50 @@ function collectOutput(child) {
     for (const waiter of waiters.splice(0)) waiter.reject(error);
   };
   child.once("error", rejectWaiters);
-  const closed = new Promise((resolveClose) => {
-    child.once("close", (code, signal) => {
-      rejectWaiters(new Error(`stdio launcher exited before responding: ${code ?? signal}`));
-      resolveClose({ code, signal });
-    });
+  child.once("close", (code, signal) => {
+    rejectWaiters(new Error(`stdio launcher exited before responding: ${code ?? signal}`));
   });
 
   return {
-    closed,
     nextLine() {
       if (lines.length > 0) return Promise.resolve(lines.shift());
-      return new Promise((resolveLine, reject) => waiters.push({ resolve: resolveLine, reject }));
+      return new Promise((resolveLine, reject) => {
+        waiters.push({ resolve: resolveLine, reject });
+        setTimeout(() => reject(new Error(`stdio launcher sent no response within 60 s: ${stderr}`)), 60_000).unref();
+      });
     },
     get stdout() { return stdout; },
     get stderr() { return stderr; },
   };
 }
 
-function run(command, args, options) {
-  return new Promise((resolveRun, reject) => {
-    const child = spawn(command, args, { ...options, stdio: ["ignore", "pipe", "pipe"] });
-    let stdout = "";
-    let stderr = "";
-    child.stdout.setEncoding("utf8");
-    child.stderr.setEncoding("utf8");
-    child.stdout.on("data", (chunk) => { stdout += chunk; });
-    child.stderr.on("data", (chunk) => { stderr += chunk; });
-    child.once("error", reject);
-    child.once("close", (code) => {
-      if (code === 0) resolveRun({ stdout, stderr });
-      else reject(new Error(`${command} ${args.join(" ")} exited with ${code}: ${stderr || stdout}`));
-    });
-  });
+async function run(command, args, { limitMs = 120_000, ...options } = {}) {
+  // Its own process group, so a timeout also reaches descendants such as the
+  // test runner under `npm test`; survivors would keep our pipes, and this file, open.
+  // It misses commands a nested copy of this suite starts, which get their own groups.
+  const child = spawn(command, args, { ...options, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+  let stdout = "";
+  let stderr = "";
+  child.stdout.setEncoding("utf8");
+  child.stderr.setEncoding("utf8");
+  child.stdout.on("data", (chunk) => { stdout += chunk; });
+  child.stderr.on("data", (chunk) => { stderr += chunk; });
+  const label = `${command} ${args.join(" ")}`;
+  let code;
+  let signal;
+  try {
+    [code, signal] = await closeWithin(child, limitMs, label);
+  } catch (error) {
+    try {
+      if (child.pid) process.kill(-child.pid, "SIGKILL");
+    } catch {
+      // The whole group is already gone.
+    }
+    error.message += `\nstdout: ${stdout.slice(-4000)}\nstderr: ${stderr.slice(-4000)}`;
+    throw error;
+  }
+  if (code !== 0) throw new Error(`${label} exited with ${code ?? signal}: ${stderr || stdout}`);
+  return { stdout, stderr };
 }
 
 async function waitForPath(path) {
@@ -126,17 +138,37 @@ async function initialize(child, output, id = 1) {
   return response;
 }
 
-async function close(child, output) {
+async function close(child) {
   child.stdin.end();
-  let timeout;
-  const closed = await Promise.race([
-    output.closed,
-    new Promise((_, reject) => {
-      timeout = setTimeout(() => reject(new Error("stdio launcher did not stop after stdin closed")), 2000);
-    }),
-  ]).finally(() => clearTimeout(timeout));
-  assert.equal(closed.code, 0);
-  assert.equal(closed.signal, null);
+  assert.deepEqual(await closeWithin(child, 2_000, "stdio launcher after stdin closed"), [0, null]);
+}
+
+async function closeHttp(child) {
+  child.kill("SIGTERM");
+  assert.deepEqual(await closeWithin(child, 5_000, "HTTP launcher after SIGTERM"), [0, null]);
+}
+
+async function stopAndRemove(children, fixture) {
+  try {
+    await Promise.all([...children].map((child) => stopChild(child, { graceful: (c) => c.kill("SIGTERM") })));
+  } finally {
+    await rm(fixture, { recursive: true, force: true });
+  }
+}
+
+function httpReady(child) {
+  return new Promise((resolveReady, rejectReady) => {
+    let stderr = "";
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk) => {
+      stderr += chunk;
+      const match = stderr.match(/mcp-http-listening (http:\/\/127\.0\.0\.1:\d+)/);
+      if (match) resolveReady(match[1]);
+    });
+    child.once("error", rejectReady);
+    child.once("close", (code, signal) => rejectReady(new Error(`HTTP launcher exited before ready (${code ?? signal}): ${stderr}`)));
+    setTimeout(() => rejectReady(new Error(`HTTP launcher not listening after 30 s: ${stderr}`)), 30_000).unref();
+  });
 }
 
 function assertMcpOutput(output) {
@@ -157,12 +189,38 @@ function assertMcpOutput(output) {
   assert.equal(output.stderr, "");
 }
 
-test("packed tarball installs its locked runtime dependencies with npm ci", { timeout: 60_000 }, async (t) => {
-  const fixture = await mkdtemp(join(tmpdir(), "mcp-locked-install-"));
+test("run kills the whole process group when its limit expires (#171)", { timeout: 30_000 }, async (t) => {
+  const fixture = await mkdtemp(join(tmpdir(), "mcp-run-limit-"));
   t.after(() => rm(fixture, { recursive: true, force: true }));
-  await run("npm", ["pack", "--silent", "--ignore-scripts", "--pack-destination", fixture], { cwd: packageRoot });
+  const pidFile = join(fixture, "pid");
+  // The trailing `:` stops sh from exec'ing node, which would leave no grandchild.
+  const script = `echo progress; echo problem >&2; "${process.execPath}" -e 'require("fs").writeFileSync(process.argv[1], String(process.pid)); setInterval(() => {}, 1000)' "${pidFile}"; :`;
+  await assert.rejects(run("sh", ["-c", script], { limitMs: 5_000 }), /still running after 5000 ms\nstdout: progress\n\nstderr: problem\n$/);
+  const pid = Number(await readFile(pidFile, "utf8"));
+  assert.ok(pid > 0);
+  const deadline = Date.now() + 5_000;
+  let alive = true;
+  while (alive && Date.now() < deadline) {
+    try {
+      process.kill(pid, 0);
+      await new Promise((resolveWait) => setTimeout(resolveWait, 20));
+    } catch {
+      alive = false;
+    }
+  }
+  if (alive) process.kill(pid, "SIGKILL");
+  assert.equal(alive, false, "grandchild outlived the run() limit");
+});
+
+test("packed tarball installs its locked runtime dependencies with npm ci", { timeout: 60_000 }, async (t) => {
+  // Below this test's own timeout, so a stuck command is stopped and named.
+  const runDeadline = Date.now() + 55_000;
+  const fixture = await mkdtemp(join(tmpdir(), "mcp-locked-install-"));
+  const children = new Set();
+  t.after(() => stopAndRemove(children, fixture));
+  await run("npm", ["pack", "--silent", "--ignore-scripts", "--pack-destination", fixture], { cwd: packageRoot, limitMs: runDeadline - Date.now() });
   const tarball = join(fixture, (await readdir(fixture)).find((name) => name.endsWith(".tgz")));
-  await run("tar", ["-xzf", tarball, "-C", fixture], { cwd: fixture });
+  await run("tar", ["-xzf", tarball, "-C", fixture], { cwd: fixture, limitMs: runDeadline - Date.now() });
   const installedRoot = join(fixture, "package");
   const lockPath = join(installedRoot, "dist", "runtime-lock.json");
   const lock = JSON.parse(await readFile(lockPath, "utf8"));
@@ -171,7 +229,7 @@ test("packed tarball installs its locked runtime dependencies with npm ci", { ti
   assert.equal(lock.version, manifest.version);
   assert.deepEqual(lock.packages[""].dependencies, manifest.dependencies);
   await copyFile(lockPath, join(installedRoot, "package-lock.json"));
-  await run("npm", ["ci", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund"], { cwd: installedRoot });
+  await run("npm", ["ci", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund"], { cwd: installedRoot, limitMs: runDeadline - Date.now() });
   for (const [path, entry] of Object.entries(lock.packages)) {
     if (path === "" || entry.dev) continue;
     const dependency = JSON.parse(await readFile(join(installedRoot, path, "package.json"), "utf8"));
@@ -187,11 +245,11 @@ test("packed tarball installs its locked runtime dependencies with npm ci", { ti
     env: { ...process.env, OBSIDIAN_LOCAL_MD: config, MCP_STDIO_PROFILE: "read" },
     stdio: ["pipe", "pipe", "pipe"],
   });
+  children.add(child);
   const output = collectOutput(child);
-  t.after(() => { if (child.exitCode === null) child.kill("SIGKILL"); });
   const initialized = await initialize(child, output);
   assert.equal(initialized.result.serverInfo.version, manifest.version);
-  await close(child, output);
+  await close(child);
   assertMcpOutput(output);
 
   const http = spawn(process.execPath, [join(installedRoot, "dist", "http.mjs")], {
@@ -205,19 +263,8 @@ test("packed tarball installs its locked runtime dependencies with npm ci", { ti
     },
     stdio: ["ignore", "ignore", "pipe"],
   });
-  const stopped = new Promise((resolveStop) => http.once("close", resolveStop));
-  t.after(async () => { if (http.exitCode === null) http.kill("SIGTERM"); await stopped; });
-  const url = await new Promise((resolveReady, rejectReady) => {
-    let stderr = "";
-    http.stderr.setEncoding("utf8");
-    http.stderr.on("data", (chunk) => {
-      stderr += chunk;
-      const match = stderr.match(/mcp-http-listening (http:\/\/127\.0\.0\.1:\d+)/);
-      if (match) resolveReady(`${match[1]}/mcp`);
-    });
-    http.once("error", rejectReady);
-    http.once("close", () => rejectReady(new Error(`HTTP exited before ready: ${stderr}`)));
-  });
+  children.add(http);
+  const url = `${await httpReady(http)}/mcp`;
   const headers = {
     Accept: "application/json, text/event-stream", "Content-Type": "application/json",
     Authorization: `Bearer ${httpToken()}`, Origin: "https://allowed.example",
@@ -244,8 +291,7 @@ test("packed tarball installs its locked runtime dependencies with npm ci", { ti
   assert.equal(write.status, 200);
   assert.equal((await write.json()).result.structuredContent.status, "committed");
   assert.match(await readFile(join(vault, "Daily", "2026-10-27.md"), "utf8"), /Locked runtime installation/);
-  http.kill("SIGTERM");
-  await stopped;
+  await closeHttp(http);
 });
 
 test("packed package exposes a built stdio launcher that works outside the install directory", async (t) => {
@@ -257,6 +303,8 @@ test("packed package exposes a built stdio launcher that works outside the insta
   });
 
   const fixture = await mkdtemp(join(tmpdir(), "mcp-package-boundary-"));
+  const children = new Set();
+  t.after(() => stopAndRemove(children, fixture));
   const installRoot = join(fixture, "install");
   const externalCwd = join(fixture, "external");
   const vault = join(fixture, "vault");
@@ -300,13 +348,9 @@ test("packed package exposes a built stdio launcher that works outside the insta
     env: { ...baseEnvironment, OBSIDIAN_LOCAL_MD: config, MCP_REPOSITORY_ROOTS: repositoryRoot, MCP_STDIO_PROFILE: "write" },
     stdio: ["pipe", "pipe", "pipe"],
   });
+  children.add(defaultChild).add(explicitChild);
   const defaultOutput = collectOutput(defaultChild);
   const explicitOutput = collectOutput(explicitChild);
-  t.after(async () => {
-    if (defaultChild.exitCode === null) await close(defaultChild, defaultOutput);
-    if (explicitChild.exitCode === null) await close(explicitChild, explicitOutput);
-    await rm(fixture, { recursive: true, force: true });
-  });
 
   await initialize(defaultChild, defaultOutput);
   defaultChild.stdin.write(`${JSON.stringify({
@@ -319,7 +363,7 @@ test("packed package exposes a built stdio launcher that works outside the insta
   assert.equal(deniedMetadata.id, 2);
   assert.equal(deniedMetadata.result?.isError, true);
   assert.equal(JSON.parse(deniedMetadata.result.content[0].text).code, "PATH_INVALID");
-  await close(defaultChild, defaultOutput);
+  await close(defaultChild);
   assertMcpOutput(defaultOutput);
 
   await initialize(explicitChild, explicitOutput);
@@ -347,7 +391,7 @@ test("packed package exposes a built stdio launcher that works outside the insta
   assert.equal(stdioWrite.result?.isError, false);
   assert.equal(stdioWrite.result?.structuredContent?.path, "Journal/Days/2026-09-24.md");
   assert.match(await readFile(join(vault, "Journal", "Days", "2026-09-24.md"), "utf8"), /Packaged stdio write/);
-  await close(explicitChild, explicitOutput);
+  await close(explicitChild);
   assertMcpOutput(explicitOutput);
 
   const httpChild = spawn(httpLauncher, [], {
@@ -365,17 +409,8 @@ test("packed package exposes a built stdio launcher that works outside the insta
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
-  let httpStderr = "";
-  let readyResolve;
-  const ready = new Promise((resolveReady) => { readyResolve = resolveReady; });
-  httpChild.stderr.setEncoding("utf8");
-  httpChild.stderr.on("data", (chunk) => {
-    httpStderr += chunk;
-    const match = httpStderr.match(/mcp-http-listening (http:\/\/127\.0\.0\.1:\d+)/);
-    if (match) readyResolve(match[1]);
-  });
-  t.after(() => { if (httpChild.exitCode === null) httpChild.kill("SIGTERM"); });
-  const httpUrl = await ready;
+  children.add(httpChild);
+  const httpUrl = await httpReady(httpChild);
   const headers = {
     Accept: "application/json, text/event-stream",
     Authorization: `Bearer ${httpToken()}`,
@@ -404,11 +439,13 @@ test("packed package exposes a built stdio launcher that works outside the insta
   assert.equal(httpWrite.status, 200);
   assert.equal((await httpWrite.json()).result?.structuredContent?.path, "Journal/Days/2026-09-25.md");
   assert.match(await readFile(join(vault, "Journal", "Days", "2026-09-25.md"), "utf8"), /Packaged HTTP write/);
-  httpChild.kill("SIGTERM");
+  await closeHttp(httpChild);
 });
 
 test("packed stdio and HTTP entrypoints serialize contended keeper writes", async (t) => {
   const fixture = await mkdtemp(join(tmpdir(), "mcp-package-contention-"));
+  const children = new Set();
+  t.after(() => stopAndRemove(children, fixture));
   const installRoot = join(fixture, "install");
   const externalCwd = join(fixture, "external");
   const vault = join(fixture, "vault");
@@ -429,18 +466,6 @@ test("packed stdio and HTTP entrypoints serialize contended keeper writes", asyn
   const httpLauncher = join(installRoot, "node_modules", ".bin", "claude-obsidian-mcp-http");
   const installedKeeper = join(installedPackage, "dist", "helpers", "keeper");
   assert.ok(((await stat(installedKeeper)).mode & 0o111) !== 0);
-
-  const children = new Set();
-  t.after(async () => {
-    for (const child of children) {
-      if (child.exitCode === null) child.kill("SIGTERM");
-    }
-    await Promise.all([...children].map((child) => new Promise((resolveClose) => {
-      if (child.exitCode !== null) resolveClose();
-      else child.once("close", resolveClose);
-    })));
-    await rm(fixture, { recursive: true, force: true });
-  });
 
   const environment = { ...process.env, OBSIDIAN_LOCAL_MD: config, MCP_STDIO_PROFILE: "write" };
   delete environment.MCP_REPOSITORY_ROOTS;
@@ -474,24 +499,7 @@ test("packed stdio and HTTP entrypoints serialize contended keeper writes", asyn
       stdio: ["ignore", "pipe", "pipe"],
     });
     children.add(child);
-    let stderr = "";
-    let readyResolve;
-    let readyReject;
-    const ready = new Promise((resolveReady, rejectReady) => {
-      readyResolve = resolveReady;
-      readyReject = rejectReady;
-    });
-    child.stderr.setEncoding("utf8");
-    child.stderr.on("data", (chunk) => {
-      stderr += chunk;
-      const match = stderr.match(/mcp-http-listening (http:\/\/127\.0\.0\.1:\d+)/);
-      if (match) readyResolve(match[1]);
-    });
-    child.once("error", readyReject);
-    child.once("close", (code) => {
-      if (code !== 0 && code !== null) readyReject(new Error(`HTTP launcher exited with ${code}: ${stderr}`));
-    });
-    const url = await ready;
+    const url = await httpReady(child);
     const headers = {
       Accept: "application/json, text/event-stream",
       Authorization: `Bearer ${httpToken()}`,
@@ -581,7 +589,7 @@ test("packed stdio and HTTP entrypoints serialize contended keeper writes", asyn
 
     const note = await readFile(join(vault, "Journal", "Days", "2026-09-27.md"), "utf8");
     assert.equal(note.split(section).length - 1, 1);
-    await close(server.child, server.output);
+    await close(server.child);
     assertMcpOutput(server.output);
   });
 
@@ -607,7 +615,7 @@ test("packed stdio and HTTP entrypoints serialize contended keeper writes", asyn
     const note = await readFile(join(vault, "Journal", "Days", "2026-09-28.md"), "utf8");
     assert.equal(note.split(section).length - 1, 1);
     for (const server of servers) {
-      await close(server.child, server.output);
+      await close(server.child);
       assertMcpOutput(server.output);
     }
   });
@@ -645,7 +653,7 @@ test("packed stdio and HTTP entrypoints serialize contended keeper writes", asyn
     assert.ok(outcome.warnings.includes("verify the existing heading against the full commit before retrying"));
     assert.equal(await readFile(join(vault, target), "utf8"), before);
     assert.deepEqual(await readdir(idempotencyDirectory).catch(() => []), recordsBefore);
-    await close(server.child, server.output);
+    await close(server.child);
     assertMcpOutput(server.output);
   });
 
@@ -666,24 +674,7 @@ test("packed stdio and HTTP entrypoints serialize contended keeper writes", asyn
       stdio: ["ignore", "pipe", "pipe"],
     });
     children.add(httpChild);
-    let httpStderr = "";
-    let readyResolve;
-    let readyReject;
-    const ready = new Promise((resolveReady, rejectReady) => {
-      readyResolve = resolveReady;
-      readyReject = rejectReady;
-    });
-    httpChild.stderr.setEncoding("utf8");
-    httpChild.stderr.on("data", (chunk) => {
-      httpStderr += chunk;
-      const match = httpStderr.match(/mcp-http-listening (http:\/\/127\.0\.0\.1:\d+)/);
-      if (match) readyResolve(match[1]);
-    });
-    httpChild.once("error", readyReject);
-    httpChild.once("close", (code) => {
-      if (code !== 0) readyReject(new Error(`HTTP launcher exited with ${code}: ${httpStderr}`));
-    });
-    const httpUrl = await ready;
+    const httpUrl = await httpReady(httpChild);
     const headers = {
       Accept: "application/json, text/event-stream",
       Authorization: `Bearer ${httpToken()}`,
@@ -747,10 +738,9 @@ test("packed stdio and HTTP entrypoints serialize contended keeper writes", asyn
     const index = await readFile(join(vault, "Inbox", "INDEX.md"), "utf8");
     assert.equal([...index.matchAll(/\[\[(?:Inbox\/)?Contended Note(?:[|#][^\]]*)?\]\]/g)].length, 1);
 
-    await close(stdio.child, stdio.output);
+    await close(stdio.child);
     assertMcpOutput(stdio.output);
-    httpChild.kill("SIGTERM");
-    await new Promise((resolveClose) => httpChild.once("close", resolveClose));
+    await closeHttp(httpChild);
   });
 
   await t.test("stdio and packaged keeper writes wait for the watcher lock and commit once", async (subtest) => {
@@ -811,7 +801,7 @@ test("packed stdio and HTTP entrypoints serialize contended keeper writes", asyn
     assert.deepEqual(statuses, ["committed", "skipped"]);
     const note = await readFile(join(vault, target), "utf8");
     assert.equal(note.split(section).length - 1, 1);
-    await close(server.child, server.output);
+    await close(server.child);
     assertMcpOutput(server.output);
   });
 
@@ -848,8 +838,7 @@ test("packed stdio and HTTP entrypoints serialize contended keeper writes", asyn
       assert.equal(outcome.retryable, false);
     }
     assert.deepEqual(await readdir(outside), []);
-    server.child.kill("SIGTERM");
-    await new Promise((resolveClose) => server.child.once("close", resolveClose));
+    await closeHttp(server.child);
   });
 
   await t.test("cross-transport packaged recovery preserves keyed retry semantics", async () => {
@@ -871,8 +860,7 @@ test("packed stdio and HTTP entrypoints serialize contended keeper writes", asyn
     assert.equal(crashedOutcome.recovery.required, true);
     assert.match(await readFile(join(vault, "Inbox", `${title}.md`), "utf8"), /written before packaged keeper death/);
 
-    httpCrashServer.child.kill("SIGTERM");
-    await new Promise((resolveClose) => httpCrashServer.child.once("close", resolveClose));
+    await closeHttp(httpCrashServer.child);
     const recoveryServer = await startStdio();
     const recovered = await stdioCall(recoveryServer, 601, "obsidian_keeper_save", {
       ...args,
@@ -881,7 +869,7 @@ test("packed stdio and HTTP entrypoints serialize contended keeper writes", asyn
     assert.equal(recovered.result?.isError, false);
     assert.equal(recovered.result?.structuredContent?.status, "committed");
     assert.match(await readFile(join(vault, "Inbox", "INDEX.md"), "utf8"), /Packaged Crash Recovery/);
-    await close(recoveryServer.child, recoveryServer.output);
+    await close(recoveryServer.child);
     assertMcpOutput(recoveryServer.output);
   });
 });
@@ -893,6 +881,8 @@ test("source entrypoint uses canonical helpers before a build exists", async (t)
     return;
   }
   const fixture = await mkdtemp(join(tmpdir(), "mcp-source-entrypoint-"));
+  const children = new Set();
+  t.after(() => stopAndRemove(children, fixture));
   const sourceRoot = join(fixture, "checkout");
   const sourcePackage = join(sourceRoot, "packages", "mcp-server");
   const sourceDirectory = join(sourcePackage, "src");
@@ -945,10 +935,7 @@ test("source entrypoint uses canonical helpers before a build exists", async (t)
     stdio: ["pipe", "pipe", "pipe"],
   });
   const output = collectOutput(child);
-  t.after(async () => {
-    if (child.exitCode === null) await close(child, output);
-    await rm(fixture, { recursive: true, force: true });
-  });
+  children.add(child);
 
   await initialize(child, output);
   child.stdin.write(`${JSON.stringify({
@@ -975,7 +962,7 @@ test("source entrypoint uses canonical helpers before a build exists", async (t)
   assert.equal(write.id, 3);
   assert.equal(write.result?.isError, false);
   assert.match(await readFile(join(vault, "Inbox", "Source Keeper.md"), "utf8"), /source keeper write/);
-  await close(child, output);
+  await close(child);
   assertMcpOutput(output);
 });
 
@@ -985,15 +972,12 @@ test("extracted package builds, tests, and runs without sibling plugin or repo",
     return;
   }
 
+  // npm test and release.mjs each run a nested suite. This test's own timeout
+  // would fail it but leave that suite running, so stop them just before it.
+  const nestedDeadline = Date.now() + 570_000;
   const fixture = await mkdtemp(join(tmpdir(), "mcp-standalone-extracted-"));
-  let stopServer;
-  t.after(async () => {
-    try {
-      await stopServer?.();
-    } finally {
-      await rm(fixture, { recursive: true, force: true });
-    }
-  });
+  const children = new Set();
+  t.after(() => stopAndRemove(children, fixture));
   const extractedRoot = join(fixture, "obsidian-mcp");
   const vault = join(fixture, "vault");
   const config = join(fixture, "obsidian.local.md");
@@ -1072,12 +1056,14 @@ test("extracted package builds, tests, and runs without sibling plugin or repo",
   const { stdout: testOutput } = await run("npm", ["test"], {
     cwd: extractedRoot,
     env: { ...standaloneEnv, NODE_OPTIONS: "--test-reporter=tap" },
+    limitMs: nestedDeadline - Date.now(),
   });
   assert.match(testOutput, /^# tests [1-9]\d*$/m, "standalone npm test must report a non-zero test count");
 
   await run(process.execPath, ["scripts/release.mjs", "--revision", revision], {
     cwd: extractedRoot,
     env: standaloneEnv,
+    limitMs: nestedDeadline - Date.now(),
   });
 
   assert.equal(await readFile(marker, "utf8"), "keep");
@@ -1095,9 +1081,7 @@ test("extracted package builds, tests, and runs without sibling plugin or repo",
     stdio: ["pipe", "pipe", "pipe"],
   });
   const output = collectOutput(child);
-  stopServer = async () => {
-    if (child.exitCode === null) await close(child, output);
-  };
+  children.add(child);
 
   await initialize(child, output);
   child.stdin.write(`${JSON.stringify({
@@ -1113,6 +1097,6 @@ test("extracted package builds, tests, and runs without sibling plugin or repo",
   assert.equal(writeRes.id, 2);
   assert.equal(writeRes.result?.isError, false);
   assert.match(await readFile(join(vault, "Inbox", "Standalone Extracted.md"), "utf8"), /standalone write success/);
-  await close(child, output);
+  await close(child);
   assertMcpOutput(output);
 });
