@@ -540,6 +540,26 @@ class PackerHelperValidationTest(unittest.TestCase):
             )
             self.assertNotIn("Traceback", result.stderr)
             self.assertFalse(output.exists())
+            provenance.write_bytes(original)
+
+            output = root / "rejected-bundle-bridge-keys"
+            bridge = client / "vendor/mcp-remote-read/provenance.json"
+            original = bridge.read_bytes()
+            changed = original.replace(b'{', b'{"package": "evil",', 1)
+            bridge.write_bytes(changed)
+            old_pin, new_pin = (hashlib.sha256(data).hexdigest() for data in (original, changed))
+            for name in ("manifest.json", "catalog.json"):
+                text = (client / name).read_text(encoding="utf-8")
+                self.assertIn(old_pin, text)
+                (client / name).write_text(text.replace(old_pin, new_pin), encoding="utf-8")
+            result = pack(output)
+            self.assertEqual(result.returncode, 64, result.stderr)
+            self.assertIn(
+                "mcp-remote-read/provenance.json is not valid JSON: repeated JSON key",
+                result.stderr,
+            )
+            self.assertNotIn("Traceback", result.stderr)
+            self.assertFalse(output.exists())
 
     def test_read_json_object_validates_mapping_shape(self):
         packer = self.load_packer()

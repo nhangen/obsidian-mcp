@@ -390,6 +390,8 @@ def source_files(catalog_path: Path, contract_path: Path) -> dict[str, bytes]:
             != contents
         ):
             fail(f"bundle source changed during verification: {relative}")
+        if relative.endswith(".json"):
+            read_json_object(contents, relative)
     files.update(verified_vendor)
     manifest["pinnedServer"] = server_reference(catalog, contract_bytes)
     files["contract.json"] = contract_bytes
