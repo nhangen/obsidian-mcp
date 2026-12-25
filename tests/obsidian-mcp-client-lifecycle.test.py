@@ -1261,13 +1261,14 @@ class ClientLifecycleTest(unittest.TestCase):
         self.prefix.mkdir(parents=True, mode=0o700)
         bootstrap = """
 import errno, os, runpy, sys
+from pathlib import Path
 
 script, prefix, target, *arguments = sys.argv[1:]
 journal = os.path.join(prefix, ".transition.json")
-original = os.lstat
+original = Path.lstat
 inspecting_dry_run = False
 
-def lstat(path, *args, **kwargs):
+def lstat(path):
     global inspecting_dry_run
     name = os.fspath(path)
     if name == journal:
@@ -1275,9 +1276,9 @@ def lstat(path, *args, **kwargs):
     if inspecting_dry_run and name == target:
         inspecting_dry_run = False
         raise PermissionError(errno.EACCES, "injected inspection error", name)
-    return original(path, *args, **kwargs)
+    return original(path)
 
-os.lstat = lstat
+Path.lstat = lstat
 sys.argv = [script, "--prefix", prefix, "--dry-run", *arguments]
 runpy.run_path(script, run_name="__main__")
 """
