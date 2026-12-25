@@ -1752,10 +1752,7 @@ def rebind_workspace(home, profile, record, path, project, mode):
                     raise NativeError(
                         "SESSION_WORKSPACE_CHANGED; could not verify checkout history"
                     ) from None
-                # An unreported failed read moves with the state, so the next
-                # check in the new checkout reports it.
-                if not state.get("git_watch_unavailable"):
-                    state = dict(state, git_watch=target_position)
+                state = dict(state, git_watch=target_position)
             new_child = provision_child(home, profile, project, mode)
             new_directory = checked_state_directory(new_child)
             destination_state = new_directory / (session + ".json")
@@ -3861,25 +3858,33 @@ def watch_git_history(home, session, state, path, profile, routes, *, verify_onl
     so the reflog is the evidence. One unaccounted commit at HEAD becomes a
     pending capture. Commit movement that cannot be proven is recorded as
     missed so it does not interfere with later capture.
-    Returns a note when capture state changed, or WATCH_UNAVAILABLE when the
-    first position after a failed read may hide commits, otherwise None.
+    Return the capture note and whether to report an earlier failed read.
     """
     if state["snapshots"]:
-        return None
+        return None, False
     root = Path(profile["project"])
     current = git_position(root)
     before = state.get("git_watch")
-    if before is not None and all(before[key] == current[key] for key in current):
-        return None
+    unavailable = state.get("git_watch_unavailable", False)
+
+    def persist(updated, note=None, *, pending=False):
+        updated.pop("git_watch_unavailable", None)
+        if pending:
+            note = record_watch_result(home, session, updated, path)
+        else:
+            atomic_write(path, encode(updated))
+        state.update(updated)
+        state.pop("git_watch_unavailable", None)
+        return note, unavailable
+
     if before is None:
         if verify_only:
-            return None
-        updated = dict(state, git_watch=current)
-        unavailable = updated.pop("git_watch_unavailable", False)
-        atomic_write(path, encode(updated))
-        state["git_watch"] = current
-        state.pop("git_watch_unavailable", None)
-        return WATCH_UNAVAILABLE if unavailable else None
+            return None, False
+        return persist(dict(state, git_watch=current))
+    if all(before[key] == current[key] for key in current):
+        if verify_only or not unavailable:
+            return None, False
+        return persist(dict(state))
     entries = reflog_entries(root, before)
     unproven = entries is None or (
         not entries and before["head"] != current["head"]
@@ -3902,11 +3907,9 @@ def watch_git_history(home, session, state, path, profile, routes, *, verify_onl
     if verify_only:
         if unproven or fresh:
             raise NativeError("SOURCE_HISTORY_UNRESOLVED")
-        return None
+        return None, False
     if not unproven and not fresh:
-        state["git_watch"] = current
-        atomic_write(path, encode(state))
-        return None
+        return persist(dict(state, git_watch=current))
     failure = notice = "COMMIT_AMBIGUOUS"
     if not unproven and fresh == [current["head"]]:
         event = dict(
@@ -3940,9 +3943,7 @@ def watch_git_history(home, session, state, path, profile, routes, *, verify_onl
                 capture_path=capture_path,
             )
             updated = dict(state, commits=commits, git_watch=current)
-            note = record_watch_result(home, session, updated, path)
-            state.update(updated)
-            return note
+            return persist(updated, pending=True)
     fingerprint = digest(encode(["git-watch", before, current]))
     updated = dict(state, git_watch=current)
     if isinstance(state.get("watch_misses"), list):
@@ -3963,9 +3964,7 @@ def watch_git_history(home, session, state, path, profile, routes, *, verify_onl
         ),
         current["head"] or None,
     )
-    atomic_write(path, encode(updated))
-    state.update(updated)
-    return WATCH_MISSED + notice
+    return persist(updated, WATCH_MISSED + notice)
 
 
 def session_plan(profile, session, turn, *, date=None):
@@ -5085,11 +5084,11 @@ def engine_event(home, profile, event, notices):
                 unresolved_watch = None
                 if state and mode == "git" and not state.get("stop_watched"):
                     try:
-                        if (
-                            watch_git_history(home, session, state, path, profile, routes)
-                            == WATCH_UNAVAILABLE
-                        ):
-                            reconcile_note = WATCH_UNAVAILABLE + "\n"
+                        _, unavailable = watch_git_history(
+                            home, session, state, path, profile, routes
+                        )
+                        if unavailable:
+                            notices.append(WATCH_UNAVAILABLE)
                     except WATCH_ERRORS:
                         reconcile_note = WATCH_UNAVAILABLE + "\n"
                         unresolved_watch = held_watch(state)
@@ -5125,7 +5124,8 @@ def engine_event(home, profile, event, notices):
                         )
                     except WATCH_ERRORS:
                         state["git_watch_unavailable"] = True
-                        reconcile_note = WATCH_UNAVAILABLE + "\n"
+                        if WATCH_UNAVAILABLE not in notices:
+                            reconcile_note = WATCH_UNAVAILABLE + "\n"
             atomic_write(path, encode(state))
             return context(
                 name,
@@ -5159,8 +5159,9 @@ def engine_event(home, profile, event, notices):
                 atomic_write(path, encode(state))
             if mode == "git":
                 try:
-                    watched = watch_git_history(home, session, state, path, profile, routes)
-                    watch_failed = watched == WATCH_UNAVAILABLE
+                    watched, watch_failed = watch_git_history(
+                        home, session, state, path, profile, routes
+                    )
                     if watched and watched.startswith(WATCH_MISSED):
                         missed_note = watched
                     if not state["snapshots"]:
@@ -5266,14 +5267,14 @@ def engine_event(home, profile, event, notices):
             atomic_write(path, encode(state))
         if not wrapped_snapshot:
             try:
-                watched = watch_git_history(
+                watched, unavailable = watch_git_history(
                     home, session, state, path, profile, routes
                 )
             except WATCH_ERRORS:
                 watch_failed = True
-            if watched == WATCH_UNAVAILABLE:
-                watched = None
-                notices.append(WATCH_UNAVAILABLE)
+            else:
+                if unavailable:
+                    notices.append(WATCH_UNAVAILABLE)
         if name == "PostToolUse" and wrapped_snapshot:
             fingerprint, before = wrapped_snapshot
             if event.get("host_tool_failed"):

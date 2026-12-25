@@ -7865,7 +7865,7 @@ module.hook(home, descriptor, json.loads(event))
             (self.home / "workspaces" / self.workspace_key(worktree)).exists()
         )
 
-    def test_worktree_move_keeps_a_failed_read_until_it_is_reported(self):
+    def move_after_failed_read(self):
         self.configure()
         self.git("commit", "--allow-empty", "-m", "base")
         log = self.project / ".git/logs/HEAD"
@@ -7887,6 +7887,25 @@ module.hook(home, descriptor, json.loads(event))
         path = self.session_state(
             self.home / "workspaces" / self.workspace_key(worktree)
         )
+        return worktree, path
+
+    def test_worktree_move_captures_commit_after_failed_read(self):
+        worktree, path = self.move_after_failed_read()
+        self.git("-C", str(worktree), "commit", "--allow-empty", "-m", "after move")
+        head = self.git("-C", str(worktree), "rev-parse", "HEAD").stdout.strip()
+
+        stopped = self.hook("Stop", cwd=str(worktree), stop_hook_active=True)
+
+        self.assertEqual(json.dumps(stopped).count(WATCH_NOTICE), 1)
+        state = json.loads(path.read_text())
+        self.assertNotIn("git_watch_unavailable", state)
+        self.assertEqual(
+            [(item["status"], item["event"]["commit"]) for item in state["commits"].values()],
+            [("pending", head)],
+        )
+
+    def test_worktree_move_keeps_a_failed_read_until_it_is_reported(self):
+        worktree, path = self.move_after_failed_read()
         stopped = self.hook("Stop", cwd=str(worktree), stop_hook_active=True)
         self.assertEqual(json.dumps(stopped).count(WATCH_NOTICE), 1)
         state = json.loads(path.read_text())
