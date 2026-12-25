@@ -206,6 +206,7 @@ test("release workflow builds immutable revisions and only publishes pushed tags
   assert.match(npmJob, /environment: npm-release/);
   assert.match(npmJob, /id-token: write/);
   for (const job of [publishJob, npmJob]) {
+    assert.match(job, /^    timeout-minutes: [1-9]\d*$/m);
     assert.match(job, /name: mcp-server-\$\{\{ needs\.verify-and-bundle\.outputs\.source_commit \}\}/);
     assert.match(job, /uses: actions\/download-artifact@\w+ # v8\.0\.1/);
   }
