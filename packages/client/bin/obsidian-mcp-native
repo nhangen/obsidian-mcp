@@ -5177,15 +5177,15 @@ def engine_event(home, profile, event, notices):
                         except WATCH_ERRORS:
                             pass
             guidance = capture_guidance(home, state, profile["host"], routes)
-            notices = [
+            stop_notices = [
                 note
                 for note in (WATCH_UNAVAILABLE if watch_failed else None, missed_note)
                 if note
             ]
             if not guidance:
-                return dict(systemMessage="\n".join(notices)) if notices else {}
-            if notices:
-                guidance += "\n" + "\n".join(notices)
+                return dict(systemMessage="\n".join(stop_notices)) if stop_notices else {}
+            if stop_notices:
+                guidance += "\n" + "\n".join(stop_notices)
             if event.get("stop_hook_active") is not False or state.get(
                 "continuation_requested"
             ):
