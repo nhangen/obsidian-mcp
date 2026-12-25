@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHmac, randomBytes } from "node:crypto";
-import { access, chmod, mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
-import { request as httpRequest } from "node:http";
+import { access, chmod, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { Agent, request as httpRequest } from "node:http";
 import { connect } from "node:net";
 import { once } from "node:events";
 import { dirname, join, resolve } from "node:path";
@@ -104,11 +104,12 @@ async function rawRequest(url, options) {
       path: parsed.pathname,
       method: options.method,
       headers: options.headers,
+      agent: options.agent,
     }, (response) => {
       let body = "";
       response.setEncoding("utf8");
       response.on("data", (chunk) => { body += chunk; });
-      response.once("end", () => resolveRequest({ status: response.statusCode, body }));
+      response.once("end", () => resolveRequest({ status: response.statusCode, headers: response.headers, body }));
     });
     request.once("error", rejectRequest);
     request.end(options.body);
@@ -978,6 +979,74 @@ for (const [state, bytes] of [["no bytes", ""], ["incomplete headers", "POST /mc
     assert.deepEqual(await closeWithin(server.child, 5_000, "HTTP server after SIGTERM"), [0, null]);
   });
 }
+
+async function sigtermDuringUpload(t, server, url, bearer, agent) {
+  const upload = httpRequest(`${url}/mcp`, {
+    method: "POST",
+    agent,
+    headers: headers(url, bearer, { "Content-Length": "1000", Expect: "100-continue" }),
+  });
+  t.after(() => upload.destroy());
+  // The interim 100 response proves the server is handling this request.
+  await once(upload, "continue");
+  upload.write("{");
+  server.child.kill("SIGTERM");
+  const [response] = await once(upload, "response");
+  response.resume();
+  upload.on("error", () => {});
+  return { upload, status: response.statusCode };
+}
+
+test("SIGTERM answers an interrupted upload, then stops even if the client keeps sending (#171)", async (t) => {
+  const { directory, config } = await fixture();
+  const server = startServer(config);
+  t.after(async () => { await server.stop(); await rm(directory, { recursive: true, force: true }); });
+  const url = await server.ready;
+  const { upload, status } = await sigtermDuringUpload(t, server, url, token());
+  assert.equal(status, 408);
+
+  const drip = setInterval(() => upload.write(" "), 100);
+  t.after(() => clearInterval(drip));
+  assert.deepEqual(await closeWithin(server.child, 5_000, "HTTP server with a dripping upload"), [0, null]);
+  assert.match(server.stderr(), /mcp-http-warning shutdown closed 1 connection\(s\) still open after 3000 ms/);
+});
+
+test("shutdown stops a tool call that a surviving connection started after SIGTERM (#171)", async (t) => {
+  const { directory, config } = await fixture();
+  const bin = join(directory, "bin");
+  const pidFile = join(directory, "pid");
+  await mkdir(bin);
+  // Ignoring TERM means only a server that waits for its child gets to the SIGKILL.
+  await writeFile(join(bin, "bash"), `#!/bin/sh\ncase "$1" in */commit-meta.sh) trap '' TERM; echo $$ > "${pidFile}"; exec sleep 20 ;; esac\nexec /bin/bash "$@"\n`);
+  await chmod(join(bin, "bash"), 0o755);
+  const server = startServer(config, { PATH: `${bin}:${process.env.PATH}`, MCP_REPOSITORY_ROOTS: directory });
+  const agent = new Agent({ keepAlive: true, maxSockets: 1 });
+  t.after(async () => { agent.destroy(); await server.stop(); await rm(directory, { recursive: true, force: true }); });
+  const url = await server.ready;
+  const bearer = token();
+  const { upload } = await sigtermDuringUpload(t, server, url, bearer, agent);
+  upload.end(" ".repeat(999));
+
+  const initialized = await rawRequest(`${url}/mcp`, {
+    method: "POST", agent, headers: headers(url, bearer), body: JSON.stringify(initialize()),
+  });
+  assert.equal(initialized.status, 200);
+  const call = rawRequest(`${url}/mcp`, {
+    method: "POST",
+    agent,
+    headers: headers(url, bearer, { "Mcp-Session-Id": initialized.headers["mcp-session-id"], "MCP-Protocol-Version": "2025-11-25" }),
+    body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "obsidian_commit_meta", arguments: { repository: directory } } }),
+  }).catch(() => {});
+  assert.deepEqual(await closeWithin(server.child, 5_000, "HTTP server with a late tool call"), [0, null]);
+  await call;
+
+  const pid = Number(await readFile(pidFile, "utf8"));
+  assert.ok(pid > 0);
+  let alive = true;
+  try { process.kill(pid, 0); } catch { alive = false; }
+  if (alive) process.kill(pid, "SIGKILL");
+  assert.equal(alive, false, "tool subprocess outlived the server");
+});
 
 test("HTTP server startup fails closed on insecure example or placeholder secrets", async () => {
   const { directory, config } = await fixture();

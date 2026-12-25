@@ -777,7 +777,8 @@ httpServer.on("connection", (socket) => {
 
 // httpServer.close() neither treats a connection that has not sent a complete
 // request as idle nor keeps enforcing headersTimeout, so one such client would
-// hold shutdown open forever. Sockets still being answered are left to finish.
+// hold shutdown open forever. Sockets still being answered get until the shutdown
+// deadline, since a client that never reads or never stops sending would hold too.
 function destroyUnusedSockets() {
   const answering = new Set([...unansweredRequests].map((req) => req.socket));
   for (const socket of openSockets) {
@@ -785,6 +786,7 @@ function destroyUnusedSockets() {
   }
 }
 
+const shutdownGraceMs = 3_000;
 let shuttingDown = false;
 async function shutdown() {
   if (shuttingDown) return;
@@ -796,7 +798,13 @@ async function shutdown() {
   await new Promise((resolve) => {
     httpServer.close(resolve);
     destroyUnusedSockets();
+    setTimeout(() => {
+      process.stderr.write(`mcp-http-warning shutdown closed ${openSockets.size} connection(s) still open after ${shutdownGraceMs} ms\n`);
+      httpServer.closeAllConnections();
+    }, shutdownGraceMs).unref();
   });
+  // A connection that outlived the first pass may have started more work.
+  await closeActiveChildren();
 }
 
 for (const signal of ["SIGINT", "SIGTERM"]) {
