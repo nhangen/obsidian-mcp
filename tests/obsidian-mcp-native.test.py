@@ -7865,7 +7865,7 @@ module.hook(home, descriptor, json.loads(event))
             (self.home / "workspaces" / self.workspace_key(worktree)).exists()
         )
 
-    def test_worktree_move_keeps_a_failed_read_until_it_is_reported(self):
+    def move_after_failed_read(self):
         self.configure()
         self.git("commit", "--allow-empty", "-m", "base")
         log = self.project / ".git/logs/HEAD"
@@ -7887,11 +7887,64 @@ module.hook(home, descriptor, json.loads(event))
         path = self.session_state(
             self.home / "workspaces" / self.workspace_key(worktree)
         )
+        return worktree, path
+
+    def test_worktree_move_captures_commit_after_failed_read(self):
+        worktree, path = self.move_after_failed_read()
+        self.git("-C", str(worktree), "commit", "--allow-empty", "-m", "after move")
+        head = self.git("-C", str(worktree), "rev-parse", "HEAD").stdout.strip()
+
+        stopped = self.hook("Stop", cwd=str(worktree), stop_hook_active=True)
+
+        self.assertEqual(json.dumps(stopped).count(WATCH_NOTICE), 1)
+        state = json.loads(path.read_text())
+        self.assertNotIn("git_watch_unavailable", state)
+        self.assertEqual(
+            [(item["status"], item["event"]["commit"]) for item in state["commits"].values()],
+            [("pending", head)],
+        )
+
+    def test_worktree_move_keeps_a_failed_read_until_it_is_reported(self):
+        worktree, path = self.move_after_failed_read()
         stopped = self.hook("Stop", cwd=str(worktree), stop_hook_active=True)
         self.assertEqual(json.dumps(stopped).count(WATCH_NOTICE), 1)
         state = json.loads(path.read_text())
         self.assertIn("git_watch", state)
         self.assertNotIn("git_watch_unavailable", state)
+
+    def test_worktree_move_reports_failed_read_with_retained_prompt_guidance(self):
+        worktree, path = self.move_after_failed_read()
+        skipped = self.cli(
+            "skip",
+            "--home",
+            str(self.home),
+            "--session",
+            self.session_key("session-1"),
+            "--turn",
+            json.loads(path.read_text())["turn"],
+            "--reason",
+            "no_meaningful_work",
+        )
+        self.assertEqual(skipped.returncode, 0, skipped.stderr)
+        self.git("-C", str(worktree), "commit", "--allow-empty", "-m", "after move")
+        head = self.git("-C", str(worktree), "rev-parse", "HEAD").stdout.strip()
+        with self.transcript.open("a") as transcript:
+            transcript.write(json.dumps(dict(type="user", uuid="next")) + "\n")
+
+        prompt = self.hook("UserPromptSubmit", cwd=str(worktree), prompt="Next")
+
+        state = json.loads(path.read_text())
+        [commit] = state["commits"].values()
+        self.assertEqual((commit["status"], commit["event"]["commit"]), ("pending", head))
+        guidance = prompt["hookSpecificOutput"]["additionalContext"]
+        self.assertEqual(guidance.count(WATCH_NOTICE), 1)
+        self.assertIn("retained turn unchanged", guidance)
+        [arguments] = [
+            json.loads(line.removeprefix("Commit capture arguments: "))
+            for line in guidance.splitlines()
+            if line.startswith("Commit capture arguments: ")
+        ]
+        self.assertEqual(arguments["skip_if_hash"], head)
 
     def test_restored_capture_moves_from_primary_to_registered_worktree(self):
         self.configure()
