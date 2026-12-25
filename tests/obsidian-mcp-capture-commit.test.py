@@ -876,6 +876,32 @@ class CaptureCommitTest(unittest.TestCase):
                 )
                 self.assertFalse(self.calls.exists())
 
+    def test_real_write_launcher_refusing_a_url_reports_status_without_the_url(self):
+        node = self.root / "node"
+        node.write_text("#!/bin/sh\nexit 99\n")
+        node.chmod(0o755)
+        env = self.environment(
+            PATH=f"{self.root}{os.pathsep}{os.environ['PATH']}",
+            OBSIDIAN_MCP_WRITE_ENDPOINT="ftp://fixture:fake-password@example.invalid/mcp",
+            OBSIDIAN_MCP_WRITE_ORIGIN="https://capture.example",
+            OBSIDIAN_MCP_WRITE_CREDENTIAL_PROVIDER="env",
+            OBSIDIAN_MCP_WRITE_TOKEN_ENV="FIXTURE_TOKEN",
+            FIXTURE_TOKEN="fake-token",
+        )
+        result = subprocess.run(
+            [str(self.default_bundle / "bin/obsidian-mcp-capture-commit")],
+            input=json.dumps(self.event()),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        self.assert_error(
+            result,
+            "BRIDGE_PROTOCOL",
+            "The write launcher exited with status 64 before the append was sent.",
+        )
+
     def test_launcher_that_hangs_up_but_keeps_running_reports_no_status(self):
         result = self.run_capture(self.event(), scenario="stdout-closed-on-tools-list")
         self.assert_error(result, "BRIDGE_PROTOCOL")
