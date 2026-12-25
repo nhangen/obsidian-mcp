@@ -673,10 +673,29 @@ class Bridge:
                 offset += written
         except CaptureError:
             raise
-        except (BrokenPipeError, OSError, ValueError):
+        except BrokenPipeError:
+            raise self.hangup_error() from None
+        except (OSError, ValueError):
             raise CaptureError("BRIDGE_PROTOCOL") from None
         finally:
             write_selector.close()
+
+    def hangup_error(self):
+        remaining = max(0.0, self.deadline - time.monotonic())
+        try:
+            returncode = self.process.wait(timeout=min(BRIDGE_GRACE, remaining))
+        except subprocess.TimeoutExpired:
+            return CaptureError("BRIDGE_PROTOCOL")
+        # Its stderr can carry a URL or token, so report only the status.
+        reason = (
+            f"was killed by signal {-returncode}"
+            if returncode < 0
+            else f"exited with status {returncode}"
+        )
+        return CaptureError(
+            "BRIDGE_PROTOCOL",
+            detail=f"The write launcher {reason} before the append was sent.",
+        )
 
     def response(self, request_id):
         for _ in range(64):
@@ -701,7 +720,7 @@ class Bridge:
             for key, _ in events:
                 chunk = os.read(key.fd, 8192)
                 if not chunk:
-                    raise CaptureError("BRIDGE_PROTOCOL")
+                    raise self.hangup_error()
                 self.buffer.extend(chunk)
                 self.total += len(chunk)
                 if (
