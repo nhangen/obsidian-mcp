@@ -462,7 +462,7 @@ No workspace configuration or instructions are written. Children inherit the
 parent's immutable release and folder settings. Existing pending-request,
 receipt, replay/conflict, recovery, and aggregate drain checks still apply;
 ordinary prompts receive advisory capture failures instead of being blocked.
-Open turns and legacy pending turns with no started write or other unresolved
+On both hosts, open turns and pending turns with no started write or other unresolved
 work remain available for capture without consuming the 256-session budget for
 enrolling new sessions. This applies to existing records with no migration or
 policy skip. The budget does not block recovery in already enrolled sessions.
@@ -728,10 +728,12 @@ memory and response details remain bounded. The plugin must keep its admission
 barrier closed during drain and handoff.
 
 On valid prompts, verified terminal sessions move automatically out of hot
-admission accounting. Only active or unresolved work consumes the 256-session
-budget. New capture pauses advisably at that active-work limit; resolving existing
-work releases capacity without new configuration. SessionStart inspects an
-existing session but never creates enrollment; the first valid prompt enrolls it.
+admission accounting. Only sessions with a started write or other unresolved work
+consume the 256-session budget. Idle open and pending turns do not, although drain
+still reports pending turns as unresolved. New capture pauses advisably at that
+active-work limit; resolving existing work releases capacity without new
+configuration. SessionStart inspects an existing session but never creates
+enrollment; the first valid prompt enrolls it.
 
 Terminal binding/state pairs are preserved in private immutable digest-addressed
 records under `archive/<session-hash>`, with a current location/generation index

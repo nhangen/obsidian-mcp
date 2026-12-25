@@ -7367,6 +7367,24 @@ module.hook(home, descriptor, json.loads(event))
                     native.trusted_bundle("0" * 64)
                 self.assertEqual(count(), attempt)
 
+    def begin_note_write(self, native, home, profile, session):
+        key = self.session_key(session)
+        [path] = (home / "workspaces").glob("*/capture-state/" + key + ".json")
+        native.hook(
+            home,
+            profile,
+            self.event(
+                "PreToolUse",
+                session_id=session,
+                tool_name="mcp__obsidian-write__obsidian_keeper_save",
+                tool_use_id="write-" + session,
+                tool_input=self.session_arguments(path),
+            ),
+        )
+        self.assertEqual(
+            json.loads(path.read_bytes())["session_in_flight"], "write-" + session
+        )
+
     def test_retired_workspaces_do_not_consume_active_admission(self):
         self.configure()
         native = self.load_native()
@@ -7423,6 +7441,8 @@ module.hook(home, descriptor, json.loads(event))
                 self.assertEqual(
                     "DRAIN_SESSION_LIMIT" in json.dumps(result), number == 2
                 )
+                if number < 2:
+                    self.begin_note_write(native, home, profile, "active-" + str(number))
         self.assertFalse(self.drain()["quiescent"])
 
     @unittest.skipUnless(
@@ -8614,7 +8634,19 @@ module.hook(home, descriptor, json.loads(event))
         self.hook("UserPromptSubmit", prompt="work")
         native = self.load_native()
         home, profile = native.load_profile(self.home)
+        idle = self.state_paths()[0]
+        pending_bytes = idle.read_bytes()
+        self.assertEqual(json.loads(pending_bytes)["disposition"], "pending")
         with mock.patch.object(native, "MAX_DRAIN_SESSIONS", 1):
+            admitted = native.hook(
+                home,
+                profile,
+                self.event("UserPromptSubmit", session_id="after-idle", prompt="work"),
+            )
+            self.assertIn("obsidian_keeper_save", json.dumps(admitted))
+            self.assertEqual(idle.read_bytes(), pending_bytes)
+            self.assertFalse(self.drain()["quiescent"])
+            self.begin_note_write(native, home, profile, "after-idle")
             output = native.hook(
                 home,
                 profile,
@@ -8622,7 +8654,42 @@ module.hook(home, descriptor, json.loads(event))
             )
         self.assertNotIn("decision", output)
         self.assertIn("DRAIN_SESSION_LIMIT", json.dumps(output))
-        self.assertEqual(len(list((self.home / "bindings").iterdir())), 1)
+        self.assertEqual(len(list((self.home / "bindings").iterdir())), 2)
+
+    def test_unresolved_work_without_a_started_write_still_uses_the_budget(self):
+        self.configure()
+        self.hook("UserPromptSubmit", prompt="work")
+        native = self.load_native()
+        home, profile = native.load_profile(self.home)
+        [path] = self.state_paths()
+        idle = json.loads(path.read_bytes())
+        self.assertNotIn("session_in_flight", idle)
+        unresolved = {
+            "commit snapshot": {
+                "snapshots": {"0" * 64: {"call": "commit", "command": "git commit"}}
+            },
+            "save request": {"session_request": self.session_arguments(path)},
+        }
+        for name, fields in unresolved.items():
+            with self.subTest(name):
+                path.write_bytes(json.dumps(dict(idle, **fields)).encode())
+                for limit, refused in ((1, True), (2, False)):
+                    with mock.patch.object(native, "MAX_DRAIN_SESSIONS", limit):
+                        output = native.hook(
+                            home,
+                            profile,
+                            self.event(
+                                "UserPromptSubmit",
+                                session_id=name.replace(" ", "-"),
+                                prompt="work",
+                            ),
+                        )
+                    self.assertEqual(
+                        "DRAIN_SESSION_LIMIT" in json.dumps(output), refused
+                    )
+                    self.assertEqual(
+                        "obsidian_keeper_save" in json.dumps(output), not refused
+                    )
 
     def test_missing_enrolled_state_or_unknown_parent_state_is_not_drained(self):
         self.configure()
