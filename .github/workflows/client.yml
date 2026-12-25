@@ -55,7 +55,7 @@ jobs:
 
   portable-client:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     env:
       PYTHONDONTWRITEBYTECODE: '1'
     steps:
@@ -111,6 +111,12 @@ jobs:
             bash "tests/obsidian-mcp-${suite}.test.sh"
           done
           bash tests/obsidian-mcp-release-client.test.sh
+      # Path.exists() raises on permission errors in 3.11 but returns False in 3.14.
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.14'
+      - name: Run the client lifecycle suite on Python 3.14
+        run: bash tests/obsidian-mcp-client-lifecycle.test.sh
       - name: Pack immutable client artifact
         run: |
           python3 scripts/pack-obsidian-mcp-client.py --output "$RUNNER_TEMP/obsidian-mcp-client"
