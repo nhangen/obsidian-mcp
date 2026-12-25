@@ -1752,7 +1752,10 @@ def rebind_workspace(home, profile, record, path, project, mode):
                     raise NativeError(
                         "SESSION_WORKSPACE_CHANGED; could not verify checkout history"
                     ) from None
-                state = dict(state, git_watch=target_position)
+                # An unreported failed read moves with the state, so the next
+                # check in the new checkout reports it.
+                if not state.get("git_watch_unavailable"):
+                    state = dict(state, git_watch=target_position)
             new_child = provision_child(home, profile, project, mode)
             new_directory = checked_state_directory(new_child)
             destination_state = new_directory / (session + ".json")
@@ -2423,7 +2426,14 @@ def validate_initial_state(profile, session, state):
         or {
             key: value
             for key, value in state.items()
-            if key not in ("git_watch", "outside_commits", "transcript_rebinds", "watch_misses")
+            if key
+            not in (
+                "git_watch",
+                "git_watch_unavailable",
+                "outside_commits",
+                "transcript_rebinds",
+                "watch_misses",
+            )
         }
         != initial_session_state(profile, session, turn, transcript, date=date)
     ):
@@ -3851,7 +3861,8 @@ def watch_git_history(home, session, state, path, profile, routes, *, verify_onl
     so the reflog is the evidence. One unaccounted commit at HEAD becomes a
     pending capture. Commit movement that cannot be proven is recorded as
     missed so it does not interfere with later capture.
-    Returns a note when capture state changed, otherwise None.
+    Returns a note when capture state changed, or WATCH_UNAVAILABLE when the
+    first position after a failed read may hide commits, otherwise None.
     """
     if state["snapshots"]:
         return None
@@ -3861,10 +3872,14 @@ def watch_git_history(home, session, state, path, profile, routes, *, verify_onl
     if before is not None and all(before[key] == current[key] for key in current):
         return None
     if before is None:
-        if not verify_only:
-            state["git_watch"] = current
-            atomic_write(path, encode(state))
-        return None
+        if verify_only:
+            return None
+        updated = dict(state, git_watch=current)
+        unavailable = updated.pop("git_watch_unavailable", False)
+        atomic_write(path, encode(updated))
+        state["git_watch"] = current
+        state.pop("git_watch_unavailable", None)
+        return WATCH_UNAVAILABLE if unavailable else None
     entries = reflog_entries(root, before)
     unproven = entries is None or (
         not entries and before["head"] != current["head"]
@@ -4936,6 +4951,24 @@ def capture_hook(home, profile, event):
 
 
 def engine_hook(home, profile, event):
+    notices = []
+    result = engine_event(home, profile, event, notices)
+    if notices:
+        specific = result.setdefault(
+            "hookSpecificOutput", {"hookEventName": event.get("hook_event_name")}
+        )
+        # A denial is rendered from its reason alone.
+        field = (
+            "permissionDecisionReason"
+            if specific.get("permissionDecision") == "deny"
+            else "additionalContext"
+        )
+        specific[field] = "\n".join(filter(None, [specific.get(field), *notices]))
+    return result
+
+
+def engine_event(home, profile, event, notices):
+    """Handle one event; tool-call watch notices go to notices for engine_hook."""
     name = event.get("hook_event_name")
     session = digest(identifier(event.get("session_id")).encode())
     cwd = event.get("cwd", "")
@@ -5045,7 +5078,11 @@ def engine_hook(home, profile, event):
                 unresolved_watch = None
                 if state and mode == "git" and not state.get("stop_watched"):
                     try:
-                        watch_git_history(home, session, state, path, profile, routes)
+                        if (
+                            watch_git_history(home, session, state, path, profile, routes)
+                            == WATCH_UNAVAILABLE
+                        ):
+                            reconcile_note = WATCH_UNAVAILABLE + "\n"
                     except WATCH_ERRORS:
                         reconcile_note = WATCH_UNAVAILABLE + "\n"
                         unresolved_watch = held_watch(state)
@@ -5080,6 +5117,7 @@ def engine_hook(home, profile, event):
                             Path(profile["project"])
                         )
                     except WATCH_ERRORS:
+                        state["git_watch_unavailable"] = True
                         reconcile_note = WATCH_UNAVAILABLE + "\n"
             atomic_write(path, encode(state))
             return context(
@@ -5115,6 +5153,7 @@ def engine_hook(home, profile, event):
             if mode == "git":
                 try:
                     watched = watch_git_history(home, session, state, path, profile, routes)
+                    watch_failed = watched == WATCH_UNAVAILABLE
                     if watched and watched.startswith(WATCH_MISSED):
                         missed_note = watched
                     if not state["snapshots"]:
@@ -5225,6 +5264,9 @@ def engine_hook(home, profile, event):
                 )
             except WATCH_ERRORS:
                 watch_failed = True
+            if watched == WATCH_UNAVAILABLE:
+                watched = None
+                notices.append(WATCH_UNAVAILABLE)
         if name == "PostToolUse" and wrapped_snapshot:
             fingerprint, before = wrapped_snapshot
             if event.get("host_tool_failed"):
@@ -5849,7 +5891,7 @@ def repair_state(home, profile, args):
             try:
                 state["git_watch"] = git_position(Path(profile["project"]))
             except WATCH_ERRORS:
-                watch_unavailable = True
+                watch_unavailable = state["git_watch_unavailable"] = True
             if owner is not None:
                 release_gate(gate)
             atomic_write(state_path, encode(state), staging=staging)

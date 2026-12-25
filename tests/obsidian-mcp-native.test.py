@@ -29,6 +29,9 @@ REPAIR_STATE_HINT = (
 )
 
 
+WATCH_NOTICE = "Obsidian commit history check unavailable"
+
+
 class NativeCaptureFixture(unittest.TestCase):
     expected_rewrite_decision = "allow"
     initialize_git = True
@@ -7842,6 +7845,34 @@ module.hook(home, descriptor, json.loads(event))
             (self.home / "workspaces" / self.workspace_key(worktree)).exists()
         )
 
+    def test_worktree_move_keeps_a_failed_read_until_it_is_reported(self):
+        self.configure()
+        self.git("commit", "--allow-empty", "-m", "base")
+        log = self.project / ".git/logs/HEAD"
+        saved = log.with_name("HEAD.saved")
+        log.rename(saved)
+        log.mkdir()
+        prompt = self.hook("UserPromptSubmit", prompt="Work")
+        log.rmdir()
+        saved.rename(log)
+        self.assertIn(WATCH_NOTICE, json.dumps(prompt))
+        self.assertNotIn("ENROLLMENT_PUBLICATION_INVALID", json.dumps(prompt))
+        self.assertTrue(self.binding()["enrolled"])
+        worktree = self.add_worktree()
+        self.git("commit", "--allow-empty", "-m", "out of band")
+
+        moved = self.hook("SessionStart", cwd=str(worktree), source="resume")
+
+        self.assertNotIn("SESSION_WORKSPACE_CHANGED", json.dumps(moved))
+        path = self.session_state(
+            self.home / "workspaces" / self.workspace_key(worktree)
+        )
+        stopped = self.hook("Stop", cwd=str(worktree), stop_hook_active=True)
+        self.assertEqual(json.dumps(stopped).count(WATCH_NOTICE), 1)
+        state = json.loads(path.read_text())
+        self.assertIn("git_watch", state)
+        self.assertNotIn("git_watch_unavailable", state)
+
     def test_restored_capture_moves_from_primary_to_registered_worktree(self):
         self.configure()
         self.terminal_session()
@@ -10863,6 +10894,141 @@ class CaptureShellParserTest(NativeCaptureFixture):
         self.assertEqual(
             [p["status"] for p in state["commits"].values()], ["pending"]
         )
+
+    def break_head_log(self):
+        log = self.project / ".git/logs/HEAD"
+        log.rename(log.with_name("HEAD.saved"))
+        log.mkdir()
+
+    def restore_head_log(self):
+        log = self.project / ".git/logs/HEAD"
+        log.rmdir()
+        log.with_name("HEAD.saved").rename(log)
+
+    def start_turn_with_failed_read(self):
+        """Start a turn whose read fails, then commit outside the agent."""
+        self.configure()
+        self.empty_commit("base")
+        self.break_head_log()
+        self.hook("UserPromptSubmit", prompt="work")
+        self.restore_head_log()
+        self.assertNotIn("git_watch", self.watched_state())
+        self.empty_commit("out of band")
+
+    def assert_baseline_written(self):
+        state = self.watched_state()
+        self.assertEqual(state["git_watch"]["head"], self.head())
+        self.assertNotIn("git_watch_unavailable", state)
+        self.assertEqual(state["commits"], {})
+
+    def test_stop_reports_a_baseline_adopted_after_a_failed_read_once(self):
+        self.start_turn_with_failed_read()
+
+        output = self.hook("Stop", stop_hook_active=True)
+
+        self.assertEqual(output["systemMessage"].count(WATCH_NOTICE), 1)
+        self.assert_baseline_written()
+        self.assertNotIn(WATCH_NOTICE, json.dumps(self.watched_bash("ls")))
+        self.assertNotIn(
+            WATCH_NOTICE, json.dumps(self.hook("Stop", stop_hook_active=True))
+        )
+
+    def test_tool_call_reports_a_baseline_adopted_after_a_failed_read_once(self):
+        for command in ("ls", "git commit -m wrapped", 'git commit -m "$MSG"', "git commit -m 'x"):
+            with self.subTest(command=command):
+                self.tearDown()
+                self.setUp()
+                self.start_turn_with_failed_read()
+                before = self.hook(
+                    "PreToolUse",
+                    tool_name="Bash",
+                    tool_use_id="watched-call",
+                    tool_input={"command": command},
+                )
+                specific = before["hookSpecificOutput"]
+                self.assertEqual(json.dumps(before).count(WATCH_NOTICE), 1)
+                self.assertEqual(
+                    "updatedInput" in specific, command == "git commit -m wrapped"
+                )
+                self.assert_baseline_written()
+                after = self.hook("Stop", stop_hook_active=True)
+                self.assertNotIn(WATCH_NOTICE, json.dumps(after))
+
+    def test_late_tool_result_reports_a_baseline_adopted_after_a_failed_read(self):
+        for command in ("ls", "git commit -m 'x"):
+            with self.subTest(command=command):
+                self.tearDown()
+                self.setUp()
+                self.start_turn_with_failed_read()
+                output = self.hook(
+                    "PostToolUse",
+                    tool_name="Bash",
+                    tool_use_id="watched-call",
+                    tool_input={"command": command},
+                    tool_response={"exit_code": 0},
+                )
+                self.assertEqual(json.dumps(output).count(WATCH_NOTICE), 1)
+                self.assert_baseline_written()
+
+    def test_next_prompt_reports_a_baseline_adopted_after_a_failed_read(self):
+        self.start_turn_with_failed_read()
+        state = self.watched_state()
+        state.update(disposition="skipped_by_policy", skip_reason="no_meaningful_work")
+        self.state_paths()[0].write_text(json.dumps(state))
+
+        output = json.loads(self.next_turn().stdout)
+
+        self.assertEqual(json.dumps(output).count(WATCH_NOTICE), 1)
+        self.assertEqual(self.watched_state()["turn"], "turn-2")
+        self.assert_baseline_written()
+
+    def test_repair_reports_a_baseline_adopted_after_a_failed_read(self):
+        for hook in ("UserPromptSubmit", "Stop"):
+            with self.subTest(hook=hook):
+                self.tearDown()
+                self.setUp()
+                self.configure()
+                self.empty_commit("base")
+                self.hook("UserPromptSubmit", prompt="work")
+                path = self.state_paths()[0]
+                path.write_text("not json")
+                self.break_head_log()
+                repaired = self.repair(path.stem)
+                self.restore_head_log()
+                self.assertEqual(repaired.returncode, 0, repaired.stderr)
+                self.assertTrue(json.loads(repaired.stdout)["watch_unavailable"])
+                self.assertNotIn("git_watch", self.watched_state())
+                self.empty_commit("out of band")
+
+                extra = (
+                    dict(prompt="more")
+                    if hook == "UserPromptSubmit"
+                    else dict(stop_hook_active=True)
+                )
+                output = self.hook(hook, **extra)
+
+                self.assertEqual(json.dumps(output).count(WATCH_NOTICE), 1)
+                self.assert_baseline_written()
+
+    def test_turn_without_a_failed_read_gives_no_history_notice(self):
+        self.configure()
+        self.empty_commit("base")
+        outputs = [self.hook("UserPromptSubmit", prompt="work")]
+        self.assertNotIn("git_watch_unavailable", self.watched_state())
+        outputs.extend(self.watched_bash("ls"))
+        outputs.append(self.hook("Stop", stop_hook_active=True))
+        self.assertNotIn(WATCH_NOTICE, json.dumps(outputs))
+
+    def test_state_without_a_position_or_flag_adopts_a_baseline_quietly(self):
+        self.configure()
+        self.empty_commit("base")
+        self.hook("UserPromptSubmit", prompt="work")
+        state = self.watched_state()
+        del state["git_watch"]
+        self.state_paths()[0].write_text(json.dumps(state))
+        output = self.hook("Stop", stop_hook_active=True)
+        self.assertNotIn(WATCH_NOTICE, json.dumps(output))
+        self.assert_baseline_written()
 
     def test_bash_after_stop_rearms_reconciliation(self):
         self.configure()
