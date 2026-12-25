@@ -10970,6 +10970,45 @@ class CaptureShellParserTest(NativeCaptureFixture):
                 self.assertEqual(json.dumps(output).count(WATCH_NOTICE), 1)
                 self.assert_baseline_written()
 
+    def test_failing_tool_call_still_reports_an_adopted_baseline_once(self):
+        @contextmanager
+        def invalid_gate():
+            gate = self.home / "capture-state/active.json"
+            gate.write_text("not json")
+            gate.chmod(0o600)
+            yield
+            gate.unlink()
+
+        @contextmanager
+        def busy_gate():
+            with (
+                self.lock_wait_override("0.05"),
+                self.load_native().gate_lock(self.home),
+            ):
+                yield
+
+        for failure, code in (
+            (invalid_gate, "ACTIVE_STATE_INVALID"),
+            (busy_gate, "BlockingIOError"),
+        ):
+            with self.subTest(code=code):
+                self.tearDown()
+                self.setUp()
+                self.start_turn_with_failed_read()
+                with failure():
+                    output = self.hook(
+                        "PreToolUse",
+                        tool_name="Bash",
+                        tool_use_id="watched-call",
+                        tool_input={"command": "git commit -m wrapped"},
+                    )
+                text = output["hookSpecificOutput"]["additionalContext"]
+                self.assertIn(code, text)
+                self.assertEqual(text.count(WATCH_NOTICE), 1)
+                self.assert_baseline_written()
+                stopped = self.hook("Stop", stop_hook_active=True)
+                self.assertNotIn(WATCH_NOTICE, json.dumps(stopped))
+
     def test_next_prompt_reports_a_baseline_adopted_after_a_failed_read(self):
         self.start_turn_with_failed_read()
         state = self.watched_state()

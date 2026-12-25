@@ -4952,7 +4952,14 @@ def capture_hook(home, profile, event):
 
 def engine_hook(home, profile, event):
     notices = []
-    result = engine_event(home, profile, event, notices)
+    try:
+        result = engine_event(home, profile, event, notices)
+    except Exception as error:
+        if not notices:
+            raise
+        # The baseline is already saved, so no later check repeats the notice.
+        code = str(error) if isinstance(error, NativeError) else type(error).__name__
+        raise NativeError("; ".join([code, *notices]).rstrip(".")) from error
     if notices:
         specific = result.setdefault(
             "hookSpecificOutput", {"hookEventName": event.get("hook_event_name")}
