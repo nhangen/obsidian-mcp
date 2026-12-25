@@ -295,6 +295,54 @@ class PackerHelperValidationTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "mislabels platform"):
             packer.validate_helper_vendor(files)
 
+    def test_rejects_repeated_platform_path_valid_then_forged(self):
+        packer = self.load_packer()
+        files = self.files_from_vendor(packer)
+
+        def change(provenance):
+            platforms = provenance["build"]["platforms"]
+            platforms.append(dict(platforms[0], sha256="0" * 64))
+
+        self.forged_provenance(files, change)
+        with self.assertRaisesRegex(ValueError, "repeated platform path"):
+            packer.validate_helper_vendor(files)
+
+    def test_rejects_repeated_platform_path_forged_then_valid(self):
+        packer = self.load_packer()
+        files = self.files_from_vendor(packer)
+
+        def change(provenance):
+            platforms = provenance["build"]["platforms"]
+            platforms.insert(0, dict(platforms[-1], sha256="0" * 64))
+
+        self.forged_provenance(files, change)
+        with self.assertRaisesRegex(ValueError, "repeated platform path"):
+            packer.validate_helper_vendor(files)
+
+    def test_rejects_repeated_license_path_valid_then_forged(self):
+        packer = self.load_packer()
+        files = self.files_from_vendor(packer)
+
+        def change(provenance):
+            licenses = provenance["licenses"]
+            licenses.append(dict(licenses[0], sha256="0" * 64))
+
+        self.forged_provenance(files, change)
+        with self.assertRaisesRegex(ValueError, "repeated license path"):
+            packer.validate_helper_vendor(files)
+
+    def test_rejects_repeated_license_path_forged_then_valid(self):
+        packer = self.load_packer()
+        files = self.files_from_vendor(packer)
+
+        def change(provenance):
+            licenses = provenance["licenses"]
+            licenses.insert(0, dict(licenses[-1], sha256="0" * 64))
+
+        self.forged_provenance(files, change)
+        with self.assertRaisesRegex(ValueError, "repeated license path"):
+            packer.validate_helper_vendor(files)
+
     def test_rejects_forged_toolchain_and_go_sum(self):
         packer = self.load_packer()
         for field, value, message in (
@@ -417,6 +465,71 @@ class PackerHelperValidationTest(unittest.TestCase):
                     self.assertIn(diagnostic, result.stderr)
                     self.assertNotIn("Traceback", result.stderr)
                     self.assertFalse(output.exists())
+
+    def test_cli_refuses_repeated_paths_and_writes_no_release_metadata(self):
+        with tempfile.TemporaryDirectory(prefix="helper-pack-repeated-") as directory:
+            root = Path(directory)
+            fixture = root / "repo"
+            (fixture / "scripts").mkdir(parents=True)
+            shutil.copy2(PACKER, fixture / "scripts")
+            client = fixture / "packages/client"
+            shutil.copytree(CLIENT, client)
+            shutil.copytree(ROOT / "helpers", fixture / "helpers")
+            for name in ("contract.json", "LICENSE"):
+                shutil.copy2(ROOT / name, fixture)
+            dist = fixture / "dist"
+            (dist / "bundle").mkdir(parents=True)
+            stdio = b"export {};\n"
+            (dist / "bundle/stdio.mjs").write_bytes(stdio)
+            (dist / "stdio-build-provenance.json").write_text(
+                json.dumps({
+                    "sha256": hashlib.sha256(stdio).hexdigest(),
+                    "sourceCommit": "f" * 40,
+                    "sourceTreeDirty": False,
+                }),
+                encoding="utf-8",
+            )
+
+            def pack(output):
+                return subprocess.run(
+                    [sys.executable, str(fixture / "scripts" / PACKER.name), "--output", str(output)],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+
+            baseline = root / "baseline"
+            result = pack(baseline)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue((baseline / "release.json").is_file())
+
+            provenance = client / "vendor/shell-capture-parser/BUILD-PROVENANCE.json"
+            original = provenance.read_bytes()
+            document = json.loads(original)
+            document["build"]["platforms"].append(dict(document["build"]["platforms"][0]))
+            provenance.write_text(json.dumps(document), encoding="utf-8")
+            try:
+                output = root / "rejected-bundle"
+                result = pack(output)
+            finally:
+                provenance.write_bytes(original)
+            self.assertEqual(result.returncode, 64, result.stderr)
+            self.assertIn("repeated platform path", result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+            self.assertFalse(output.exists())
+
+            document = json.loads(original)
+            document["licenses"].append(dict(document["licenses"][0]))
+            provenance.write_text(json.dumps(document), encoding="utf-8")
+            try:
+                output = root / "rejected-bundle-licenses"
+                result = pack(output)
+            finally:
+                provenance.write_bytes(original)
+            self.assertEqual(result.returncode, 64, result.stderr)
+            self.assertIn("repeated license path", result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+            self.assertFalse(output.exists())
 
     def test_read_json_object_validates_mapping_shape(self):
         packer = self.load_packer()
