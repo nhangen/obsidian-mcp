@@ -24,6 +24,7 @@ jobs:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/mcp-v')
     needs: verify-and-bundle
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:
@@ -56,6 +57,7 @@ jobs:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/mcp-v') && vars.MCP_NPM_PUBLISH_ENABLED == 'true'
     needs: [verify-and-bundle, publish]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     environment: npm-release
     permissions:
       contents: read
