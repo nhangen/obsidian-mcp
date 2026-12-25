@@ -10934,7 +10934,12 @@ class CaptureShellParserTest(NativeCaptureFixture):
         )
 
     def test_tool_call_reports_a_baseline_adopted_after_a_failed_read_once(self):
-        for command in ("ls", "git commit -m wrapped", 'git commit -m "$MSG"', "git commit -m 'x"):
+        for command, original in (
+            ("ls", ""),
+            ("git commit -m wrapped", ""),
+            ('git commit -m "$MSG"', "HEAD reflog"),
+            ("git commit -m 'x", "could not analyze"),
+        ):
             with self.subTest(command=command):
                 self.tearDown()
                 self.setUp()
@@ -10946,6 +10951,8 @@ class CaptureShellParserTest(NativeCaptureFixture):
                     tool_input={"command": command},
                 )
                 specific = before["hookSpecificOutput"]
+                self.assertEqual(specific["hookEventName"], "PreToolUse")
+                self.assertIn(original, specific["additionalContext"])
                 self.assertEqual(json.dumps(before).count(WATCH_NOTICE), 1)
                 self.assertEqual(
                     "updatedInput" in specific, command == "git commit -m wrapped"
@@ -10966,6 +10973,9 @@ class CaptureShellParserTest(NativeCaptureFixture):
                     tool_use_id="watched-call",
                     tool_input={"command": command},
                     tool_response={"exit_code": 0},
+                )
+                self.assertEqual(
+                    output["hookSpecificOutput"]["hookEventName"], "PostToolUse"
                 )
                 self.assertEqual(json.dumps(output).count(WATCH_NOTICE), 1)
                 self.assert_baseline_written()
