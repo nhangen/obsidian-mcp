@@ -1011,15 +1011,39 @@ test("SIGTERM answers an interrupted upload, then stops even if the client keeps
   assert.match(server.stderr(), /mcp-http-warning shutdown closed 1 connection\(s\) still open after 3000 ms/);
 });
 
-test("shutdown stops a tool call that a surviving connection started after SIGTERM (#171)", async (t) => {
+// Commit metadata calls hang, and record the pid of a subprocess that ignores
+// SIGTERM: only a server that waits for its child gets as far as the SIGKILL.
+async function startServerWithStubbornTool() {
   const { directory, config } = await fixture();
   const bin = join(directory, "bin");
   const pidFile = join(directory, "pid");
   await mkdir(bin);
-  // Ignoring TERM means only a server that waits for its child gets to the SIGKILL.
   await writeFile(join(bin, "bash"), `#!/bin/sh\ncase "$1" in */commit-meta.sh) trap '' TERM; echo $$ > "${pidFile}"; exec sleep 20 ;; esac\nexec /bin/bash "$@"\n`);
   await chmod(join(bin, "bash"), 0o755);
   const server = startServer(config, { PATH: `${bin}:${process.env.PATH}`, MCP_REPOSITORY_ROOTS: directory });
+  return { directory, pidFile, server };
+}
+
+function callStubbornTool(url, bearer, sessionId, directory, agent) {
+  return rawRequest(`${url}/mcp`, {
+    method: "POST",
+    agent,
+    headers: headers(url, bearer, { "Mcp-Session-Id": sessionId, "MCP-Protocol-Version": "2025-11-25" }),
+    body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "obsidian_commit_meta", arguments: { repository: directory } } }),
+  }).catch(() => {});
+}
+
+async function assertToolStopped(pidFile) {
+  const pid = Number(await readFile(pidFile, "utf8"));
+  assert.ok(pid > 0);
+  let alive = true;
+  try { process.kill(pid, 0); } catch { alive = false; }
+  if (alive) process.kill(pid, "SIGKILL");
+  assert.equal(alive, false, "tool subprocess outlived the server");
+}
+
+test("shutdown stops work that a surviving connection started after SIGTERM (#171)", async (t) => {
+  const { directory, pidFile, server } = await startServerWithStubbornTool();
   const agent = new Agent({ keepAlive: true, maxSockets: 1 });
   t.after(async () => { agent.destroy(); await server.stop(); await rm(directory, { recursive: true, force: true }); });
   const url = await server.ready;
@@ -1027,25 +1051,42 @@ test("shutdown stops a tool call that a surviving connection started after SIGTE
   const { upload } = await sigtermDuringUpload(t, server, url, bearer, agent);
   upload.end(" ".repeat(999));
 
-  const initialized = await rawRequest(`${url}/mcp`, {
-    method: "POST", agent, headers: headers(url, bearer), body: JSON.stringify(initialize()),
-  });
-  assert.equal(initialized.status, 200);
-  const call = rawRequest(`${url}/mcp`, {
-    method: "POST",
-    agent,
-    headers: headers(url, bearer, { "Mcp-Session-Id": initialized.headers["mcp-session-id"], "MCP-Protocol-Version": "2025-11-25" }),
-    body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "obsidian_commit_meta", arguments: { repository: directory } } }),
-  }).catch(() => {});
+  const sessionIds = [];
+  for (const id of [1, 2]) {
+    const initialized = await rawRequest(`${url}/mcp`, {
+      method: "POST", agent, headers: headers(url, bearer), body: JSON.stringify(initialize(id)),
+    });
+    assert.equal(initialized.status, 200);
+    sessionIds.push(initialized.headers["mcp-session-id"]);
+  }
+  const call = callStubbornTool(url, bearer, sessionIds[0], directory, agent);
   assert.deepEqual(await closeWithin(server.child, 5_000, "HTTP server with a late tool call"), [0, null]);
   await call;
+  await assertToolStopped(pidFile);
+  assert.match(server.stderr(), /"action":"closed".*"reason":"service-shutdown"/, "the idle late session was left open");
+});
 
-  const pid = Number(await readFile(pidFile, "utf8"));
-  assert.ok(pid > 0);
-  let alive = true;
-  try { process.kill(pid, 0); } catch { alive = false; }
-  if (alive) process.kill(pid, "SIGKILL");
-  assert.equal(alive, false, "tool subprocess outlived the server");
+test("a repeated shutdown signal still waits for the tool subprocess (#171)", async (t) => {
+  const { directory, pidFile, server } = await startServerWithStubbornTool();
+  t.after(async () => { await server.stop(); await rm(directory, { recursive: true, force: true }); });
+  const url = await server.ready;
+  const bearer = token();
+  const initialized = await rawRequest(`${url}/mcp`, {
+    method: "POST", headers: headers(url, bearer), body: JSON.stringify(initialize()),
+  });
+  const call = callStubbornTool(url, bearer, initialized.headers["mcp-session-id"], directory);
+  const deadline = Date.now() + 5_000;
+  while (!(await readFile(pidFile, "utf8").catch(() => "")).trim()) {
+    assert.ok(Date.now() < deadline, "tool subprocess did not start");
+    await new Promise((done) => setTimeout(done, 20));
+  }
+  for (const signal of ["SIGTERM", "SIGINT", "SIGTERM"]) {
+    server.child.kill(signal);
+    await new Promise((done) => setTimeout(done, 30));
+  }
+  assert.deepEqual(await closeWithin(server.child, 5_000, "HTTP server after repeated signals"), [0, null]);
+  await call;
+  await assertToolStopped(pidFile);
 });
 
 test("HTTP server startup fails closed on insecure example or placeholder secrets", async () => {

@@ -787,14 +787,16 @@ function destroyUnusedSockets() {
 }
 
 const shutdownGraceMs = 3_000;
-let shuttingDown = false;
-async function shutdown() {
-  if (shuttingDown) return;
-  shuttingDown = true;
+
+async function stopWork() {
   for (const controller of activeRequests) controller.abort();
   for (const controller of activeStreams) controller.abort();
   await Promise.all([...sessions.values()].map((session) => closeSession(session, configuration, "service-shutdown")));
   await closeActiveChildren();
+}
+
+async function shutdown() {
+  await stopWork();
   await new Promise((resolve) => {
     httpServer.close(resolve);
     destroyUnusedSockets();
@@ -804,12 +806,14 @@ async function shutdown() {
     }, shutdownGraceMs).unref();
   });
   // A connection that outlived the first pass may have started more work.
-  await closeActiveChildren();
+  await stopWork();
 }
 
+let shutdownPromise;
 for (const signal of ["SIGINT", "SIGTERM"]) {
-  process.once(signal, () => {
-    void shutdown().finally(() => process.exit(0));
+  // Not once(): a repeated signal would then kill the server before its children stop.
+  process.on(signal, () => {
+    shutdownPromise ??= shutdown().finally(() => process.exit(0));
   });
 }
 
