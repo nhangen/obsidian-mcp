@@ -2,11 +2,13 @@ import assert from "node:assert/strict";
 import { createHmac, randomBytes } from "node:crypto";
 import { access, chmod, mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
+import { connect } from "node:net";
 import { once } from "node:events";
 import { dirname, join, resolve } from "node:path";
 import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import { test } from "node:test";
+import { closeWithin, stopChild } from "./helpers/child.mjs";
 
 const packageRoot = resolve(dirname(new URL(import.meta.url).pathname), "..");
 const entrypoint = join(packageRoot, "src", "http.mjs");
@@ -55,6 +57,7 @@ function startServer(configPath, settings = {}) {
     if (match) readyResolve(match[1]);
   });
   child.once("error", readyReject);
+  setTimeout(() => readyReject(new Error(`HTTP server not listening after 30 s: ${stderr}`)), 30_000).unref();
   child.once("exit", (code, signal) => {
     if (code !== 0) readyReject(new Error(`HTTP server exited before listening: ${code ?? signal}`));
   });
@@ -63,8 +66,7 @@ function startServer(configPath, settings = {}) {
     ready,
     stderr: () => stderr,
     async stop() {
-      if (child.exitCode === null) child.kill("SIGTERM");
-      await Promise.race([once(child, "close").catch(() => {}), new Promise((resolveStop) => setTimeout(resolveStop, 500))]);
+      await stopChild(child, { graceful: (c) => c.kill("SIGTERM") });
     },
   };
 }
@@ -954,6 +956,29 @@ test("rejected POST in flight across session TTL boundary does not revive sessio
   assert.equal(afterClose.status, 404);
 });
 
+for (const [state, bytes] of [["no bytes", ""], ["incomplete headers", "POST /mcp HTTP/1.1\r\nHost: 127"]]) {
+  test(`SIGTERM stops the server while a client holds a connection that sent ${state} (#171)`, async (t) => {
+    const { directory, config } = await fixture();
+    const server = startServer(config);
+    let socket;
+    t.after(async () => {
+      socket?.destroy();
+      await server.stop();
+      await rm(directory, { recursive: true, force: true });
+    });
+    const url = await server.ready;
+    socket = connect(new URL(url).port, "127.0.0.1");
+    socket.on("error", () => {});
+    await once(socket, "connect");
+    if (bytes) await new Promise((resolveWrite) => socket.write(bytes, resolveWrite));
+    // A round trip on a second connection proves the server has accepted the held one.
+    await rawRequest(`${url}/mcp`, { method: "GET", headers: { Connection: "close" } });
+
+    server.child.kill("SIGTERM");
+    assert.deepEqual(await closeWithin(server.child, 5_000, "HTTP server after SIGTERM"), [0, null]);
+  });
+}
+
 test("HTTP server startup fails closed on insecure example or placeholder secrets", async () => {
   const { directory, config } = await fixture();
   try {
@@ -979,7 +1004,7 @@ test("HTTP server startup fails closed on insecure example or placeholder secret
       });
       let stderr = "";
       child.stderr.on("data", (chunk) => { stderr += chunk; });
-      const [code] = await once(child, "close");
+      const [code] = await closeWithin(child, 15_000, "HTTP server with a placeholder secret");
       assert.equal(code, 1);
       assert.match(stderr, /MCP_HTTP_JWT_SECRET must not use an example or placeholder secret/);
     }

@@ -763,9 +763,27 @@ for (const [key, setting] of Object.entries(subprocessTimeoutSettings)) {
     process.stderr.write(`mcp-http-warning ${setting} (${subprocessTimeouts[key]}) plus the ${childTerminationGraceMs} ms termination grace is not below MCP_HTTP_REQUEST_TIMEOUT_MS (${configuration.requestTimeoutMs}); a slow call will be cancelled by the HTTP request timeout\n`);
   }
 }
+const openSockets = new Set();
+const unansweredRequests = new Set();
 const httpServer = createHttpServer((req, res) => {
+  unansweredRequests.add(req);
+  res.once("close", () => unansweredRequests.delete(req));
   void handleRequest(req, res, configuration);
 });
+httpServer.on("connection", (socket) => {
+  openSockets.add(socket);
+  socket.once("close", () => openSockets.delete(socket));
+});
+
+// httpServer.close() neither treats a connection that has not sent a complete
+// request as idle nor keeps enforcing headersTimeout, so one such client would
+// hold shutdown open forever. Sockets still being answered are left to finish.
+function destroyUnusedSockets() {
+  const answering = new Set([...unansweredRequests].map((req) => req.socket));
+  for (const socket of openSockets) {
+    if (!answering.has(socket)) socket.destroy();
+  }
+}
 
 let shuttingDown = false;
 async function shutdown() {
@@ -775,7 +793,10 @@ async function shutdown() {
   for (const controller of activeStreams) controller.abort();
   await Promise.all([...sessions.values()].map((session) => closeSession(session, configuration, "service-shutdown")));
   await closeActiveChildren();
-  await new Promise((resolve) => httpServer.close(resolve));
+  await new Promise((resolve) => {
+    httpServer.close(resolve);
+    destroyUnusedSockets();
+  });
 }
 
 for (const signal of ["SIGINT", "SIGTERM"]) {
