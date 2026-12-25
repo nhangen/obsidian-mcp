@@ -725,10 +725,12 @@ memory and response details remain bounded. The plugin must keep its admission
 barrier closed during drain and handoff.
 
 On valid prompts, verified terminal sessions move automatically out of hot
-admission accounting. Only active or unresolved work consumes the 256-session
-budget. New capture pauses advisably at that active-work limit; resolving existing
-work releases capacity without new configuration. SessionStart inspects an
-existing session but never creates enrollment; the first valid prompt enrolls it.
+admission accounting. Only sessions with a started write or other unresolved work
+consume the 256-session budget. Idle open and pending turns do not, although drain
+still reports pending turns as unresolved. New capture pauses advisably at that
+active-work limit; resolving existing work releases capacity without new
+configuration. SessionStart inspects an existing session but never creates
+enrollment; the first valid prompt enrolls it.
 
 Terminal binding/state pairs are preserved in private immutable digest-addressed
 records under `archive/<session-hash>`, with a current location/generation index
