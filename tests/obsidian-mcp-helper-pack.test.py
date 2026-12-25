@@ -553,6 +553,8 @@ class PackerHelperValidationTest(unittest.TestCase):
             packer.read_json_object(b'"string"', "test")
         with self.assertRaisesRegex(ValueError, "test is not valid JSON"):
             packer.read_json_object(b"not json", "test")
+        with self.assertRaisesRegex(ValueError, "repeated JSON key"):
+            packer.read_json_object(b'{"a": {"b": 1, "b": 2}}', "test")
 
     def test_server_reference_rejects_non_mapping_inputs(self):
         packer = self.load_packer()
