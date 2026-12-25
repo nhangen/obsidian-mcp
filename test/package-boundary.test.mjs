@@ -79,6 +79,7 @@ function collectOutput(child) {
 async function run(command, args, { limitMs = 120_000, ...options } = {}) {
   // Its own process group, so a timeout also reaches descendants such as the
   // test runner under `npm test`; survivors would keep our pipes, and this file, open.
+  // It misses commands a nested copy of this suite starts, which get their own groups.
   const child = spawn(command, args, { ...options, detached: true, stdio: ["ignore", "pipe", "pipe"] });
   let stdout = "";
   let stderr = "";
@@ -97,6 +98,7 @@ async function run(command, args, { limitMs = 120_000, ...options } = {}) {
     } catch {
       // The whole group is already gone.
     }
+    error.message += `\nstdout: ${stdout.slice(-4000)}\nstderr: ${stderr.slice(-4000)}`;
     throw error;
   }
   if (code !== 0) throw new Error(`${label} exited with ${code ?? signal}: ${stderr || stdout}`);
@@ -192,8 +194,8 @@ test("run kills the whole process group when its limit expires (#171)", { timeou
   t.after(() => rm(fixture, { recursive: true, force: true }));
   const pidFile = join(fixture, "pid");
   // The trailing `:` stops sh from exec'ing node, which would leave no grandchild.
-  const script = `"${process.execPath}" -e 'require("fs").writeFileSync(process.argv[1], String(process.pid)); setInterval(() => {}, 1000)' "${pidFile}"; :`;
-  await assert.rejects(run("sh", ["-c", script], { limitMs: 5_000 }), /still running after 5000 ms/);
+  const script = `echo progress; echo problem >&2; "${process.execPath}" -e 'require("fs").writeFileSync(process.argv[1], String(process.pid)); setInterval(() => {}, 1000)' "${pidFile}"; :`;
+  await assert.rejects(run("sh", ["-c", script], { limitMs: 5_000 }), /still running after 5000 ms\nstdout: progress\n\nstderr: problem\n$/);
   const pid = Number(await readFile(pidFile, "utf8"));
   assert.ok(pid > 0);
   const deadline = Date.now() + 5_000;
@@ -211,12 +213,14 @@ test("run kills the whole process group when its limit expires (#171)", { timeou
 });
 
 test("packed tarball installs its locked runtime dependencies with npm ci", { timeout: 60_000 }, async (t) => {
+  // Below this test's own timeout, so a stuck command is stopped and named.
+  const runDeadline = Date.now() + 55_000;
   const fixture = await mkdtemp(join(tmpdir(), "mcp-locked-install-"));
   const children = new Set();
   t.after(() => stopAndRemove(children, fixture));
-  await run("npm", ["pack", "--silent", "--ignore-scripts", "--pack-destination", fixture], { cwd: packageRoot });
+  await run("npm", ["pack", "--silent", "--ignore-scripts", "--pack-destination", fixture], { cwd: packageRoot, limitMs: runDeadline - Date.now() });
   const tarball = join(fixture, (await readdir(fixture)).find((name) => name.endsWith(".tgz")));
-  await run("tar", ["-xzf", tarball, "-C", fixture], { cwd: fixture });
+  await run("tar", ["-xzf", tarball, "-C", fixture], { cwd: fixture, limitMs: runDeadline - Date.now() });
   const installedRoot = join(fixture, "package");
   const lockPath = join(installedRoot, "dist", "runtime-lock.json");
   const lock = JSON.parse(await readFile(lockPath, "utf8"));
@@ -225,7 +229,7 @@ test("packed tarball installs its locked runtime dependencies with npm ci", { ti
   assert.equal(lock.version, manifest.version);
   assert.deepEqual(lock.packages[""].dependencies, manifest.dependencies);
   await copyFile(lockPath, join(installedRoot, "package-lock.json"));
-  await run("npm", ["ci", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund"], { cwd: installedRoot });
+  await run("npm", ["ci", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund"], { cwd: installedRoot, limitMs: runDeadline - Date.now() });
   for (const [path, entry] of Object.entries(lock.packages)) {
     if (path === "" || entry.dev) continue;
     const dependency = JSON.parse(await readFile(join(installedRoot, path, "package.json"), "utf8"));
