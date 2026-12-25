@@ -3,10 +3,10 @@ import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { spawn } from "node:child_process";
-import { once } from "node:events";
 import { createHmac } from "node:crypto";
 import { request as httpRequest } from "node:http";
 import { test } from "node:test";
+import { closeWithin, stopChild } from "./helpers/child.mjs";
 
 const packageRoot = resolve(dirname(new URL(import.meta.url).pathname), "..");
 const entrypoint = join(packageRoot, "src", "http.mjs");
@@ -59,6 +59,7 @@ function startServer(configPath) {
     if (match) readyResolve(match[1]);
   });
   child.once("error", readyReject);
+  setTimeout(() => readyReject(new Error(`HTTP server not listening after 30 s: ${stderr}`)), 30_000).unref();
   child.once("exit", (code, signal) => {
     if (code !== 0) readyReject(new Error(`HTTP server exited before listening: ${code ?? signal}`));
   });
@@ -69,8 +70,7 @@ function startServer(configPath) {
     stdout: () => stdout,
     stderr: () => stderr,
     async stop() {
-      if (child.exitCode === null) child.kill("SIGTERM");
-      await Promise.race([once(child, "close").catch(() => {}), new Promise((resolveStop) => setTimeout(resolveStop, 500))]);
+      await stopChild(child, { graceful: (c) => c.kill("SIGTERM") });
     },
   };
 }
@@ -423,7 +423,7 @@ test("monitor CLI runs through the deployed current symlink", async (t) => {
   child.stderr.on("data", (chunk) => {
     stderr += chunk;
   });
-  const [code] = await once(child, "close");
+  const [code] = await closeWithin(child, 15_000, "monitor CLI without configuration");
   assert.equal(code, 1);
   assert.match(stderr, /MCP_HTTP_JWT_SECRET is required/);
 });

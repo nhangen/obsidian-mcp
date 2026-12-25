@@ -763,24 +763,57 @@ for (const [key, setting] of Object.entries(subprocessTimeoutSettings)) {
     process.stderr.write(`mcp-http-warning ${setting} (${subprocessTimeouts[key]}) plus the ${childTerminationGraceMs} ms termination grace is not below MCP_HTTP_REQUEST_TIMEOUT_MS (${configuration.requestTimeoutMs}); a slow call will be cancelled by the HTTP request timeout\n`);
   }
 }
+const openSockets = new Set();
+const unansweredRequests = new Set();
 const httpServer = createHttpServer((req, res) => {
+  unansweredRequests.add(req);
+  res.once("close", () => unansweredRequests.delete(req));
   void handleRequest(req, res, configuration);
 });
+httpServer.on("connection", (socket) => {
+  openSockets.add(socket);
+  socket.once("close", () => openSockets.delete(socket));
+});
 
-let shuttingDown = false;
-async function shutdown() {
-  if (shuttingDown) return;
-  shuttingDown = true;
+// httpServer.close() neither treats a connection that has not sent a complete
+// request as idle nor keeps enforcing headersTimeout, so one such client would
+// hold shutdown open forever. Sockets still being answered get until the shutdown
+// deadline, since a client that never reads or never stops sending would hold too.
+function destroyUnusedSockets() {
+  const answering = new Set([...unansweredRequests].map((req) => req.socket));
+  for (const socket of openSockets) {
+    if (!answering.has(socket)) socket.destroy();
+  }
+}
+
+const shutdownGraceMs = 3_000;
+
+async function stopWork() {
   for (const controller of activeRequests) controller.abort();
   for (const controller of activeStreams) controller.abort();
   await Promise.all([...sessions.values()].map((session) => closeSession(session, configuration, "service-shutdown")));
   await closeActiveChildren();
-  await new Promise((resolve) => httpServer.close(resolve));
 }
 
+async function shutdown() {
+  await stopWork();
+  await new Promise((resolve) => {
+    httpServer.close(resolve);
+    destroyUnusedSockets();
+    setTimeout(() => {
+      process.stderr.write(`mcp-http-warning shutdown closed ${openSockets.size} connection(s) still open after ${shutdownGraceMs} ms\n`);
+      httpServer.closeAllConnections();
+    }, shutdownGraceMs).unref();
+  });
+  // A connection that outlived the first pass may have started more work.
+  await stopWork();
+}
+
+let shutdownPromise;
 for (const signal of ["SIGINT", "SIGTERM"]) {
-  process.once(signal, () => {
-    void shutdown().finally(() => process.exit(0));
+  // Not once(): a repeated signal would then kill the server before its children stop.
+  process.on(signal, () => {
+    shutdownPromise ??= shutdown().finally(() => process.exit(0));
   });
 }
 
