@@ -208,7 +208,10 @@ stable idempotency key, canonical path, affected paths, status, error code,
 retryability, recovery requirement, and fixed client guidance. An unknown result
 after dispatch is `ambiguous` and requires authoritative-path verification before
 retrying with the same key. Arbitrary server strings, bridge stderr, and request
-content are never copied into diagnostics.
+content are never copied into diagnostics. If the write launcher closes its
+input or output before the append is sent, the refusal waits up to two seconds for it
+to exit and adds its exit status or signal number. A refusal without that line does not
+show that the launcher is still running.
 An idempotency-key conflict directs the operator to verify the existing idempotency
 record. A heading-identity conflict instead directs the operator to verify the note's
 full commit identity.

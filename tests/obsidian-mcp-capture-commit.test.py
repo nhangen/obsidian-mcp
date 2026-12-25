@@ -36,6 +36,15 @@ scenario = os.environ.get("FAKE_SCENARIO", "committed")
 Path(os.environ["FAKE_STARTED"]).write_text("started")
 Path(os.environ["FAKE_BRIDGE_PID"]).write_text(str(os.getpid()))
 
+if scenario in ("exit-at-start", "exit-on-initialize", "killed-on-initialize"):
+    sys.stderr.write(os.environ["FAKE_SECRET"])
+    sys.stderr.flush()
+    if scenario != "exit-at-start":
+        sys.stdin.readline()
+    if scenario == "killed-on-initialize":
+        os.kill(os.getpid(), 9)
+    sys.exit(64)
+
 def send(value):
     sys.stdout.write(json.dumps(value, separators=(",", ":")) + "\n")
     sys.stdout.flush()
@@ -59,10 +68,21 @@ for line in sys.stdin:
             result["capabilities"]["tools"] = []
         if scenario == "no-server-info":
             result.pop("serverInfo")
+        if scenario == "stdin-closed-after-initialize":
+            os.close(0)
         send({"jsonrpc":"2.0","id":request["id"],"result":result})
+        if scenario == "stdin-closed-after-initialize":
+            os._exit(64)
     elif request.get("method") == "notifications/initialized":
         continue
     elif request.get("method") == "tools/list":
+        if scenario == "exit-on-tools-list":
+            sys.exit(64)
+        if scenario == "stdin-closed-after-tools-list":
+            os.close(0)
+        if scenario == "stdout-closed-on-tools-list":
+            os.close(1)
+            time.sleep(60)
         properties = {name:{"type":"string"} for name in ("content","section","target_path","skip_if_hash","idempotency_key")}
         if scenario.startswith("without-"):
             properties.pop(scenario.removeprefix("without-"))
@@ -78,6 +98,8 @@ for line in sys.stdin:
             tool["inputSchema"] = {"type":"object"}
         tools = {"no-tool": [], "duplicate-tool": [tool, tool], "tools-not-list": {}}.get(scenario, [tool])
         send({"jsonrpc":"2.0","id":request["id"],"result":{"tools":tools}})
+        if scenario == "stdin-closed-after-tools-list":
+            os._exit(64)
     elif request.get("method") == "tools/call":
         arguments = request["params"]["arguments"]
         with Path(os.environ["FAKE_CALLS"]).open("a") as handle:
@@ -121,6 +143,8 @@ for line in sys.stdin:
             child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
             Path(os.environ["FAKE_CHILD_PID"]).write_text(str(child.pid))
             exit_after_send = True
+        elif scenario == "exit-after-dispatch":
+            sys.exit(64)
         elif scenario == "malformed":
             sys.stderr.write(os.environ["FAKE_SECRET"])
             sys.stderr.flush()
@@ -831,6 +855,40 @@ class CaptureCommitTest(unittest.TestCase):
             not status.stdout.strip() or status.stdout.strip().startswith("Z"),
             status.stdout,
         )
+
+    def test_launcher_exit_before_dispatch_reports_its_status_without_its_stderr(self):
+        secret = "do-not-print-this-secret"
+        for scenario, reason in (
+            ("exit-at-start", "exited with status 64"),
+            ("exit-on-initialize", "exited with status 64"),
+            ("killed-on-initialize", "was killed by signal 9"),
+            ("stdin-closed-after-initialize", "exited with status 64"),
+            ("exit-on-tools-list", "exited with status 64"),
+        ):
+            with self.subTest(scenario=scenario):
+                result = self.run_capture(
+                    self.event(), scenario=scenario, secret=secret
+                )
+                self.assert_error(
+                    result,
+                    "BRIDGE_PROTOCOL",
+                    f"The write launcher {reason} before the append was sent.",
+                )
+                self.assertFalse(self.calls.exists())
+
+    def test_launcher_that_hangs_up_but_keeps_running_reports_no_status(self):
+        result = self.run_capture(self.event(), scenario="stdout-closed-on-tools-list")
+        self.assert_error(result, "BRIDGE_PROTOCOL")
+        self.assertFalse(self.calls.exists())
+
+    def test_launcher_exit_after_dispatch_stays_ambiguous(self):
+        for scenario in ("exit-after-dispatch", "stdin-closed-after-tools-list"):
+            with self.subTest(scenario=scenario):
+                result = self.run_capture(self.event(), scenario=scenario)
+                envelope = self.failure_envelope(result)
+                self.assertEqual(envelope["status"], "ambiguous")
+                self.assertEqual(envelope["client_error"], "BRIDGE_PROTOCOL")
+                self.assertNotIn("detail", envelope)
 
     def test_diagnostics_never_echo_bridge_or_context_secrets(self):
         secret = "do-not-print-this-secret"
