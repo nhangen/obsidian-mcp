@@ -105,7 +105,7 @@ export const subprocessTimeouts = Object.freeze({
 export const childTerminationGraceMs = 500;
 const protocolVersions = ["2026-07-28", "2025-11-25"];
 const activeChildren = new Set();
-const pendingTerminations = new WeakMap();
+const pendingTerminations = new Map();
 const stdioScopesByProfile = Object.freeze({
   read: Object.freeze(["vault:read", "repo:read"]),
   write: Object.freeze(["vault:read", "repo:read", "vault:write"]),
@@ -322,7 +322,19 @@ async function terminateChild(child) {
       clearTimeout(hardTimer);
       resolveChild();
     };
-    child.once("close", finish);
+    child.once("close", () => {
+      if (settled) return;
+      // A descendant can close both pipes and still belong to the helper's group.
+      if (process.platform !== "win32" && child.pid) {
+        try {
+          process.kill(-child.pid, 0);
+          return;
+        } catch (error) {
+          if (error.code !== "ESRCH") return;
+        }
+      }
+      finish();
+    });
     try {
       if (process.platform === "win32") child.kill("SIGTERM");
       else process.kill(-child.pid, "SIGTERM");
@@ -1474,7 +1486,8 @@ ${transcript}
 }
 
 export async function closeActiveChildren() {
-  await Promise.all([...activeChildren].map((child) => terminateChild(child)));
+  const children = new Set([...activeChildren, ...pendingTerminations.keys()]);
+  await Promise.all([...children].map((child) => terminateChild(child)));
 }
 
 function stdioScopes({ write = false, read = false } = {}) {

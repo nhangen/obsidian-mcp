@@ -708,7 +708,21 @@ test("MCP_COMMIT_META_TIMEOUT_MS caps commit metadata independently of the keepe
 
 test("shutdown waits for cancellation to kill a process group after its leader exits", {
   skip: process.platform === "win32",
-}, async (t) => {
+}, (t) => checkShutdownDuringCancellation(t, {}));
+
+test("shutdown waits for cancellation when the descendant redirects both pipes", {
+  skip: process.platform === "win32",
+}, (t) => checkShutdownDuringCancellation(t, { redirect: true }));
+
+test("shutdown waits for cancellation after the keeper closes its pipes", {
+  skip: process.platform === "win32",
+}, (t) => checkShutdownDuringCancellation(t, { redirect: true, keeper: true }));
+
+test("shutdown skips escalation after the helper group exits", {
+  skip: process.platform === "win32",
+}, (t) => checkShutdownDuringCancellation(t, { ordinary: true }));
+
+async function checkShutdownDuringCancellation(t, { redirect = false, keeper = false, ordinary = false }) {
   const fixture = await mkdtemp(join(tmpdir(), "mcp-shutdown-cancel-"));
   const vault = join(fixture, "vault");
   const config = join(fixture, "obsidian.local.md");
@@ -720,32 +734,37 @@ test("shutdown waits for cancellation to kill a process group after its leader e
   await writeFile(config, `---\nvault_path: ${vault}\n---\n`);
   await writeFile(join(bin, "bash"), `#!/bin/sh
 case "$1" in
-  */commit-meta.sh) ;;
+  */${keeper ? "keeper" : "commit-meta.sh"}) ;;
   *) exit 2 ;;
 esac
+if [ "${ordinary}" = true ]; then
+  printf 'ready\\n' > "$0.ready"
+  exec sleep 15
+fi
 (
   trap '' TERM
   printf 'ready\\n' > "$0.ready"
-  exec sleep 15
+  exec sleep 15${redirect ? " >/dev/null 2>&1" : ""}
 ) &
 wait
 `, { mode: 0o755 });
-  // Run the shutdown handler at the leader's exit, within the SIGTERM grace period.
+  // Keeper removes the child from activeChildren on close, before shutdown can see it.
   await writeFile(preload, `
 import { ChildProcess } from "node:child_process";
 import { writeSync } from "node:fs";
 
 const kill = process.kill;
 process.kill = function (pid, signal) {
+  if (${ordinary} && signal === "SIGKILL") writeSync(2, "attempted SIGKILL\\n");
   const result = kill.call(this, pid, signal);
-  if (pid < 0) writeSync(2, \`group \${-pid} \${signal}\\n\`);
+  if (pid < 0 && signal !== 0) writeSync(2, \`group \${-pid} \${signal}\\n\`);
   return result;
 };
 
 const emit = ChildProcess.prototype.emit;
 ChildProcess.prototype.emit = function (event, ...args) {
   const result = emit.call(this, event, ...args);
-  if (event === "exit" && this.signalCode === "SIGTERM") {
+  if (event === "${keeper ? "close" : "exit"}" && this.signalCode === "SIGTERM") {
     process.emit("SIGTERM");
   }
   return result;
@@ -754,6 +773,7 @@ ChildProcess.prototype.emit = function (event, ...args) {
 
   const server = startServer(config, {
     PATH: `${bin}${delimiter}${process.env.PATH}`,
+    MCP_STDIO_PROFILE: keeper ? "write" : "read",
     NODE_OPTIONS: `--import=${pathToFileURL(preload).href}`,
   });
   t.after(async () => {
@@ -780,14 +800,21 @@ ChildProcess.prototype.emit = function (event, ...args) {
     jsonrpc: "2.0",
     id: 2,
     method: "tools/call",
-    params: { name: "obsidian_commit_meta", arguments: { repository: repositoryRoot } },
+    params: keeper
+      ? { name: "obsidian_keeper_save", arguments: { title: "Shutdown", body: "test", resolved: true, folder_hint: "Inbox", idempotency_key: "shutdown" } }
+      : { name: "obsidian_commit_meta", arguments: { repository: repositoryRoot } },
   });
   await waitForFile(marker, (contents) => contents === "ready\n");
   server.notification({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 2 } });
 
   assert.deepEqual(await closeWithin(server.child, 5_000, "stdio server after helper exit"), [0, null]);
+  if (ordinary) {
+    assert.match(server.stderr(), /group \d+ SIGTERM/);
+    assert.doesNotMatch(server.stderr(), /SIGKILL/);
+    return;
+  }
   assert.match(server.stderr(), /group (\d+) SIGTERM\ngroup \1 SIGKILL\n/);
-});
+}
 
 test("modern discovery and SIGTERM shutdown are covered separately", async (t) => {
   const fixture = await mkdtemp(join(tmpdir(), "mcp-signal-"));
