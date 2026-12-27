@@ -403,9 +403,13 @@ stamp_verifier "$stamped_bundle"
 
 # Refused configurations must stop before the verifier, not fail in or after it.
 assert_refused_early() {
-  test -d "$1" || fail "$2 had no output directory"
-  test ! -e "$1/python-identity" || fail "$2 reached the bridge verifier"
-  test ! -e "$1/argv" || fail "$2 started the bridge"
+  local status="$1" output="$2" scenario="$3"
+  test "$status" -eq 64 || fail "$scenario returned $status instead of 64"
+  test -d "$output" || fail "$scenario had no output directory"
+  printf '%s\n' 'obsidian-mcp-client: invalid configuration' | cmp -s - "$output.err" ||
+    fail "$scenario did not report a configuration refusal"
+  test ! -e "$output/python-identity" || fail "$scenario reached the bridge verifier"
+  test ! -e "$output/argv" || fail "$scenario started the bridge"
 }
 
 cat >"$fake_bin/npx" <<'SH'
@@ -514,8 +518,9 @@ for scenario in missing_endpoint bad_userinfo empty_token tailnet_without_optin 
   mkdir -p "$tmp/$scenario"
   if HOME="$fake_home" PATH="$fake_bin:/usr/bin:/bin" OBSIDIAN_MCP_TEST_DIR="$tmp/$scenario" OBSIDIAN_MCP_NPX="$fake_bin/npx" OBSIDIAN_MCP_ALLOW_HTTP=1 OBSIDIAN_MCP_READ_ENDPOINT='http://127.0.0.1:3010/mcp' OBSIDIAN_MCP_READ_CREDENTIAL_PROVIDER=env OBSIDIAN_MCP_READ_TOKEN_ENV=TEST_READ_TOKEN TEST_READ_TOKEN=read-secret "${env_args[@]}" "$stamped_bundle/bin/obsidian-mcp-read" >"$tmp/$scenario.out" 2>"$tmp/$scenario.err"; then
     fail "$scenario was accepted"
+  else
+    assert_refused_early "$?" "$tmp/$scenario" "$scenario"
   fi
-  assert_refused_early "$tmp/$scenario" "$scenario"
   ! grep -Fq 'read-secret' "$tmp/$scenario.out" "$tmp/$scenario.err" || fail "$scenario printed a secret"
 done
 
@@ -532,16 +537,18 @@ grep -qx 'http://100.64.0.1:3010/mcp' "$tailnet_ip_output/argv" || fail "trusted
 mkdir -p "$tmp/extra"
 if HOME="$fake_home" PATH="$fake_bin:/usr/bin:/bin" OBSIDIAN_MCP_TEST_DIR="$tmp/extra" OBSIDIAN_MCP_NPX="$fake_bin/npx" OBSIDIAN_MCP_READ_ENDPOINT='https://mcp.example.invalid/mcp' OBSIDIAN_MCP_READ_CREDENTIAL_PROVIDER=env OBSIDIAN_MCP_READ_TOKEN_ENV=TEST_READ_TOKEN TEST_READ_TOKEN=read-secret "$stamped_bundle/bin/obsidian-mcp-read" --header 'Authorization:override' >"$tmp/extra.out" 2>"$tmp/extra.err"; then
   fail "extra bridge arguments were accepted"
+else
+  assert_refused_early "$?" "$tmp/extra" "extra bridge arguments"
 fi
-assert_refused_early "$tmp/extra" "extra bridge arguments"
 
 file_token="$tmp/file-token"
 printf '%s' file-secret >"$file_token"
 mkdir -p "$tmp/file-insecure"
 if HOME="$fake_home" PATH="$fake_bin:/usr/bin:/bin" OBSIDIAN_MCP_TEST_DIR="$tmp/file-insecure" OBSIDIAN_MCP_NPX="$fake_bin/npx" OBSIDIAN_MCP_READ_ENDPOINT='https://mcp.example.invalid/mcp' OBSIDIAN_MCP_READ_CREDENTIAL_PROVIDER=file OBSIDIAN_MCP_READ_TOKEN_FILE="$file_token" "$stamped_bundle/bin/obsidian-mcp-read" >"$tmp/file-insecure.out" 2>"$tmp/file-insecure.err"; then
   fail "world-readable file token was accepted"
+else
+  assert_refused_early "$?" "$tmp/file-insecure" "world-readable file token"
 fi
-assert_refused_early "$tmp/file-insecure" "world-readable file token"
 chmod 600 "$file_token"
 
 legacy_bundle="$tmp/legacy-packed-client"
@@ -569,8 +576,9 @@ PY
 mkdir -p "$tmp/legacy-gnu-stat"
 if HOME="$fake_home" PATH="$gnu_stat_bin:$fake_bin:/usr/bin:/bin" OBSIDIAN_MCP_TEST_DIR="$tmp/legacy-gnu-stat" OBSIDIAN_MCP_NPX="$fake_bin/npx" OBSIDIAN_MCP_READ_ENDPOINT='https://mcp.example.invalid/mcp' OBSIDIAN_MCP_READ_CREDENTIAL_PROVIDER=file OBSIDIAN_MCP_READ_TOKEN_FILE="$file_token" "$legacy_bundle/bin/obsidian-mcp-read" >"$tmp/legacy-gnu-stat.out" 2>"$tmp/legacy-gnu-stat.err"; then
   fail "legacy mixed-output stat fallback was accepted"
+else
+  assert_refused_early "$?" "$tmp/legacy-gnu-stat" "legacy mixed-output stat fallback"
 fi
-assert_refused_early "$tmp/legacy-gnu-stat" "legacy mixed-output stat fallback"
 
 file_output="$tmp/file"
 mkdir -p "$file_output"
@@ -588,8 +596,9 @@ printf 'bad\rvalue' >"$crlf_file"
 mkdir -p "$tmp/crlf-file"
 if HOME="$fake_home" PATH="$fake_bin:/usr/bin:/bin" OBSIDIAN_MCP_TEST_DIR="$tmp/crlf-file" OBSIDIAN_MCP_NPX="$fake_bin/npx" OBSIDIAN_MCP_READ_ENDPOINT='https://mcp.example.invalid/mcp' OBSIDIAN_MCP_READ_CREDENTIAL_PROVIDER=file OBSIDIAN_MCP_READ_TOKEN_FILE="$crlf_file" "$stamped_bundle/bin/obsidian-mcp-read" >"$tmp/crlf-file.out" 2>"$tmp/crlf-file.err"; then
   fail "CRLF file token was accepted"
+else
+  assert_refused_early "$?" "$tmp/crlf-file" "CRLF file token"
 fi
-assert_refused_early "$tmp/crlf-file" "CRLF file token"
 
 keychain_output="$tmp/keychain"
 mkdir -p "$keychain_output"
