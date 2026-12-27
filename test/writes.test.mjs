@@ -448,6 +448,8 @@ test("stdio keeper save merges date and tags with frontmatter the note already h
       "---\nTags: [mine]\ndate: 2026-03-15\n---\nBody", [/^tags ignored: .* already sets tags$/]],
     ["Mixed Case Date Wins", { body: "---\nDATE: 2020-01-01\n---\nBody", date: "2026-03-15" },
       "---\nDATE: 2020-01-01\n---\nBody", [/^date ignored: .* already sets date$/]],
+    ["Similar Keys", { body: "---\nmyTags: [mine]\nDATE_extra: 2020-01-01\n---\nBody", tags: ["other"], date: "2026-03-15" },
+      "---\nmyTags: [mine]\nDATE_extra: 2020-01-01\ntags: [other]\ndate: 2026-03-15\n---\nBody", []],
     ["Unclosed", { body: "---\nowner: me\nBody", tags: ["a"] }, "---\nowner: me\nBody", [/unclosed frontmatter$/]],
     ["Not Bare Opener", { body: "---\r\nowner: me\r\n---\r\nBody", tags: ["a"] }, "---\r\nowner: me\r\n---\r\nBody", [/not a bare --- line$/]],
     ["Byte Order Mark", { body: "\uFEFF---\ntags: [mine]\n---\nBody", tags: ["a"] }, "\uFEFF---\ntags: [mine]\n---\nBody", [/not a bare --- line$/]],
