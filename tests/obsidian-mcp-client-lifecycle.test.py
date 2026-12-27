@@ -1263,7 +1263,7 @@ class ClientLifecycleTest(unittest.TestCase):
 import errno, os, runpy, sys
 from pathlib import Path
 
-script, prefix, target, *arguments = sys.argv[1:]
+script, prefix, target, caller, *arguments = sys.argv[1:]
 journal = os.path.join(prefix, ".transition.json")
 original = Path.lstat
 inspecting_dry_run = False
@@ -1273,7 +1273,11 @@ def lstat(path):
     name = os.fspath(path)
     if name == journal:
         inspecting_dry_run = True
-    if inspecting_dry_run and name == target:
+    if (
+        inspecting_dry_run
+        and name == target
+        and sys._getframe(1).f_code.co_name == caller
+    ):
         inspecting_dry_run = False
         raise PermissionError(errno.EACCES, "injected inspection error", name)
     return original(path)
@@ -1282,8 +1286,12 @@ Path.lstat = lstat
 sys.argv = [script, "--prefix", prefix, "--dry-run", *arguments]
 runpy.run_path(script, run_name="__main__")
 """
-        for target in (self.prefix, self.prefix / "releases"):
-            with self.subTest(target=target.name):
+        for target, caller in (
+            (self.prefix, "path_exists"),
+            (self.prefix, "validate_managed_directory"),
+            (self.prefix / "releases", "validate_managed_parents"),
+        ):
+            with self.subTest(target=target.name, caller=caller):
                 result = subprocess.run(
                     [
                         sys.executable,
@@ -1292,6 +1300,7 @@ runpy.run_path(script, run_name="__main__")
                         str(self.installer(self.bundle_a)),
                         str(self.prefix),
                         str(target),
+                        caller,
                         "--bundle",
                         str(self.bundle_a),
                         "--release-sha256",

@@ -147,6 +147,50 @@ class NativeCaptureFixture(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout or "{}")
 
+    def interrupt_hook_after_watch_state(self, path, head, event, *, phase="position"):
+        program = """
+import json, os, sys, types
+from pathlib import Path
+script, target, head, phase, *args = sys.argv[1:]
+sys.argv = [script, *args]
+module = types.ModuleType("watch_fixture")
+module.__file__ = script
+exec(compile(Path(script).read_text(), script, "exec"), module.__dict__)
+replace = os.replace
+def interrupt(source, destination):
+    if str(destination) != target:
+        return replace(source, destination)
+    state = json.loads(Path(source).read_bytes())
+    matched = state.get("git_watch", {}).get("head") == head
+    acknowledged = matched and "git_watch_unavailable" not in state
+    if phase == "before-ack" and acknowledged:
+        os._exit(73)
+    replace(source, destination)
+    if phase == "position" and matched:
+        os._exit(73)
+    if phase == "after-ack" and acknowledged:
+        os._exit(73)
+    if phase == "snapshot" and matched and state["snapshots"]:
+        os._exit(73)
+module.os.replace = interrupt
+raise SystemExit(module.main())
+"""
+        result = subprocess.run(
+            [
+                sys.executable, "-c", program,
+                str(self.bundle / "bin/obsidian-mcp-native"), str(path), head, phase,
+                "hook", "--home", str(self.home),
+            ],
+            input=json.dumps(event), env=dict(self.environment, PYTHONUNBUFFERED="0"),
+            text=True, capture_output=True, timeout=30,
+        )
+        self.assertEqual(result.returncode, 73, result.stderr)
+        if phase in ("before-ack", "after-ack"):
+            self.assertTrue(result.stdout, "warning was acknowledged before stdout was flushed")
+            self.assertEqual(json.loads(result.stdout)["systemMessage"].count(WATCH_NOTICE), 1)
+        else:
+            self.assertEqual(result.stdout, "")
+
     def put_stale_watcher_snapshot(self, path):
         state = json.loads(path.read_text())
         state["snapshots"]["stale-watcher"] = dict(
@@ -7904,6 +7948,136 @@ module.hook(home, descriptor, json.loads(event))
             [("pending", head)],
         )
 
+    def stop_with_flush(self, native, worktree, flush):
+        event = self.event("Stop", cwd=str(worktree), stop_hook_active=True)
+        output = io.StringIO()
+        argv = [native.__file__, "hook", "--home", str(self.home)]
+        with (
+            mock.patch.object(native, "input_json", return_value=event),
+            mock.patch.object(sys, "argv", argv),
+            mock.patch.object(sys, "stdout", output),
+            mock.patch.object(output, "flush", flush),
+        ):
+            self.assertEqual(native.main(), 0)
+        self.assertIn(WATCH_NOTICE, output.getvalue())
+
+    def test_watch_ack_defers_while_parent_gate_is_busy(self):
+        worktree, path = self.move_after_failed_read()
+        native = self.load_native()
+        with (self.home / "capture-state/active.lock").open("rb") as gate:
+            self.stop_with_flush(
+                native, worktree, lambda: fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            )
+        self.assertIn("git_watch_unavailable", json.loads(path.read_text()))
+        retry = self.hook("Stop", cwd=str(worktree), stop_hook_active=True)
+        self.assertIn(WATCH_NOTICE, retry["systemMessage"])
+        self.assertNotIn("git_watch_unavailable", json.loads(path.read_text()))
+
+    def skip_for_retention(self, path):
+        state = json.loads(path.read_text())
+        skipped = self.cli(
+            "skip", "--home", str(self.home), "--session", path.stem,
+            "--turn", state["turn"], "--reason", "no_meaningful_work",
+        )
+        self.assertEqual(skipped.returncode, 0, skipped.stderr)
+        return state
+
+    def test_watch_ack_does_not_change_state_during_retention(self):
+        worktree, path = self.move_after_failed_read()
+        self.skip_for_retention(path)
+        native = self.load_native()
+        home, profile = native.load_profile(self.home)
+        prompt = self.event("UserPromptSubmit", session_id="second", prompt="New work")
+        write = native.atomic_write
+
+        def interrupt_archive(target, body, **options):
+            write(target, body, **options)
+            if target.name == "retention-journal.json":
+                raise OSError("interrupted after journal publication")
+
+        def begin_retention():
+            with mock.patch.object(native, "atomic_write", interrupt_archive):
+                native.hook(home, profile, prompt)
+            self.assertTrue((home / "retention-journal.json").is_file())
+
+        self.stop_with_flush(native, worktree, begin_retention)
+        resumed = self.hook("UserPromptSubmit", session_id="second", prompt="New work")
+        self.assertIn("obsidian_keeper_save", json.dumps(resumed))
+        self.assertFalse((home / "retention-journal.json").exists())
+        self.assertFalse(path.exists())
+
+    def interrupt_pending_warning_ack(self):
+        worktree, path = self.move_after_failed_read()
+        self.git("-C", str(worktree), "commit", "--allow-empty", "-m", "after move")
+        head = self.git("-C", str(worktree), "rev-parse", "HEAD").stdout.strip()
+        self.interrupt_hook_after_watch_state(
+            path, head, self.event("Stop", cwd=str(worktree), stop_hook_active=True),
+            phase="before-ack",
+        )
+        return worktree, path, head
+
+    def test_rebind_retires_only_the_moved_sessions_warning_staging(self):
+        _, path, _ = self.interrupt_pending_warning_ack()
+        staged, = self.home.rglob(".watch-ack-*")
+        other = staged.with_name(".watch-ack-" + self.session_key("another"))
+        other.write_bytes(b"other session")
+        queued = json.loads(path.read_text())["commits"]
+
+        self.hook("SessionStart", source="resume")
+        self.assertFalse(path.exists())
+        self.assertFalse(staged.exists())
+        self.assertEqual(other.read_bytes(), b"other session")
+        retry = self.hook("Stop", stop_hook_active=True)
+        self.assertIn(WATCH_NOTICE, retry["systemMessage"])
+        moved, = self.state_paths()
+        self.assertEqual(json.loads(moved.read_text())["commits"], queued)
+
+    def test_archive_retires_interrupted_warning_staging(self):
+        worktree, path = self.move_after_failed_read()
+        state = self.skip_for_retention(path)
+        self.interrupt_hook_after_watch_state(
+            path, state["git_watch"]["head"],
+            self.event("Stop", cwd=str(worktree), stop_hook_active=True), phase="before-ack",
+        )
+        staged, = self.home.rglob(".watch-ack-*")
+        self.hook("UserPromptSubmit", session_id="second", prompt="New work")
+        self.assertFalse(path.exists())
+        self.assertFalse(staged.exists())
+        archived = self.cli("status", "--home", str(self.home), "--session", path.stem)
+        self.assertEqual(archived.returncode, 0, archived.stderr)
+        self.assertEqual(json.loads(archived.stdout)["turn"], state["turn"])
+
+    def test_interrupted_warning_ack_preserves_pending_commit_and_retry(self):
+        worktree, path, head = self.interrupt_pending_warning_ack()
+        stop = dict(cwd=str(worktree), stop_hook_active=True)
+        queued = json.loads(path.read_text())["commits"]
+        pending, = queued.values()
+        self.assertEqual((pending["status"], pending["event"]["commit"]), ("pending", head))
+        retry = self.hook("Stop", **stop)
+        self.assertIn(WATCH_NOTICE, retry.get("systemMessage", ""))
+        self.assertEqual(json.loads(path.read_text())["commits"], queued)
+        self.assertNotIn(WATCH_NOTICE, json.dumps(self.hook("Stop", **stop)))
+        self.assertTrue(self.drain()["complete"])
+        self.assertFalse(list(self.home.rglob(".watch-ack-*")))
+
+    def test_interrupted_watch_keeps_the_pending_commit_and_warning(self):
+        worktree, path = self.move_after_failed_read()
+        self.git("-C", str(worktree), "commit", "--allow-empty", "-m", "after move")
+        head = self.git("-C", str(worktree), "rev-parse", "HEAD").stdout.strip()
+        stop = dict(cwd=str(worktree), stop_hook_active=True)
+        event = dict(self.event("Stop"), **stop)
+
+        self.interrupt_hook_after_watch_state(path, head, event)
+
+        queued = json.loads(path.read_text())["commits"]
+        self.assertEqual(
+            [(item["status"], item["event"]["commit"]) for item in queued.values()],
+            [("pending", head)],
+        )
+        self.assertEqual(json.dumps(self.hook("Stop", **stop)).count(WATCH_NOTICE), 1)
+        self.assertEqual(json.loads(path.read_text())["commits"], queued)
+        self.assertNotIn(WATCH_NOTICE, json.dumps(self.hook("Stop", **stop)))
+
     def test_worktree_move_keeps_a_failed_read_until_it_is_reported(self):
         worktree, path = self.move_after_failed_read()
         stopped = self.hook("Stop", cwd=str(worktree), stop_hook_active=True)
@@ -7960,7 +8134,7 @@ module.hook(home, descriptor, json.loads(event))
         self.assertEqual(self.binding()["project"], str(worktree))
         self.assertEqual(self.binding()["archiveWorkspace"], self.workspace_key(self.project))
 
-    def missing_source_worktree(self, *, skip=True):
+    def missing_source_worktree(self, *, skip=True, archive=False):
         self.configure()
         worktree = self.add_worktree()
         self.hook("UserPromptSubmit", cwd=str(worktree), prompt="in worktree")
@@ -7980,6 +8154,10 @@ module.hook(home, descriptor, json.loads(event))
                 "no_meaningful_work",
             )
             self.assertEqual(result.returncode, 0, result.stderr)
+        if archive:
+            self.hook(
+                "UserPromptSubmit", cwd=str(worktree), session_id="other", prompt="Other work"
+            )
         shutil.rmtree(str(worktree))
         return worktree_key, worktree_child
 
@@ -8002,6 +8180,7 @@ module.hook(home, descriptor, json.loads(event))
             json.dumps(advisory),
         )
         self.assertNotIn("with pending evidence", json.dumps(advisory))
+        self.assertNotIn("source state unreadable", json.dumps(advisory))
         self.assert_refusal_left_binding(worktree_key)
 
     def test_missing_source_workspace_reports_open_turn_as_pending(self):
@@ -8017,8 +8196,7 @@ module.hook(home, descriptor, json.loads(event))
         )
         self.assert_refusal_left_binding(worktree_key)
 
-    def test_managed_worktree_transition_reports_missing_source_workspace_with_pending_evidence(self):
-        worktree_key, worktree_child = self.missing_source_worktree()
+    def add_missing_source_pending_commit(self, worktree_child):
         state_path = self.session_state(worktree_child)
         state = json.loads(state_path.read_bytes())
         self.assertNotIn(state.get("disposition"), ("open", "pending"))
@@ -8034,6 +8212,10 @@ module.hook(home, descriptor, json.loads(event))
             metadata={},
         )
         state_path.write_text(json.dumps(state))
+
+    def test_managed_worktree_transition_reports_missing_source_workspace_with_pending_evidence(self):
+        worktree_key, worktree_child = self.missing_source_worktree()
+        self.add_missing_source_pending_commit(worktree_child)
         advisory = self.hook("UserPromptSubmit", cwd=str(self.project), prompt="next")
         self.assertIn(
             "SESSION_WORKSPACE_CHANGED; original workspace path missing with pending evidence",
@@ -8084,6 +8266,7 @@ module.hook(home, descriptor, json.loads(event))
             advisory["permissionDecisionReason"],
         )
         self.assertNotIn("with pending evidence", advisory["permissionDecisionReason"])
+        self.assertNotIn("source state unreadable", advisory["permissionDecisionReason"])
         self.assert_refusal_left_binding(worktree_key)
 
     def test_missing_source_workspace_pretooluse_reports_open_turn_as_pending(self):
@@ -8104,6 +8287,58 @@ module.hook(home, descriptor, json.loads(event))
             "SESSION_WORKSPACE_CHANGED; original workspace path missing with pending evidence",
             advisory["permissionDecisionReason"],
         )
+        self.assert_refusal_left_binding(worktree_key)
+
+    def test_missing_source_workspace_pretooluse_reports_pending_commit(self):
+        worktree_key, worktree_child = self.missing_source_worktree()
+        self.add_missing_source_pending_commit(worktree_child)
+        state_path = self.session_state(worktree_child)
+        pending_state = state_path.read_bytes()
+
+        advisory = self.hook(
+            "PreToolUse",
+            cwd=str(self.project),
+            tool_name="mcp__obsidian-write__obsidian_keeper_save",
+            tool_use_id="pretool-pending-commit",
+            tool_input={},
+        )["hookSpecificOutput"]
+
+        self.assertEqual(advisory["permissionDecision"], "deny")
+        self.assertIn(
+            "SESSION_WORKSPACE_CHANGED; original workspace path missing with pending evidence",
+            advisory["permissionDecisionReason"],
+        )
+        self.assertEqual(state_path.read_bytes(), pending_state)
+        self.assert_refusal_left_binding(worktree_key)
+
+    def test_missing_source_workspace_pretooluse_refuses_archived_binding(self):
+        worktree_key, worktree_child = self.missing_source_worktree(archive=True)
+        session = self.session_key("session-1")
+        binding_path = self.home / "bindings" / (session + ".json")
+        index_path = self.home / "archive" / session / "index.json"
+        index = index_path.read_bytes()
+        self.assertEqual(json.loads(index)["location"], "archive")
+        self.assertFalse(binding_path.exists())
+        self.assertFalse(self.session_state(worktree_child).exists())
+
+        advisory = self.hook(
+            "PreToolUse",
+            cwd=str(self.project),
+            tool_name="mcp__obsidian-write__obsidian_keeper_save",
+            tool_use_id="pretool-archived-binding",
+            tool_input={},
+        )["hookSpecificOutput"]
+
+        self.assertEqual(advisory["permissionDecision"], "deny")
+        self.assertIn(
+            "SESSION_WORKSPACE_CHANGED; original workspace path missing",
+            advisory["permissionDecisionReason"],
+        )
+        self.assertNotIn("with pending evidence", advisory["permissionDecisionReason"])
+        self.assertNotIn("source state unreadable", advisory["permissionDecisionReason"])
+        self.assertEqual(index_path.read_bytes(), index)
+        self.assertFalse(binding_path.exists())
+        self.assertFalse(self.session_state(worktree_child).exists())
         self.assert_refusal_left_binding(worktree_key)
 
     def test_missing_source_workspace_reports_projectless_binding_as_invalid(self):
@@ -8722,6 +8957,11 @@ module.hook(home, descriptor, json.loads(event))
                 "snapshots": {"0" * 64: {"call": "commit", "command": "git commit"}}
             },
             "save request": {"session_request": self.session_arguments(path)},
+            "outside commit": {
+                "outside_commits": {
+                    "1" * 64: {"status": "pending", "event": {}, "metadata": {}}
+                }
+            },
         }
         for name, fields in unresolved.items():
             with self.subTest(name):
@@ -11052,6 +11292,48 @@ class CaptureShellParserTest(NativeCaptureFixture):
         self.assertNotIn(
             WATCH_NOTICE, json.dumps(self.hook("Stop", stop_hook_active=True))
         )
+
+    def test_wrapped_retry_reports_recovered_history_without_replacing_snapshot(self):
+        self.start_turn_with_failed_read()
+        tool = dict(
+            tool_name="Bash", tool_use_id="wrapped-retry",
+            tool_input={"command": "git commit -m wrapped"},
+        )
+        self.interrupt_hook_after_watch_state(
+            self.state_paths()[0], self.head(), self.event("PreToolUse", **tool),
+            phase="snapshot",
+        )
+        snapshots = self.watched_state()["snapshots"]
+        snapshot, = snapshots.values()
+        retry = self.hook("PreToolUse", **tool)["hookSpecificOutput"]
+        self.assertEqual(retry["updatedInput"]["command"], snapshot["wrapped"])
+        self.assertEqual(retry.get("additionalContext", "").count(WATCH_NOTICE), 1)
+        self.assertEqual(self.watched_state()["snapshots"], snapshots)
+        self.assertNotIn(WATCH_NOTICE, json.dumps(self.hook("PreToolUse", **tool)))
+
+    def test_warning_is_flushed_before_acknowledgment(self):
+        self.start_turn_with_failed_read()
+        self.interrupt_hook_after_watch_state(
+            self.state_paths()[0], self.head(), self.event("Stop", stop_hook_active=True),
+            phase="after-ack",
+        )
+        self.assert_baseline_written()
+        self.assertNotIn(WATCH_NOTICE, json.dumps(self.hook("Stop", stop_hook_active=True)))
+
+    def test_interrupted_baseline_recovery_keeps_the_warning(self):
+        self.start_turn_with_failed_read()
+        path = self.state_paths()[0]
+        head = self.head()
+
+        self.interrupt_hook_after_watch_state(
+            path, head, self.event("Stop", stop_hook_active=True)
+        )
+
+        self.assertEqual(self.watched_state()["git_watch"]["head"], head)
+        retry = self.hook("Stop", stop_hook_active=True)
+        self.assertEqual(json.dumps(retry).count(WATCH_NOTICE), 1)
+        self.assert_baseline_written()
+        self.assertNotIn(WATCH_NOTICE, json.dumps(self.hook("Stop", stop_hook_active=True)))
 
     def test_tool_call_reports_a_baseline_adopted_after_a_failed_read_once(self):
         for command, original in (
