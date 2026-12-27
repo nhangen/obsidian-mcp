@@ -7086,12 +7086,21 @@ def state_unavailable(home, session):
     return not valid
 
 
-def acknowledge_watch_notices(watch_acks):
-    # A concurrent hook can record a newer failed read before this lock is
-    # reacquired. Only clear the warning that was included in the response.
+def acknowledge_watch_notices(profile_home, watch_acks):
     for (home, session), warning in watch_acks.items():
         try:
-            with state_lock(home, session, create=False, wait=0) as (state, path):
+            with ExitStack() as locks:
+                if home != profile_home:
+                    # A parent journal can already contain an exact copy of the child state.
+                    locks.enter_context(gate_lock(profile_home, wait=0))
+                    journal = profile_home / "retention-journal.json"
+                    rebinds = profile_home / REBIND_JOURNAL
+                    if journal.exists() or journal.is_symlink() or unpublished_user_state(profile_home):
+                        continue
+                    if (rebinds.exists() or rebinds.is_symlink()) and any(streamed_entries(rebinds)):
+                        continue
+                state, path = locks.enter_context(state_lock(home, session, create=False, wait=0))
+                # A concurrent hook can record a newer failed read before this lock is reacquired.
                 if state is not None and state.get("git_watch_unavailable") == warning:
                     del state["git_watch_unavailable"]
                     atomic_write(path, encode(state))
@@ -7274,7 +7283,7 @@ def dispatch_command(args, extra, locks):
             print(response, flush=True)
             # Error adapters can replace the response assembled by the engine.
             if watch_acks and WATCH_UNAVAILABLE.rstrip(".") in response:
-                acknowledge_watch_notices(watch_acks)
+                acknowledge_watch_notices(home, watch_acks)
             return 0
         elif args.operation in ("prepare", "retry"):
             result = (

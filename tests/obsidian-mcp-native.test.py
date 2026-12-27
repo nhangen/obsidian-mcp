@@ -7935,6 +7935,60 @@ module.hook(home, descriptor, json.loads(event))
             [("pending", head)],
         )
 
+    def stop_with_flush(self, native, worktree, flush):
+        event = self.event("Stop", cwd=str(worktree), stop_hook_active=True)
+        output = io.StringIO()
+        argv = [native.__file__, "hook", "--home", str(self.home)]
+        with (
+            mock.patch.object(native, "input_json", return_value=event),
+            mock.patch.object(sys, "argv", argv),
+            mock.patch.object(sys, "stdout", output),
+            mock.patch.object(output, "flush", flush),
+        ):
+            self.assertEqual(native.main(), 0)
+        self.assertIn(WATCH_NOTICE, output.getvalue())
+
+    def test_watch_ack_defers_while_parent_gate_is_busy(self):
+        worktree, path = self.move_after_failed_read()
+        native = self.load_native()
+        with (self.home / "capture-state/active.lock").open("rb") as gate:
+            self.stop_with_flush(
+                native, worktree, lambda: fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            )
+        self.assertIn("git_watch_unavailable", json.loads(path.read_text()))
+        retry = self.hook("Stop", cwd=str(worktree), stop_hook_active=True)
+        self.assertIn(WATCH_NOTICE, retry["systemMessage"])
+        self.assertNotIn("git_watch_unavailable", json.loads(path.read_text()))
+
+    def test_watch_ack_does_not_change_state_during_retention(self):
+        worktree, path = self.move_after_failed_read()
+        state = json.loads(path.read_text())
+        skipped = self.cli(
+            "skip", "--home", str(self.home), "--session", path.stem,
+            "--turn", state["turn"], "--reason", "no_meaningful_work",
+        )
+        self.assertEqual(skipped.returncode, 0, skipped.stderr)
+        native = self.load_native()
+        home, profile = native.load_profile(self.home)
+        prompt = self.event("UserPromptSubmit", session_id="second", prompt="New work")
+        write = native.atomic_write
+
+        def interrupt_archive(target, body, **options):
+            write(target, body, **options)
+            if target.name == "retention-journal.json":
+                raise OSError("interrupted after journal publication")
+
+        def begin_retention():
+            with mock.patch.object(native, "atomic_write", interrupt_archive):
+                native.hook(home, profile, prompt)
+            self.assertTrue((home / "retention-journal.json").is_file())
+
+        self.stop_with_flush(native, worktree, begin_retention)
+        resumed = self.hook("UserPromptSubmit", session_id="second", prompt="New work")
+        self.assertIn("obsidian_keeper_save", json.dumps(resumed))
+        self.assertFalse((home / "retention-journal.json").exists())
+        self.assertFalse(path.exists())
+
     def test_interrupted_watch_keeps_the_pending_commit_and_warning(self):
         worktree, path = self.move_after_failed_read()
         self.git("-C", str(worktree), "commit", "--allow-empty", "-m", "after move")
