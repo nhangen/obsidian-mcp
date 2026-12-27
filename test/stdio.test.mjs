@@ -734,18 +734,23 @@ test("shutdown reports a denied group kill after the leader exits", {
   skip: process.platform === "win32",
 }, (t) => checkShutdownDuringCancellation(t, { denyKill: true }));
 
+test("shutdown escalates despite a disconnected diagnostic stream", {
+  skip: process.platform === "win32",
+}, (t) => checkShutdownDuringCancellation(t, { closedStderr: true }));
+
 test("shutdown skips escalation after the helper group exits", {
   skip: process.platform === "win32",
 }, (t) => checkShutdownDuringCancellation(t, { ordinary: true }));
 
 async function checkShutdownDuringCancellation(t, {
-  redirect = false, keeper = false, ordinary = false, repeat = false, lateRequest = false, denyKill = false,
+  redirect = false, keeper = false, ordinary = false, repeat = false, lateRequest = false, denyKill = false, closedStderr = false,
 }) {
   const fixture = await mkdtemp(join(tmpdir(), "mcp-shutdown-cancel-"));
   const vault = join(fixture, "vault");
   const config = join(fixture, "obsidian.local.md");
   const bin = join(fixture, "bin");
   const marker = join(bin, "bash.ready");
+  const trace = join(fixture, "group-signals");
   const preload = join(fixture, "shutdown-on-exit.mjs");
   await mkdir(vault);
   await mkdir(bin);
@@ -779,16 +784,22 @@ wait
   // Keeper removes the child from activeChildren on close, before shutdown can see it.
   await writeFile(preload, `
 import { ChildProcess } from "node:child_process";
-import { writeSync } from "node:fs";
+import { appendFileSync, writeSync } from "node:fs";
 
 const kill = process.kill;
 process.kill = function (pid, signal) {
   if (${ordinary} && signal === "SIGKILL") writeSync(2, "attempted SIGKILL\\n");
+  if (${closedStderr} && pid < 0 && signal === "SIGTERM") {
+    appendFileSync(${JSON.stringify(trace)}, "group " + -pid + " denied\\n");
+    throw Object.assign(new Error(), { code: "EPERM" });
+  }
   if (${denyKill} && pid < 0 && signal === "SIGKILL") {
     throw Object.assign(new Error("private fixture detail"), { code: "EPERM" });
   }
   const result = kill.call(this, pid, signal);
-  if (pid < 0 && signal !== 0) writeSync(2, \`group \${-pid} \${signal}\\n\`);
+  if (${closedStderr} && pid < 0 && signal === "SIGKILL") {
+    appendFileSync(${JSON.stringify(trace)}, "group " + -pid + " SIGKILL\\n");
+  } else if (pid < 0 && signal !== 0) writeSync(2, \`group \${-pid} \${signal}\\n\`);
   return result;
 };
 
@@ -815,8 +826,9 @@ ChildProcess.prototype.emit = function (event, ...args) {
   });
   t.after(async () => {
     await stopChild(server.child, { graceful: (c) => c.kill("SIGKILL"), waitMs: 500 });
-    const group = server.stderr().match(/group (\d+) SIGTERM/)?.[1];
-    if (group && !server.stderr().includes(`group ${group} SIGKILL`)) {
+    const signals = closedStderr ? await readFile(trace, "utf8").catch(() => "") : server.stderr();
+    const group = signals.match(/group (\d+) (?:SIGTERM|denied)/)?.[1];
+    if (group && !signals.includes(`group ${group} SIGKILL`)) {
       try {
         process.kill(-Number(group), "SIGKILL");
       } catch (error) {
@@ -842,10 +854,15 @@ ChildProcess.prototype.emit = function (event, ...args) {
       : { name: "obsidian_commit_meta", arguments: { repository: repositoryRoot } },
   });
   await waitForFile(marker, (contents) => contents === "ready\n");
+  if (closedStderr) server.child.stderr.destroy();
   server.notification({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 2 } });
 
   assert.deepEqual(await closeWithin(server.child, 5_000, "stdio server after helper exit"), [0, null]);
   if (lateRequest) assert.equal(await readFile(marker, "utf8"), "ready\n");
+  if (closedStderr) {
+    assert.match(await readFile(trace, "utf8"), /group (\d+) denied\ngroup \1 SIGKILL\n/);
+    return;
+  }
   if (denyKill) {
     assert.match(server.stderr(), /group \d+ SIGTERM/);
     assert.match(server.stderr(), /helper group SIGKILL failed \(EPERM\).*direct child not signaled/);

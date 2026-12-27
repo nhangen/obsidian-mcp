@@ -112,7 +112,8 @@ const stdioScopesByProfile = Object.freeze({
 });
 
 function stderr(message) {
-  process.stderr.write(`mcp-server: ${message}\n`);
+  // Console tolerates a disconnected stderr pipe during helper shutdown.
+  console.error(`mcp-server: ${message}`);
 }
 
 function codedError(code, detail, outcome, publicDetail) {
