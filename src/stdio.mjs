@@ -959,6 +959,7 @@ async function dailyAppend({ content, section, date, target_path, skip_if_hash, 
   if (section) args.push("--section", section);
   if (skip_if_hash) args.push("--skip-if-hash", skip_if_hash);
   const fallback = emptyWriteOutcome(requestId, idempotencyKey, targetPath, [targetPath]);
+  throwIfAborted(signal);
   return withStagedInitFile(init_content, (initFile) => {
     throwIfAborted(signal);
     return executeKeeperWrite(initFile ? [...args, "--init-file", initFile] : args, content, signal, fallback, subprocessTimeouts.dailyAppend, subprocessTimeoutSettings.dailyAppend);

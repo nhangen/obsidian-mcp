@@ -914,6 +914,11 @@ fs.lstat = async (path, ...args) => {
   }
   return lstat(path, ...args);
 };
+const mkdtemp = fs.mkdtemp;
+fs.mkdtemp = (prefix, ...args) => {
+  if (prefix.endsWith("/obsidian-init-")) writeSync(2, "late staging\\n");
+  return mkdtemp(prefix, ...args);
+};
 syncBuiltinESMExports();
 const spawn = ChildProcess.prototype.spawn;
 ChildProcess.prototype.spawn = function (options) {
@@ -1005,7 +1010,10 @@ process.kill = (pid, signal) => {
             "io.modelcontextprotocol/clientCapabilities": {},
           },
           name: "obsidian_daily_append",
-          arguments: { content: "test", target_path: `Queued/${id}.md`, idempotency_key: `queued-${id}` },
+          arguments: {
+            content: "test", target_path: `Queued/${id}.md`, idempotency_key: `queued-${id}`,
+            ...(id === 4 ? { init_content: "seed" } : {}),
+          },
         },
       });
     }
@@ -1016,6 +1024,6 @@ process.kill = (pid, signal) => {
   if (blockDrain) {
     assert.match(server.stderr(), /blocked completion/);
     assert.match(server.stderr(), /group terminated[\s\S]*drain still blocked/);
-    assert.doesNotMatch(server.stderr(), /late keeper/);
+    assert.doesNotMatch(server.stderr(), /late keeper|late staging/);
   }
 }
