@@ -386,15 +386,21 @@ import sys
 
 path = pathlib.Path(sys.argv[1])
 text = path.read_text()
+main = "def main() -> int:\n"
 call = '    verified_files(root, manifest.get("readBridge"))\n'
+assert text.count(main) == 1, "verifier entry point moved"
 assert text.count(call) == 1, "verifier validation call moved"
-stamp = (
+entry = (
     "    import os\n"
-    '    Path(os.environ["OBSIDIAN_MCP_TEST_DIR"], "python-identity").write_text(\n'
+    '    output = Path(os.environ["OBSIDIAN_MCP_TEST_DIR"])\n'
+    '    (output / "verifier-started").touch()\n'
+)
+stamp = (
+    '    (output / "python-identity").write_text(\n'
     '        f"{[sys.version, sys.executable, sys.prefix]}\\n"\n'
     "    )\n"
 )
-path.write_text(text.replace(call, stamp + call))
+path.write_text(text.replace(main, main + entry).replace(call, stamp + call))
 PY
 }
 stamped_bundle="$tmp/stamped-client"
@@ -408,12 +414,13 @@ assert_refused_early() {
   test -d "$output" || fail "$scenario had no output directory"
   printf '%s\n' 'obsidian-mcp-client: invalid configuration' | cmp -s - "$output.err" ||
     fail "$scenario did not report a configuration refusal"
-  test ! -e "$output/python-identity" || fail "$scenario reached the bridge verifier"
-  test ! -e "$output/argv" || fail "$scenario started the bridge"
+  test ! -e "$output/verifier-started" || fail "$scenario reached the bridge verifier"
+  test ! -e "$output/bridge-started" || fail "$scenario started the bridge"
 }
 
 cat >"$fake_bin/npx" <<'SH'
 #!/bin/sh
+: >"$OBSIDIAN_MCP_TEST_DIR/bridge-started" || exit 1
 if ! cmp -s "$OBSIDIAN_MCP_TEST_DIR/python-identity" "${0%/*}/../python-identity"; then
   echo 'launcher did not verify the bridge with the selected Python' >&2
   exit 1
@@ -626,7 +633,7 @@ for scenario in missing_bridge changed_bridge changed_provenance nonexecutable_h
   fi
   cmp -s "$output/python-identity" "$tmp/python-identity" || fail "$scenario was not checked with the selected Python"
   grep -Fq 'invalid read bridge' "$output/stderr" || fail "$scenario was not rejected by the bridge verifier"
-  test ! -e "$output/argv" || fail "$scenario reached a bridge process"
+  test ! -e "$output/bridge-started" || fail "$scenario reached a bridge process"
   ! grep -Fq 'read-secret' "$output/stdout" "$output/stderr" || fail "$scenario printed a credential"
 
   write_fail_output="$tmp/$scenario-write-launch"
@@ -636,7 +643,7 @@ for scenario in missing_bridge changed_bridge changed_provenance nonexecutable_h
   fi
   cmp -s "$write_fail_output/python-identity" "$tmp/python-identity" || fail "$scenario was not checked with the selected Python on write"
   grep -Fq 'invalid read bridge' "$write_fail_output/stderr" || fail "$scenario was not rejected by the bridge verifier on write"
-  test ! -e "$write_fail_output/argv" || fail "$scenario reached a bridge process on write"
+  test ! -e "$write_fail_output/bridge-started" || fail "$scenario reached a bridge process on write"
   ! grep -Fq 'write-secret' "$write_fail_output/stdout" "$write_fail_output/stderr" || fail "$scenario printed a write credential"
 done
 
