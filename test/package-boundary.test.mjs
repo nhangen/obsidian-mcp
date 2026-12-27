@@ -1029,13 +1029,16 @@ test("extracted package builds, tests, and runs without sibling plugin or repo",
     },
   });
 
+  const checkoutDependencyLink = join(fixture, "checkout-node_modules");
   const dependencyTarget = join(fixture, "dependencies");
   const dependencyLink = join(fixture, "source-node_modules");
   const extractedDependencies = join(extractedRoot, "node_modules");
-  await cp(await realpath(join(packageRoot, "node_modules")), dependencyTarget, {
+  await symlink(join(packageRoot, "node_modules"), checkoutDependencyLink, "dir");
+  await cp(await realpath(checkoutDependencyLink), dependencyTarget, {
     recursive: true,
     verbatimSymlinks: true,
   });
+  assert.ok((await lstat(dependencyTarget)).isDirectory(), "first dependency copy must be a real directory before writing the marker");
   await symlink(dependencyTarget, dependencyLink, "dir");
   const marker = join(dependencyTarget, ".standalone-source");
   await writeFile(marker, "keep");
