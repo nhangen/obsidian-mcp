@@ -1179,6 +1179,7 @@ def reconcile_retention(home):
             sync_directory(archive)
             sync_directory(home)
             binding_path.unlink(missing_ok=True)
+            watch_ack_staging(child, session).unlink(missing_ok=True)
             state_path.unlink(missing_ok=True)
             sync_directory(binding_path.parent)
             sync_directory(state_path.parent)
@@ -1327,6 +1328,10 @@ def bound_child(home, profile, record, *, inspect=False):
             except FileNotFoundError:
                 raise NativeError("ENROLLED_STATE_MISSING") from None
     return child, descriptor
+
+
+def watch_ack_staging(home, session):
+    return home / (".watch-ack-" + session)
 
 
 def session_state_path(home, session):
@@ -1646,6 +1651,7 @@ def clear_session_files(child, session):
     with gate_lock(child) as gate:
         if (active_request(child) or {}).get("session") == session:
             release_gate(gate)
+    watch_ack_staging(child, session).unlink(missing_ok=True)
     for name in (session + ".json", session + ".lock"):
         candidate = directory / name
         if candidate.exists() or candidate.is_symlink():
@@ -7103,7 +7109,7 @@ def acknowledge_watch_notices(profile_home, watch_acks):
                 if state is not None and state.get("git_watch_unavailable") == warning:
                     del state["git_watch_unavailable"]
                     # An interrupted acknowledgment is disposable, unlike a pending capture.
-                    atomic_write(path, encode(state), staging=home / (".watch-ack-" + session))
+                    atomic_write(path, encode(state), staging=watch_ack_staging(home, session))
         except (NativeError, OSError):
             # A later response can repeat the warning if acknowledgement fails.
             pass

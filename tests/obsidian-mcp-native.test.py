@@ -7973,14 +7973,18 @@ module.hook(home, descriptor, json.loads(event))
         self.assertIn(WATCH_NOTICE, retry["systemMessage"])
         self.assertNotIn("git_watch_unavailable", json.loads(path.read_text()))
 
-    def test_watch_ack_does_not_change_state_during_retention(self):
-        worktree, path = self.move_after_failed_read()
+    def skip_for_retention(self, path):
         state = json.loads(path.read_text())
         skipped = self.cli(
             "skip", "--home", str(self.home), "--session", path.stem,
             "--turn", state["turn"], "--reason", "no_meaningful_work",
         )
         self.assertEqual(skipped.returncode, 0, skipped.stderr)
+        return state
+
+    def test_watch_ack_does_not_change_state_during_retention(self):
+        worktree, path = self.move_after_failed_read()
+        self.skip_for_retention(path)
         native = self.load_native()
         home, profile = native.load_profile(self.home)
         prompt = self.event("UserPromptSubmit", session_id="second", prompt="New work")
@@ -8002,14 +8006,50 @@ module.hook(home, descriptor, json.loads(event))
         self.assertFalse((home / "retention-journal.json").exists())
         self.assertFalse(path.exists())
 
-    def test_interrupted_warning_ack_preserves_pending_commit_and_retry(self):
+    def interrupt_pending_warning_ack(self):
         worktree, path = self.move_after_failed_read()
         self.git("-C", str(worktree), "commit", "--allow-empty", "-m", "after move")
         head = self.git("-C", str(worktree), "rev-parse", "HEAD").stdout.strip()
-        stop = dict(cwd=str(worktree), stop_hook_active=True)
         self.interrupt_hook_after_watch_state(
-            path, head, dict(self.event("Stop"), **stop), phase="before-ack",
+            path, head, self.event("Stop", cwd=str(worktree), stop_hook_active=True),
+            phase="before-ack",
         )
+        return worktree, path, head
+
+    def test_rebind_retires_only_the_moved_sessions_warning_staging(self):
+        _, path, _ = self.interrupt_pending_warning_ack()
+        staged, = self.home.rglob(".watch-ack-*")
+        other = staged.with_name(".watch-ack-" + self.session_key("another"))
+        other.write_bytes(b"other session")
+        queued = json.loads(path.read_text())["commits"]
+
+        self.hook("SessionStart", source="resume")
+        self.assertFalse(path.exists())
+        self.assertFalse(staged.exists())
+        self.assertEqual(other.read_bytes(), b"other session")
+        retry = self.hook("Stop", stop_hook_active=True)
+        self.assertIn(WATCH_NOTICE, retry["systemMessage"])
+        moved, = self.state_paths()
+        self.assertEqual(json.loads(moved.read_text())["commits"], queued)
+
+    def test_archive_retires_interrupted_warning_staging(self):
+        worktree, path = self.move_after_failed_read()
+        state = self.skip_for_retention(path)
+        self.interrupt_hook_after_watch_state(
+            path, state["git_watch"]["head"],
+            self.event("Stop", cwd=str(worktree), stop_hook_active=True), phase="before-ack",
+        )
+        staged, = self.home.rglob(".watch-ack-*")
+        self.hook("UserPromptSubmit", session_id="second", prompt="New work")
+        self.assertFalse(path.exists())
+        self.assertFalse(staged.exists())
+        archived = self.cli("status", "--home", str(self.home), "--session", path.stem)
+        self.assertEqual(archived.returncode, 0, archived.stderr)
+        self.assertEqual(json.loads(archived.stdout)["turn"], state["turn"])
+
+    def test_interrupted_warning_ack_preserves_pending_commit_and_retry(self):
+        worktree, path, head = self.interrupt_pending_warning_ack()
+        stop = dict(cwd=str(worktree), stop_hook_active=True)
         queued = json.loads(path.read_text())["commits"]
         pending, = queued.values()
         self.assertEqual((pending["status"], pending["event"]["commit"]), ("pending", head))
