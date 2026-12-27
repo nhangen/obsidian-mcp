@@ -875,8 +875,9 @@ keeper_fm_warn() {
 
 # Writes the staged note to a temp file named by KEEPER_STAGED_FM (a global, so
 # warnings raised here reach the outcome); the caller removes it. Keys the note
-# already carries win. The result depends only on the arguments and the body, so
-# a retry stages the same bytes that --recover compares against.
+# already carries win, matching names case-insensitively as in Obsidian's All
+# Properties view. A retry on the same keeper version stages the same bytes
+# that --recover compares against.
 keeper_stage_frontmatter() {
   local body_file="$1" tags="$2" date="$3" wrapped="$4"
   local first_line="" keys_have="" closing="" closing_line="" lines="" out
@@ -922,14 +923,14 @@ keeper_stage_frontmatter() {
   esac
 
   if [ -n "$tags" ]; then
-    if printf '%s\n' "$keys_have" | grep -qxF tags; then
+    if printf '%s\n' "$keys_have" | grep -iqxF tags; then
       keeper_fm_warn "tags ignored: the note body already sets tags"
     else
       lines="tags: [$tags]"
     fi
   fi
   if [ -n "$date" ]; then
-    if printf '%s\n' "$keys_have" | grep -qxF date; then
+    if printf '%s\n' "$keys_have" | grep -iqxF date; then
       keeper_fm_warn "date ignored: the note body already sets date"
     else
       lines="${lines:+$lines
