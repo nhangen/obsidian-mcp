@@ -8006,6 +8006,7 @@ module.hook(home, descriptor, json.loads(event))
             json.dumps(advisory),
         )
         self.assertNotIn("with pending evidence", json.dumps(advisory))
+        self.assertNotIn("source state unreadable", json.dumps(advisory))
         self.assert_refusal_left_binding(worktree_key)
 
     def test_missing_source_workspace_reports_open_turn_as_pending(self):
@@ -8091,6 +8092,7 @@ module.hook(home, descriptor, json.loads(event))
             advisory["permissionDecisionReason"],
         )
         self.assertNotIn("with pending evidence", advisory["permissionDecisionReason"])
+        self.assertNotIn("source state unreadable", advisory["permissionDecisionReason"])
         self.assert_refusal_left_binding(worktree_key)
 
     def test_missing_source_workspace_pretooluse_reports_open_turn_as_pending(self):
@@ -8159,6 +8161,7 @@ module.hook(home, descriptor, json.loads(event))
             advisory["permissionDecisionReason"],
         )
         self.assertNotIn("with pending evidence", advisory["permissionDecisionReason"])
+        self.assertNotIn("source state unreadable", advisory["permissionDecisionReason"])
         self.assertEqual(index_path.read_bytes(), index)
         self.assertFalse(binding_path.exists())
         self.assertFalse(self.session_state(worktree_child).exists())
