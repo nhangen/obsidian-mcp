@@ -168,6 +168,8 @@ def interrupt(source, destination):
     replace(source, destination)
     if phase == "position" and matched:
         os._exit(73)
+    if phase == "snapshot" and matched and state["snapshots"]:
+        os._exit(73)
 module.os.replace = interrupt
 raise SystemExit(module.main())
 """
@@ -11247,6 +11249,24 @@ class CaptureShellParserTest(NativeCaptureFixture):
         self.assertNotIn(
             WATCH_NOTICE, json.dumps(self.hook("Stop", stop_hook_active=True))
         )
+
+    def test_wrapped_retry_reports_recovered_history_without_replacing_snapshot(self):
+        self.start_turn_with_failed_read()
+        tool = dict(
+            tool_name="Bash", tool_use_id="wrapped-retry",
+            tool_input={"command": "git commit -m wrapped"},
+        )
+        self.interrupt_hook_after_watch_state(
+            self.state_paths()[0], self.head(), self.event("PreToolUse", **tool),
+            phase="snapshot",
+        )
+        snapshots = self.watched_state()["snapshots"]
+        snapshot, = snapshots.values()
+        retry = self.hook("PreToolUse", **tool)["hookSpecificOutput"]
+        self.assertEqual(retry["updatedInput"]["command"], snapshot["wrapped"])
+        self.assertEqual(retry.get("additionalContext", "").count(WATCH_NOTICE), 1)
+        self.assertEqual(self.watched_state()["snapshots"], snapshots)
+        self.assertNotIn(WATCH_NOTICE, json.dumps(self.hook("PreToolUse", **tool)))
 
     def test_interrupted_baseline_recovery_keeps_the_warning(self):
         self.start_turn_with_failed_read()

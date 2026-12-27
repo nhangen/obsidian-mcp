@@ -3870,12 +3870,12 @@ def watch_git_history(home, session, state, path, profile, routes, *, verify_onl
     missed so it does not interfere with later capture.
     Return the capture note and whether to report an earlier failed read.
     """
-    if state["snapshots"]:
-        return None, False
-    root = Path(profile["project"])
-    current = git_position(root)
     before = state.get("git_watch")
     unavailable = state.get("git_watch_unavailable", False)
+    if state["snapshots"]:
+        return None, unavailable if before and not verify_only else False
+    root = Path(profile["project"])
+    current = git_position(root)
 
     def persist(updated, note=None, *, pending=False):
         if pending:
@@ -5285,17 +5285,16 @@ def engine_event(home, profile, event, notices, watch_acks):
         watch_failed = False
         if state.pop("stop_watched", None):
             atomic_write(path, encode(state))
-        if not wrapped_snapshot:
-            try:
-                watched, unavailable = watch_git_history(
-                    home, session, state, path, profile, routes
-                )
-            except WATCH_ERRORS:
-                watch_failed = True
-            else:
-                if unavailable:
-                    notices.append(WATCH_UNAVAILABLE)
-                    acknowledge_watch_after_output(unavailable)
+        try:
+            watched, unavailable = watch_git_history(
+                home, session, state, path, profile, routes
+            )
+        except WATCH_ERRORS:
+            watch_failed = True
+        else:
+            if unavailable:
+                notices.append(WATCH_UNAVAILABLE)
+                acknowledge_watch_after_output(unavailable)
         if name == "PostToolUse" and wrapped_snapshot:
             fingerprint, before = wrapped_snapshot
             if event.get("host_tool_failed"):
