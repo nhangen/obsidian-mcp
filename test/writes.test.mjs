@@ -488,6 +488,25 @@ test("stdio keeper save merges date and tags with frontmatter the note already h
   assert.deepEqual((await readdir(scratch)).filter((name) => name.startsWith("keeper-fm-")), []);
 });
 
+test("keeper insert preserves early mixed-case keys in large frontmatter", async (t) => {
+  const { root, vaultPath } = await createFixtureVault();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const properties = Array.from({ length: 22_000 }, (_, i) => `property_${i}: x\n`).join("");
+  const body = `---\nTags: [mine]\nDATE: 2001-01-01\n${properties}---\nBody`;
+  const bodyFile = join(root, "body.md");
+  await writeFile(bodyFile, body);
+  const outcome = JSON.parse(execFileSync("bash", [
+    join(packageRoot, "helpers", "keeper"), "insert", "--vault", vaultPath, "--body-file", bodyFile,
+    "--target", "Inbox/Large.md", "--tags", "other", "--date", "2026-03-15", "--format", "json",
+  ], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }));
+  assert.equal(outcome.status, "committed");
+  assert.deepEqual(outcome.warnings, [
+    "tags ignored: the note body already sets tags",
+    "date ignored: the note body already sets date",
+  ]);
+  assert.equal(await readFile(join(vaultPath, "Inbox/Large.md"), "utf8"), body);
+});
+
 test("keeper insert rejects bad --date and --tags values the server schema would stop first", async (t) => {
   const { root, vaultPath } = await createFixtureVault();
   t.after(() => rm(root, { recursive: true, force: true }));

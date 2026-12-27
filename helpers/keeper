@@ -854,14 +854,14 @@ keeper_fm_clean_tags() {
   printf '%s' "$out"
 }
 
-# Prints the top-level keys of the block that ends on line $2, or "!" when the
+# Prints lowercase top-level keys of the block that ends on line $2, or "!" when the
 # block is not plain "key: value" lines that this keeper can merge into safely.
 keeper_fm_block_keys() {
   awk -v end="$2" '
     NR == 1 { next }
     NR >= end { exit }
     /^[ \t]*$/ || /^#/ { next }
-    /^[A-Za-z0-9_-]+:([ \t]|$)/ { key = $0; sub(/:.*/, "", key); print key; seen = 1; next }
+    /^[A-Za-z0-9_-]+:([ \t]|$)/ { key = $0; sub(/:.*/, "", key); print tolower(key); seen = 1; next }
     seen && (/^[ \t]/ || /^-([ \t]|$)/) { next }
     { print "!"; exit }
   ' "$1"
@@ -909,7 +909,9 @@ keeper_stage_frontmatter() {
         return
       fi
       keys_have="$(keeper_fm_block_keys "$body_file" "$closing")" || return 1
-      if printf '%s\n' "$keys_have" | grep -qxF '!'; then
+      # An early grep -q match can SIGPIPE the producer and look like a miss under pipefail.
+      keys_have=$'\n'"$keys_have"$'\n'
+      if [[ "$keys_have" == *$'\n!\n'* ]]; then
         keeper_fm_warn "tags and date were not added: the note body's frontmatter is not plain key: value lines; add them there"
         cat "$body_file" > "$out"
         return
@@ -923,14 +925,14 @@ keeper_stage_frontmatter() {
   esac
 
   if [ -n "$tags" ]; then
-    if printf '%s\n' "$keys_have" | grep -iqxF tags; then
+    if [[ "$keys_have" == *$'\ntags\n'* ]]; then
       keeper_fm_warn "tags ignored: the note body already sets tags"
     else
       lines="tags: [$tags]"
     fi
   fi
   if [ -n "$date" ]; then
-    if printf '%s\n' "$keys_have" | grep -iqxF date; then
+    if [[ "$keys_have" == *$'\ndate\n'* ]]; then
       keeper_fm_warn "date ignored: the note body already sets date"
     else
       lines="${lines:+$lines
