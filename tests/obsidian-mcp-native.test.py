@@ -168,6 +168,8 @@ def interrupt(source, destination):
     replace(source, destination)
     if phase == "position" and matched:
         os._exit(73)
+    if phase == "after-ack" and acknowledged:
+        os._exit(73)
     if phase == "snapshot" and matched and state["snapshots"]:
         os._exit(73)
 module.os.replace = interrupt
@@ -179,11 +181,12 @@ raise SystemExit(module.main())
                 str(self.bundle / "bin/obsidian-mcp-native"), str(path), head, phase,
                 "hook", "--home", str(self.home),
             ],
-            input=json.dumps(event), env=self.environment, text=True,
-            capture_output=True, timeout=30,
+            input=json.dumps(event), env=dict(self.environment, PYTHONUNBUFFERED="0"),
+            text=True, capture_output=True, timeout=30,
         )
         self.assertEqual(result.returncode, 73, result.stderr)
-        if phase == "before-ack":
+        if phase in ("before-ack", "after-ack"):
+            self.assertTrue(result.stdout, "warning was acknowledged before stdout was flushed")
             self.assertEqual(json.loads(result.stdout)["systemMessage"].count(WATCH_NOTICE), 1)
         else:
             self.assertEqual(result.stdout, "")
@@ -11267,6 +11270,15 @@ class CaptureShellParserTest(NativeCaptureFixture):
         self.assertEqual(retry.get("additionalContext", "").count(WATCH_NOTICE), 1)
         self.assertEqual(self.watched_state()["snapshots"], snapshots)
         self.assertNotIn(WATCH_NOTICE, json.dumps(self.hook("PreToolUse", **tool)))
+
+    def test_warning_is_flushed_before_acknowledgment(self):
+        self.start_turn_with_failed_read()
+        self.interrupt_hook_after_watch_state(
+            self.state_paths()[0], self.head(), self.event("Stop", stop_hook_active=True),
+            phase="after-ack",
+        )
+        self.assert_baseline_written()
+        self.assertNotIn(WATCH_NOTICE, json.dumps(self.hook("Stop", stop_hook_active=True)))
 
     def test_interrupted_baseline_recovery_keeps_the_warning(self):
         self.start_turn_with_failed_read()
