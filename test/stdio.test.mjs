@@ -3,6 +3,7 @@ import { chmod, mkdtemp, mkdir, readFile, readdir, writeFile, rm, symlink } from
 import { readFileSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { execFileSync, spawn } from "node:child_process";
 import { test } from "node:test";
 import { createServer } from "../src/stdio.mjs";
@@ -703,6 +704,89 @@ test("MCP_COMMIT_META_TIMEOUT_MS caps commit metadata independently of the keepe
   assert.equal(JSON.parse(response.result.content[0].text).code, "SUBPROCESS_TIMEOUT");
   // Well short of the fake git's 4 s sleep: the 300 ms cap, not a keeper cap, applied.
   assert.ok(Date.now() - started < 3_500, `commit metadata took ${Date.now() - started} ms`);
+});
+
+test("shutdown waits for cancellation to kill a process group after its leader exits", {
+  skip: process.platform === "win32",
+}, async (t) => {
+  const fixture = await mkdtemp(join(tmpdir(), "mcp-shutdown-cancel-"));
+  const vault = join(fixture, "vault");
+  const config = join(fixture, "obsidian.local.md");
+  const bin = join(fixture, "bin");
+  const marker = join(bin, "bash.ready");
+  const preload = join(fixture, "shutdown-on-exit.mjs");
+  await mkdir(vault);
+  await mkdir(bin);
+  await writeFile(config, `---\nvault_path: ${vault}\n---\n`);
+  await writeFile(join(bin, "bash"), `#!/bin/sh
+case "$1" in
+  */commit-meta.sh) ;;
+  *) exit 2 ;;
+esac
+(
+  trap '' TERM
+  printf 'ready\\n' > "$0.ready"
+  exec sleep 15
+) &
+wait
+`, { mode: 0o755 });
+  // Run the shutdown handler at the leader's exit, within the SIGTERM grace period.
+  await writeFile(preload, `
+import { ChildProcess } from "node:child_process";
+import { writeSync } from "node:fs";
+
+const kill = process.kill;
+process.kill = function (pid, signal) {
+  const result = kill.call(this, pid, signal);
+  if (pid < 0) writeSync(2, \`group \${-pid} \${signal}\\n\`);
+  return result;
+};
+
+const emit = ChildProcess.prototype.emit;
+ChildProcess.prototype.emit = function (event, ...args) {
+  const result = emit.call(this, event, ...args);
+  if (event === "exit" && this.signalCode === "SIGTERM") {
+    process.emit("SIGTERM");
+  }
+  return result;
+};
+`);
+
+  const server = startServer(config, {
+    PATH: `${bin}${delimiter}${process.env.PATH}`,
+    NODE_OPTIONS: `--import=${pathToFileURL(preload).href}`,
+  });
+  t.after(async () => {
+    await stopChild(server.child, { graceful: (c) => c.kill("SIGKILL"), waitMs: 500 });
+    const group = server.stderr().match(/group (\d+) SIGTERM/)?.[1];
+    if (group && !server.stderr().includes(`group ${group} SIGKILL`)) {
+      try {
+        process.kill(-Number(group), "SIGKILL");
+      } catch (error) {
+        if (error.code !== "ESRCH") throw error;
+      }
+    }
+    await rm(fixture, { recursive: true, force: true });
+  });
+
+  await server.request({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "initialize",
+    params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "shutdown-test", version: "1.0.0" } },
+  }, 1);
+  server.notification({ jsonrpc: "2.0", method: "notifications/initialized" });
+  server.notification({
+    jsonrpc: "2.0",
+    id: 2,
+    method: "tools/call",
+    params: { name: "obsidian_commit_meta", arguments: { repository: repositoryRoot } },
+  });
+  await waitForFile(marker, (contents) => contents === "ready\n");
+  server.notification({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 2 } });
+
+  assert.deepEqual(await closeWithin(server.child, 5_000, "stdio server after helper exit"), [0, null]);
+  assert.match(server.stderr(), /group (\d+) SIGTERM\ngroup \1 SIGKILL\n/);
 });
 
 test("modern discovery and SIGTERM shutdown are covered separately", async (t) => {

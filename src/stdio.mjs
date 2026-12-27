@@ -105,6 +105,7 @@ export const subprocessTimeouts = Object.freeze({
 export const childTerminationGraceMs = 500;
 const protocolVersions = ["2026-07-28", "2025-11-25"];
 const activeChildren = new Set();
+const pendingTerminations = new WeakMap();
 const stdioScopesByProfile = Object.freeze({
   read: Object.freeze(["vault:read", "repo:read"]),
   write: Object.freeze(["vault:read", "repo:read", "vault:write"]),
@@ -308,8 +309,11 @@ async function findNotes({ query }, vaultPath, signal) {
 }
 
 async function terminateChild(child) {
-  if (!child || child.exitCode !== null || child.signalCode) return;
-  await new Promise((resolveChild) => {
+  if (!child) return;
+  const pending = pendingTerminations.get(child);
+  if (pending) return pending;
+  if (child.exitCode !== null || child.signalCode) return;
+  const termination = new Promise((resolveChild) => {
     let settled = false;
     let hardTimer;
     const finish = () => {
@@ -335,6 +339,12 @@ async function terminateChild(child) {
       setTimeout(finish, childTerminationGraceMs / 2);
     }, childTerminationGraceMs / 2);
   });
+  pendingTerminations.set(child, termination);
+  try {
+    await termination;
+  } finally {
+    pendingTerminations.delete(child);
+  }
 }
 
 function parseMetadataRecord(record) {
