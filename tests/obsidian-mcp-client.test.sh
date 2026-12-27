@@ -510,12 +510,13 @@ grep -qx 'OBSIDIAN_MCP_WRITE_AUTHORIZATION=Bearer write-secret' "$write_output/e
 test ! -s "$read_output/stdout" || fail "read launcher printed output"
 test ! -s "$read_output/stderr" || fail "read launcher printed output"
 
-for scenario in missing_endpoint bad_userinfo empty_token tailnet_without_optin unknown_provider crlf_token del_token invalid_env_name invalid_opposite_env_name; do
+for scenario in missing_endpoint bad_userinfo empty_token http_without_optin tailnet_without_optin unknown_provider crlf_token del_token invalid_env_name invalid_opposite_env_name; do
   case "$scenario" in
     missing_endpoint) env_args=(env -u OBSIDIAN_MCP_READ_ENDPOINT) ;;
     bad_userinfo) env_args=(env OBSIDIAN_MCP_READ_ENDPOINT='https://user@example.invalid/mcp') ;;
     empty_token) env_args=(env TEST_READ_TOKEN=) ;;
-    tailnet_without_optin) env_args=(env -u OBSIDIAN_MCP_ALLOW_HTTP OBSIDIAN_MCP_READ_ENDPOINT='http://mcp.example.ts.net/mcp') ;;
+    http_without_optin) env_args=(env -u OBSIDIAN_MCP_ALLOW_HTTP) ;;
+    tailnet_without_optin) env_args=(env -u OBSIDIAN_MCP_ALLOW_TAILNET_HTTP OBSIDIAN_MCP_READ_ENDPOINT='http://mcp.example.ts.net/mcp') ;;
     unknown_provider) env_args=(env OBSIDIAN_MCP_READ_CREDENTIAL_PROVIDER=unknown) ;;
     crlf_token) env_args=(env $'TEST_READ_TOKEN=bad\rvalue') ;;
     del_token) env_args=(env $'TEST_READ_TOKEN=bad\177value') ;;
