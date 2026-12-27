@@ -369,7 +369,8 @@ mkdir -p "$fake_bin" "$fake_home"
 # Launches use a restricted PATH, so hand them the suite's interpreter. A wrapper, unlike
 # a symlink, lets a virtualenv or relocated Python still find its own prefix.
 selected_python="$(python3 -c 'import sys; print(sys.executable)')"
-python3 -c 'import sys; print(sys.version)' >"$tmp/python-version"
+# A virtualenv shares its base interpreter's version, so compare the executable and prefix too.
+python3 -c 'import sys; print([sys.version, sys.executable, sys.prefix])' >"$tmp/python-identity"
 {
   # %q can emit $'...', which only Bash reads back.
   printf '#!/bin/bash\nexec %q "$@"\n' "$selected_python"
@@ -377,7 +378,7 @@ python3 -c 'import sys; print(sys.version)' >"$tmp/python-version"
 chmod +x "$fake_bin/python3"
 
 # The verifier records its own interpreter as it starts validating, so neither another
-# Python process nor a verifier that stops earlier can satisfy the version checks.
+# Python process nor a verifier that stops earlier can satisfy the identity checks.
 stamp_verifier() {
   python3 - "$1/lib/verify-read-bridge.py" <<'PY'
 import pathlib
@@ -389,7 +390,9 @@ call = '    verified_files(root, manifest.get("readBridge"))\n'
 assert text.count(call) == 1, "verifier validation call moved"
 stamp = (
     "    import os\n"
-    '    Path(os.environ["OBSIDIAN_MCP_TEST_DIR"], "python-version").write_text(sys.version + "\\n")\n'
+    '    Path(os.environ["OBSIDIAN_MCP_TEST_DIR"], "python-identity").write_text(\n'
+    '        f"{[sys.version, sys.executable, sys.prefix]}\\n"\n'
+    "    )\n"
 )
 path.write_text(text.replace(call, stamp + call))
 PY
@@ -398,9 +401,16 @@ stamped_bundle="$tmp/stamped-client"
 python3 "$PACK" --output "$stamped_bundle" >/dev/null
 stamp_verifier "$stamped_bundle"
 
+# Refused configurations must stop before the verifier, not fail in or after it.
+assert_refused_early() {
+  test -d "$1" || fail "$2 had no output directory"
+  test ! -e "$1/python-identity" || fail "$2 reached the bridge verifier"
+  test ! -e "$1/argv" || fail "$2 started the bridge"
+}
+
 cat >"$fake_bin/npx" <<'SH'
 #!/bin/sh
-if ! cmp -s "$OBSIDIAN_MCP_TEST_DIR/python-version" "${0%/*}/../python-version"; then
+if ! cmp -s "$OBSIDIAN_MCP_TEST_DIR/python-identity" "${0%/*}/../python-identity"; then
   echo 'launcher did not verify the bridge with the selected Python' >&2
   exit 1
 fi
@@ -493,21 +503,20 @@ for scenario in missing_endpoint bad_userinfo empty_token tailnet_without_optin 
   case "$scenario" in
     missing_endpoint) env_args=(env -u OBSIDIAN_MCP_READ_ENDPOINT) ;;
     bad_userinfo) env_args=(env OBSIDIAN_MCP_READ_ENDPOINT='https://user@example.invalid/mcp') ;;
-    empty_token) mkdir -p "$tmp/$scenario"; env_args=(env TEST_READ_TOKEN=) ;;
+    empty_token) env_args=(env TEST_READ_TOKEN=) ;;
     tailnet_without_optin) env_args=(env -u OBSIDIAN_MCP_ALLOW_HTTP OBSIDIAN_MCP_READ_ENDPOINT='http://mcp.example.ts.net/mcp') ;;
     unknown_provider) env_args=(env OBSIDIAN_MCP_READ_CREDENTIAL_PROVIDER=unknown) ;;
     crlf_token) env_args=(env $'TEST_READ_TOKEN=bad\rvalue') ;;
     del_token) env_args=(env $'TEST_READ_TOKEN=bad\177value') ;;
     invalid_env_name) env_args=(env OBSIDIAN_MCP_READ_TOKEN_ENV='BAD-NAME') ;;
-    invalid_opposite_env_name) env_args=(env OBSIDIAN_MCP_WRITE_TOKEN_ENV='BAD-NAME') ;;
+    invalid_opposite_env_name) env_args=(env OBSIDIAN_MCP_WRITE_CREDENTIAL_PROVIDER=env OBSIDIAN_MCP_WRITE_TOKEN_ENV='BAD-NAME') ;;
   esac
+  mkdir -p "$tmp/$scenario"
   if HOME="$fake_home" PATH="$fake_bin:/usr/bin:/bin" OBSIDIAN_MCP_TEST_DIR="$tmp/$scenario" OBSIDIAN_MCP_NPX="$fake_bin/npx" OBSIDIAN_MCP_ALLOW_HTTP=1 OBSIDIAN_MCP_READ_ENDPOINT='http://127.0.0.1:3010/mcp' OBSIDIAN_MCP_READ_CREDENTIAL_PROVIDER=env OBSIDIAN_MCP_READ_TOKEN_ENV=TEST_READ_TOKEN TEST_READ_TOKEN=read-secret "${env_args[@]}" "$stamped_bundle/bin/obsidian-mcp-read" >"$tmp/$scenario.out" 2>"$tmp/$scenario.err"; then
     fail "$scenario was accepted"
   fi
+  assert_refused_early "$tmp/$scenario" "$scenario"
   ! grep -Fq 'read-secret' "$tmp/$scenario.out" "$tmp/$scenario.err" || fail "$scenario printed a secret"
-  if [ "$scenario" = empty_token ]; then
-    test ! -e "$tmp/$scenario/argv" || fail "empty credential started the read runtime"
-  fi
 done
 
 tailnet_output="$tmp/tailnet"
@@ -520,19 +529,24 @@ mkdir -p "$tailnet_ip_output"
 HOME="$fake_home" PATH="$fake_bin:/usr/bin:/bin" OBSIDIAN_MCP_TEST_DIR="$tailnet_ip_output" OBSIDIAN_MCP_NPX="$fake_bin/npx" OBSIDIAN_MCP_ALLOW_HTTP=1 OBSIDIAN_MCP_ALLOW_TAILNET_HTTP=1 OBSIDIAN_MCP_READ_ENDPOINT='http://100.64.0.1:3010/mcp' OBSIDIAN_MCP_READ_CREDENTIAL_PROVIDER=env OBSIDIAN_MCP_READ_TOKEN_ENV=TEST_READ_TOKEN TEST_READ_TOKEN=read-secret "$stamped_bundle/bin/obsidian-mcp-read"
 grep -qx 'http://100.64.0.1:3010/mcp' "$tailnet_ip_output/argv" || fail "trusted tailnet IP HTTP was rejected"
 
+mkdir -p "$tmp/extra"
 if HOME="$fake_home" PATH="$fake_bin:/usr/bin:/bin" OBSIDIAN_MCP_TEST_DIR="$tmp/extra" OBSIDIAN_MCP_NPX="$fake_bin/npx" OBSIDIAN_MCP_READ_ENDPOINT='https://mcp.example.invalid/mcp' OBSIDIAN_MCP_READ_CREDENTIAL_PROVIDER=env OBSIDIAN_MCP_READ_TOKEN_ENV=TEST_READ_TOKEN TEST_READ_TOKEN=read-secret "$stamped_bundle/bin/obsidian-mcp-read" --header 'Authorization:override' >"$tmp/extra.out" 2>"$tmp/extra.err"; then
   fail "extra bridge arguments were accepted"
 fi
+assert_refused_early "$tmp/extra" "extra bridge arguments"
 
 file_token="$tmp/file-token"
 printf '%s' file-secret >"$file_token"
+mkdir -p "$tmp/file-insecure"
 if HOME="$fake_home" PATH="$fake_bin:/usr/bin:/bin" OBSIDIAN_MCP_TEST_DIR="$tmp/file-insecure" OBSIDIAN_MCP_NPX="$fake_bin/npx" OBSIDIAN_MCP_READ_ENDPOINT='https://mcp.example.invalid/mcp' OBSIDIAN_MCP_READ_CREDENTIAL_PROVIDER=file OBSIDIAN_MCP_READ_TOKEN_FILE="$file_token" "$stamped_bundle/bin/obsidian-mcp-read" >"$tmp/file-insecure.out" 2>"$tmp/file-insecure.err"; then
   fail "world-readable file token was accepted"
 fi
+assert_refused_early "$tmp/file-insecure" "world-readable file token"
 chmod 600 "$file_token"
 
 legacy_bundle="$tmp/legacy-packed-client"
 python3 "$PACK" --output "$legacy_bundle" >/dev/null
+stamp_verifier "$legacy_bundle"
 python3 - "$legacy_bundle/lib/launch-profile.sh" <<'PY'
 import pathlib
 import sys
@@ -552,9 +566,11 @@ legacy = '''  mode="$(stat -f '%Lp' "$token_file" 2>/dev/null || stat -c '%a' "$
 assert current in text
 path.write_text(text.replace(current, legacy))
 PY
+mkdir -p "$tmp/legacy-gnu-stat"
 if HOME="$fake_home" PATH="$gnu_stat_bin:$fake_bin:/usr/bin:/bin" OBSIDIAN_MCP_TEST_DIR="$tmp/legacy-gnu-stat" OBSIDIAN_MCP_NPX="$fake_bin/npx" OBSIDIAN_MCP_READ_ENDPOINT='https://mcp.example.invalid/mcp' OBSIDIAN_MCP_READ_CREDENTIAL_PROVIDER=file OBSIDIAN_MCP_READ_TOKEN_FILE="$file_token" "$legacy_bundle/bin/obsidian-mcp-read" >"$tmp/legacy-gnu-stat.out" 2>"$tmp/legacy-gnu-stat.err"; then
   fail "legacy mixed-output stat fallback was accepted"
 fi
+assert_refused_early "$tmp/legacy-gnu-stat" "legacy mixed-output stat fallback"
 
 file_output="$tmp/file"
 mkdir -p "$file_output"
@@ -569,9 +585,11 @@ grep -qx 'OBSIDIAN_MCP_READ_AUTHORIZATION=Bearer file-secret' "$gnu_stat_output/
 
 crlf_file="$tmp/crlf-token"
 printf 'bad\rvalue' >"$crlf_file"
+mkdir -p "$tmp/crlf-file"
 if HOME="$fake_home" PATH="$fake_bin:/usr/bin:/bin" OBSIDIAN_MCP_TEST_DIR="$tmp/crlf-file" OBSIDIAN_MCP_NPX="$fake_bin/npx" OBSIDIAN_MCP_READ_ENDPOINT='https://mcp.example.invalid/mcp' OBSIDIAN_MCP_READ_CREDENTIAL_PROVIDER=file OBSIDIAN_MCP_READ_TOKEN_FILE="$crlf_file" "$stamped_bundle/bin/obsidian-mcp-read" >"$tmp/crlf-file.out" 2>"$tmp/crlf-file.err"; then
   fail "CRLF file token was accepted"
 fi
+assert_refused_early "$tmp/crlf-file" "CRLF file token"
 
 keychain_output="$tmp/keychain"
 mkdir -p "$keychain_output"
@@ -597,7 +615,7 @@ for scenario in missing_bridge changed_bridge changed_provenance nonexecutable_h
   if HOME="$fake_home" PATH="$fake_bin:/usr/bin:/bin" OBSIDIAN_MCP_TEST_DIR="$output" OBSIDIAN_MCP_NPX="$fake_bin/npx" OBSIDIAN_MCP_READ_ENDPOINT='https://mcp.example.invalid/mcp' OBSIDIAN_MCP_READ_CREDENTIAL_PROVIDER=env OBSIDIAN_MCP_READ_TOKEN_ENV=TEST_READ_TOKEN TEST_READ_TOKEN=read-secret "$broken/bin/obsidian-mcp-read" >"$output/stdout" 2>"$output/stderr"; then
     fail "$scenario executed an unverified bridge"
   fi
-  cmp -s "$output/python-version" "$tmp/python-version" || fail "$scenario was not checked with the selected Python"
+  cmp -s "$output/python-identity" "$tmp/python-identity" || fail "$scenario was not checked with the selected Python"
   grep -Fq 'invalid read bridge' "$output/stderr" || fail "$scenario was not rejected by the bridge verifier"
   test ! -e "$output/argv" || fail "$scenario reached a bridge process"
   ! grep -Fq 'read-secret' "$output/stdout" "$output/stderr" || fail "$scenario printed a credential"
@@ -607,7 +625,7 @@ for scenario in missing_bridge changed_bridge changed_provenance nonexecutable_h
   if HOME="$fake_home" PATH="$fake_bin:/usr/bin:/bin" OBSIDIAN_MCP_TEST_DIR="$write_fail_output" OBSIDIAN_MCP_NPX="$fake_bin/npx" OBSIDIAN_MCP_WRITE_ENDPOINT='https://mcp.example.invalid/mcp' OBSIDIAN_MCP_WRITE_CREDENTIAL_PROVIDER=env OBSIDIAN_MCP_WRITE_TOKEN_ENV=TEST_WRITE_TOKEN TEST_WRITE_TOKEN=write-secret "$broken/bin/obsidian-mcp-write" >"$write_fail_output/stdout" 2>"$write_fail_output/stderr"; then
     fail "$scenario executed an unverified bridge on write"
   fi
-  cmp -s "$write_fail_output/python-version" "$tmp/python-version" || fail "$scenario was not checked with the selected Python on write"
+  cmp -s "$write_fail_output/python-identity" "$tmp/python-identity" || fail "$scenario was not checked with the selected Python on write"
   grep -Fq 'invalid read bridge' "$write_fail_output/stderr" || fail "$scenario was not rejected by the bridge verifier on write"
   test ! -e "$write_fail_output/argv" || fail "$scenario reached a bridge process on write"
   ! grep -Fq 'write-secret' "$write_fail_output/stdout" "$write_fail_output/stderr" || fail "$scenario printed a write credential"
