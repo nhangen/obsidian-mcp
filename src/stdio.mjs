@@ -105,13 +105,15 @@ export const subprocessTimeouts = Object.freeze({
 export const childTerminationGraceMs = 500;
 const protocolVersions = ["2026-07-28", "2025-11-25"];
 const activeChildren = new Set();
+const pendingTerminations = new Map();
 const stdioScopesByProfile = Object.freeze({
   read: Object.freeze(["vault:read", "repo:read"]),
   write: Object.freeze(["vault:read", "repo:read", "vault:write"]),
 });
 
 function stderr(message) {
-  process.stderr.write(`mcp-server: ${message}\n`);
+  // Console tolerates a disconnected stderr pipe during helper shutdown.
+  console.error(`mcp-server: ${message}`);
 }
 
 function codedError(code, detail, outcome, publicDetail) {
@@ -307,9 +309,36 @@ async function findNotes({ query }, vaultPath, signal) {
   return { matches: matches.slice(0, maxResults).map(({ path, preview: text }) => ({ path, preview: text })) };
 }
 
+function signalHelper(child, signal) {
+  let groupFailure;
+  if (process.platform !== "win32" && child.pid) {
+    try {
+      process.kill(-child.pid, signal);
+      return;
+    } catch (error) {
+      if (error.code === "ESRCH") return;
+      groupFailure = ["EPERM", "EACCES", "EINVAL"].includes(error.code) ? error.code : "unknown";
+    }
+  }
+  let sent = false;
+  try {
+    sent = child.kill(signal);
+  } catch (error) {
+    if (error.code === "ESRCH" && !groupFailure) return;
+  }
+  if (groupFailure) {
+    stderr(`helper group ${signal} failed (${groupFailure}), direct child ${sent ? "signaled" : "not signaled"}`);
+  } else if (!sent && child.exitCode === null && !child.signalCode) {
+    stderr(`helper child ${signal} failed`);
+  }
+}
+
 async function terminateChild(child) {
-  if (!child || child.exitCode !== null || child.signalCode) return;
-  await new Promise((resolveChild) => {
+  if (!child) return;
+  const pending = pendingTerminations.get(child);
+  if (pending) return pending;
+  if (child.exitCode !== null || child.signalCode) return;
+  const termination = new Promise((resolveChild) => {
     let settled = false;
     let hardTimer;
     const finish = () => {
@@ -318,23 +347,31 @@ async function terminateChild(child) {
       clearTimeout(hardTimer);
       resolveChild();
     };
-    child.once("close", finish);
-    try {
-      if (process.platform === "win32") child.kill("SIGTERM");
-      else process.kill(-child.pid, "SIGTERM");
-    } catch {
-      child.kill("SIGTERM");
-    }
-    hardTimer = setTimeout(() => {
-      try {
-        if (process.platform === "win32") child.kill("SIGKILL");
-        else process.kill(-child.pid, "SIGKILL");
-      } catch {
-        child.kill("SIGKILL");
+    child.once("close", () => {
+      if (settled) return;
+      // A descendant can close both pipes and still belong to the helper's group.
+      if (process.platform !== "win32" && child.pid) {
+        try {
+          process.kill(-child.pid, 0);
+          return;
+        } catch (error) {
+          if (error.code !== "ESRCH") return;
+        }
       }
+      finish();
+    });
+    signalHelper(child, "SIGTERM");
+    hardTimer = setTimeout(() => {
+      signalHelper(child, "SIGKILL");
       setTimeout(finish, childTerminationGraceMs / 2);
     }, childTerminationGraceMs / 2);
   });
+  pendingTerminations.set(child, termination);
+  try {
+    await termination;
+  } finally {
+    pendingTerminations.delete(child);
+  }
 }
 
 function parseMetadataRecord(record) {
@@ -922,6 +959,7 @@ async function dailyAppend({ content, section, date, target_path, skip_if_hash, 
   if (section) args.push("--section", section);
   if (skip_if_hash) args.push("--skip-if-hash", skip_if_hash);
   const fallback = emptyWriteOutcome(requestId, idempotencyKey, targetPath, [targetPath]);
+  throwIfAborted(signal);
   return withStagedInitFile(init_content, (initFile) => {
     throwIfAborted(signal);
     return executeKeeperWrite(initFile ? [...args, "--init-file", initFile] : args, content, signal, fallback, subprocessTimeouts.dailyAppend, subprocessTimeoutSettings.dailyAppend);
@@ -1265,7 +1303,8 @@ function advertisedInputSchema(schema) {
   };
 }
 
-export function createServer({ supportedProtocolVersions = protocolVersions, scopes = ["vault:read", "repo:read"], requireWriteIdempotency = false, publicHelperDetail } = {}) {
+export function createServer({ supportedProtocolVersions = protocolVersions, scopes = ["vault:read", "repo:read"], requireWriteIdempotency = false, publicHelperDetail, shutdownSignal } = {}) {
+  const helperSignal = (signal) => shutdownSignal ? AbortSignal.any([signal, shutdownSignal]) : signal;
   const configuration = loadConfiguration();
   const publicError = (error) => {
     const diagnostic = error?.[helperDiagnostic];
@@ -1307,7 +1346,7 @@ export function createServer({ supportedProtocolVersions = protocolVersions, sco
     async (args, ctx) => {
       try {
         const { repository } = parseToolInput(metadataInput, args);
-        return successResult(await commitMetadata(repository, configuration.repositoryRoots, ctx.mcpReq.signal));
+        return successResult(await commitMetadata(repository, configuration.repositoryRoots, helperSignal(ctx.mcpReq.signal)));
       } catch (error) {
         return errorResult(publicError(error));
       }
@@ -1329,7 +1368,7 @@ export function createServer({ supportedProtocolVersions = protocolVersions, sco
         const folderHint = input.folder_hint || input.target;
         if (requireWriteIdempotency && !input.idempotency_key) throw codedError("INVALID_INPUT", "idempotency_key is required for remote writes");
         if (input.session_link_date) requireDailyWriteConfiguration(configuration);
-        return successResult(await keeperSave({ ...input, folder_hint: folderHint, request_id: input.request_id || fallback.request_id }, configuration.vaultPath, ctx.mcpReq.signal, configuration.dailyPath));
+        return successResult(await keeperSave({ ...input, folder_hint: folderHint, request_id: input.request_id || fallback.request_id }, configuration.vaultPath, helperSignal(ctx.mcpReq.signal), configuration.dailyPath));
       } catch (error) {
         return writeErrorResult(publicError(error), fallback);
       }
@@ -1351,7 +1390,7 @@ export function createServer({ supportedProtocolVersions = protocolVersions, sco
         if (!input.target_path) requireDailyWriteConfiguration(configuration);
         if (requireWriteIdempotency && !input.idempotency_key) throw codedError("INVALID_INPUT", "idempotency_key is required for remote writes");
         const targetParentAbsent = input.target_path && await targetParentWasAbsent(input.target_path, configuration.vaultPath);
-        const outcome = await dailyAppend({ ...input, request_id: input.request_id || fallback.request_id }, configuration.vaultPath, configuration.dailyPath, ctx.mcpReq.signal);
+        const outcome = await dailyAppend({ ...input, request_id: input.request_id || fallback.request_id }, configuration.vaultPath, configuration.dailyPath, helperSignal(ctx.mcpReq.signal));
         if (outcome.status === "committed" && targetParentAbsent) {
           outcome.warnings.push("Target parent directory did not exist before this request");
         }
@@ -1464,7 +1503,8 @@ ${transcript}
 }
 
 export async function closeActiveChildren() {
-  await Promise.all([...activeChildren].map((child) => terminateChild(child)));
+  const children = new Set([...activeChildren, ...pendingTerminations.keys()]);
+  await Promise.all([...children].map((child) => terminateChild(child)));
 }
 
 function stdioScopes({ write = false, read = false } = {}) {
@@ -1735,11 +1775,12 @@ export function startStdio(argv = process.argv.slice(2)) {
     }
     return originalSend(message, ...rest);
   };
+  const helperShutdown = new AbortController();
   const handle = serveStdio(
     () => {
       lastFactoryError = null;
       try {
-        return createServer({ scopes: stdioScopes(cli) });
+        return createServer({ scopes: stdioScopes(cli), shutdownSignal: helperShutdown.signal });
       } catch (error) {
         if (error?.code === "CONFIG_INVALID" && typeof error?.publicDetail === "string") {
           lastFactoryError = error;
@@ -1755,20 +1796,36 @@ export function startStdio(argv = process.argv.slice(2)) {
       },
     },
   );
-  let shuttingDown = false;
-  async function shutdown(exit = false) {
-    if (shuttingDown) return;
-    shuttingDown = true;
+  async function shutdown() {
+    helperShutdown.abort();
+    // Closing the SDK stops intake, but subscription completions can wait forever for stdout.
+    const closing = handle.close();
+    let timer;
+    const deadline = new Promise((resolveDeadline) => {
+      timer = setTimeout(resolveDeadline, childTerminationGraceMs);
+    });
+    try {
+      await Promise.all([closeActiveChildren(), Promise.race([closing, deadline])]);
+    } finally {
+      clearTimeout(timer);
+    }
     await closeActiveChildren();
-    await handle.close();
     cleanupSyntheticConfig();
-    if (exit) process.exit(0);
   }
 
+  let shutdownPromise;
+  let exiting = false;
   for (const signal of ["SIGINT", "SIGTERM"]) {
-    process.once(signal, () => void shutdown(true));
+    process.on(signal, () => {
+      if (exiting) return;
+      exiting = true;
+      shutdownPromise ??= shutdown();
+      void shutdownPromise.finally(() => process.exit(0));
+    });
   }
-  process.stdin.once("end", () => void shutdown(false));
+  process.stdin.once("end", () => {
+    shutdownPromise ??= shutdown();
+  });
   process.on("exit", () => cleanupSyntheticConfig());
 }
 

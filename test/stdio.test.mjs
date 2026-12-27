@@ -3,6 +3,7 @@ import { chmod, mkdtemp, mkdir, readFile, readdir, writeFile, rm, symlink } from
 import { readFileSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { execFileSync, spawn } from "node:child_process";
 import { test } from "node:test";
 import { createServer } from "../src/stdio.mjs";
@@ -705,7 +706,184 @@ test("MCP_COMMIT_META_TIMEOUT_MS caps commit metadata independently of the keepe
   assert.ok(Date.now() - started < 3_500, `commit metadata took ${Date.now() - started} ms`);
 });
 
-test("modern discovery and SIGTERM shutdown are covered separately", async (t) => {
+test("shutdown waits for cancellation to kill a process group after its leader exits", {
+  skip: process.platform === "win32",
+}, (t) => checkShutdownDuringCancellation(t, {}));
+
+test("shutdown waits for cancellation when the descendant redirects both pipes", {
+  skip: process.platform === "win32",
+}, (t) => checkShutdownDuringCancellation(t, { redirect: true }));
+
+test("shutdown waits for cancellation after the keeper closes its pipes", {
+  skip: process.platform === "win32",
+}, (t) => checkShutdownDuringCancellation(t, { redirect: true, keeper: true }));
+
+test("shutdown waits for cancellation through repeated SIGTERM", {
+  skip: process.platform === "win32",
+}, (t) => checkShutdownDuringCancellation(t, { repeat: true }));
+
+test("shutdown stops accepting keeper requests before waiting for cancellation", {
+  skip: process.platform === "win32",
+}, (t) => checkShutdownDuringCancellation(t, { redirect: true, keeper: true, lateRequest: true }));
+
+test("shutdown stops accepting helper requests before waiting for cancellation", {
+  skip: process.platform === "win32",
+}, (t) => checkShutdownDuringCancellation(t, { redirect: true, lateRequest: true }));
+
+test("shutdown reports a denied group kill after the leader exits", {
+  skip: process.platform === "win32",
+}, (t) => checkShutdownDuringCancellation(t, { denyKill: true }));
+
+test("shutdown escalates despite a disconnected diagnostic stream", {
+  skip: process.platform === "win32",
+}, (t) => checkShutdownDuringCancellation(t, { closedStderr: true }));
+
+test("shutdown skips escalation after the helper group exits", {
+  skip: process.platform === "win32",
+}, (t) => checkShutdownDuringCancellation(t, { ordinary: true }));
+
+async function checkShutdownDuringCancellation(t, {
+  redirect = false, keeper = false, ordinary = false, repeat = false, lateRequest = false, denyKill = false, closedStderr = false,
+}) {
+  const fixture = await mkdtemp(join(tmpdir(), "mcp-shutdown-cancel-"));
+  const vault = join(fixture, "vault");
+  const config = join(fixture, "obsidian.local.md");
+  const bin = join(fixture, "bin");
+  const marker = join(bin, "bash.ready");
+  const trace = join(fixture, "group-signals");
+  const preload = join(fixture, "shutdown-on-exit.mjs");
+  await mkdir(vault);
+  await mkdir(bin);
+  await writeFile(config, `---\nvault_path: ${vault}\n---\n`);
+  await writeFile(join(bin, "bash"), `#!/bin/sh
+case "$1" in
+  */${keeper ? "keeper" : "commit-meta.sh"}) ;;
+  *) exit 2 ;;
+esac
+if [ -e "$0.ready" ]; then
+  printf 'late\\n' > "$0.ready"
+  exit 2
+fi
+if [ "${ordinary}" = true ]; then
+  printf 'ready\\n' > "$0.ready"
+  exec sleep 15
+fi
+(
+  trap '' TERM
+  printf 'ready\\n' > "$0.ready"
+  exec sleep 15${redirect ? " >/dev/null 2>&1" : ""}
+) &
+wait
+`, { mode: 0o755 });
+  const lateCall = JSON.stringify({
+    jsonrpc: "2.0", id: 3, method: "tools/call",
+    params: keeper
+      ? { name: "obsidian_keeper_save", arguments: { title: "Late", body: "test", resolved: true, folder_hint: "Inbox", idempotency_key: "late" } }
+      : { name: "obsidian_commit_meta", arguments: { repository: repositoryRoot } },
+  });
+  // Keeper removes the child from activeChildren on close, before shutdown can see it.
+  await writeFile(preload, `
+import { ChildProcess } from "node:child_process";
+import { appendFileSync, writeSync } from "node:fs";
+
+const kill = process.kill;
+process.kill = function (pid, signal) {
+  if (${ordinary} && signal === "SIGKILL") writeSync(2, "attempted SIGKILL\\n");
+  if (${closedStderr} && pid < 0 && signal === "SIGTERM") {
+    appendFileSync(${JSON.stringify(trace)}, "group " + -pid + " denied\\n");
+    throw Object.assign(new Error(), { code: "EPERM" });
+  }
+  if (${denyKill} && pid < 0 && signal === "SIGKILL") {
+    throw Object.assign(new Error("private fixture detail"), { code: "EPERM" });
+  }
+  const result = kill.call(this, pid, signal);
+  if (${closedStderr} && pid < 0 && signal === "SIGKILL") {
+    appendFileSync(${JSON.stringify(trace)}, "group " + -pid + " SIGKILL\\n");
+  } else if (pid < 0 && signal !== 0) writeSync(2, \`group \${-pid} \${signal}\\n\`);
+  return result;
+};
+
+const emit = ChildProcess.prototype.emit;
+ChildProcess.prototype.emit = function (event, ...args) {
+  const result = emit.call(this, event, ...args);
+  if (event === "${keeper ? "close" : "exit"}" && this.signalCode === "SIGTERM") {
+    if (${repeat}) {
+      process.kill(process.pid, "SIGTERM");
+      setTimeout(() => process.kill(process.pid, "SIGTERM"), 50);
+    } else {
+      process.emit("SIGTERM");
+      if (${lateRequest}) setImmediate(() => process.stdin.push(${JSON.stringify(lateCall + "\n")}));
+    }
+  }
+  return result;
+};
+`);
+
+  const server = startServer(config, {
+    PATH: `${bin}${delimiter}${process.env.PATH}`,
+    MCP_STDIO_PROFILE: keeper ? "write" : "read",
+    NODE_OPTIONS: `--import=${pathToFileURL(preload).href}`,
+  });
+  t.after(async () => {
+    await stopChild(server.child, { graceful: (c) => c.kill("SIGKILL"), waitMs: 500 });
+    const signals = closedStderr ? await readFile(trace, "utf8").catch(() => "") : server.stderr();
+    const group = signals.match(/group (\d+) (?:SIGTERM|denied)/)?.[1];
+    if (group && !signals.includes(`group ${group} SIGKILL`)) {
+      try {
+        process.kill(-Number(group), "SIGKILL");
+      } catch (error) {
+        if (error.code !== "ESRCH") throw error;
+      }
+    }
+    await rm(fixture, { recursive: true, force: true });
+  });
+
+  await server.request({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "initialize",
+    params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "shutdown-test", version: "1.0.0" } },
+  }, 1);
+  server.notification({ jsonrpc: "2.0", method: "notifications/initialized" });
+  server.notification({
+    jsonrpc: "2.0",
+    id: 2,
+    method: "tools/call",
+    params: keeper
+      ? { name: "obsidian_keeper_save", arguments: { title: "Shutdown", body: "test", resolved: true, folder_hint: "Inbox", idempotency_key: "shutdown" } }
+      : { name: "obsidian_commit_meta", arguments: { repository: repositoryRoot } },
+  });
+  await waitForFile(marker, (contents) => contents === "ready\n");
+  if (closedStderr) server.child.stderr.destroy();
+  server.notification({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 2 } });
+
+  assert.deepEqual(await closeWithin(server.child, 5_000, "stdio server after helper exit"), [0, null]);
+  if (lateRequest) assert.equal(await readFile(marker, "utf8"), "ready\n");
+  if (closedStderr) {
+    assert.match(await readFile(trace, "utf8"), /group (\d+) denied\ngroup \1 SIGKILL\n/);
+    return;
+  }
+  if (denyKill) {
+    assert.match(server.stderr(), /group \d+ SIGTERM/);
+    assert.match(server.stderr(), /helper group SIGKILL failed \(EPERM\).*direct child not signaled/);
+    assert.doesNotMatch(server.stderr(), /private fixture detail/);
+    return;
+  }
+  if (ordinary) {
+    assert.match(server.stderr(), /group \d+ SIGTERM/);
+    assert.doesNotMatch(server.stderr(), /SIGKILL/);
+    return;
+  }
+  assert.match(server.stderr(), /group (\d+) SIGTERM\ngroup \1 SIGKILL\n/);
+}
+
+test("modern discovery and SIGTERM shutdown are covered separately", (t) => checkModernShutdown(t, false));
+
+test("SIGTERM still stops helpers when subscription completion cannot drain", {
+  skip: process.platform === "win32",
+}, (t) => checkModernShutdown(t, true));
+
+async function checkModernShutdown(t, blockDrain) {
   const fixture = await mkdtemp(join(tmpdir(), "mcp-signal-"));
   const vault = join(fixture, "vault");
   const config = join(fixture, "obsidian.local.md");
@@ -717,7 +895,60 @@ test("modern discovery and SIGTERM shutdown are covered separately", async (t) =
   await chmod(join(bin, "git"), 0o755);
   await writeFile(config, `---\nvault_path: ${vault}\n---\n`);
 
-  const server = startServer(config, { PATH: `${bin}:${process.env.PATH}`, MCP_GIT_MARKER: marker });
+  const env = { PATH: `${bin}:${process.env.PATH}`, MCP_GIT_MARKER: marker };
+  if (blockDrain) {
+    env.MCP_STDIO_PROFILE = "write";
+    const preload = join(fixture, "backpressure.mjs");
+    await writeFile(preload, `
+import { appendFileSync, writeSync } from "node:fs";
+import fs from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+import { ChildProcess } from "node:child_process";
+let release;
+const blocked = new Promise(resolve => { release = resolve; });
+const lstat = fs.lstat;
+fs.lstat = async (path, ...args) => {
+  if (String(path).endsWith("/Queued")) {
+    appendFileSync(${JSON.stringify(marker + ".pending")}, "pending\\n");
+    await blocked;
+  }
+  return lstat(path, ...args);
+};
+const mkdtemp = fs.mkdtemp;
+fs.mkdtemp = (prefix, ...args) => {
+  if (prefix.endsWith("/obsidian-init-")) writeSync(2, "late staging\\n");
+  return mkdtemp(prefix, ...args);
+};
+syncBuiltinESMExports();
+const spawn = ChildProcess.prototype.spawn;
+ChildProcess.prototype.spawn = function (options) {
+  if (options.args.some(arg => arg.endsWith("/keeper"))) {
+    writeSync(2, "late keeper\\n");
+    throw new Error("unexpected keeper launch");
+  }
+  return spawn.call(this, options);
+};
+const write = process.stdout.write.bind(process.stdout);
+process.stdout.write = (chunk, ...args) => {
+  const message = JSON.parse(chunk);
+  if (message.id === 1 && message.result?.resultType === "complete") {
+    release();
+    setImmediate(() => writeSync(2, "drain still blocked\\n"));
+    writeSync(2, "blocked completion\\n");
+    return false;
+  }
+  return write(chunk, ...args);
+};
+const kill = process.kill;
+process.kill = (pid, signal) => {
+  const sent = kill(pid, signal);
+  if (pid < 0 && signal === "SIGTERM") writeSync(2, "group terminated\\n");
+  return sent;
+};
+`);
+    env.NODE_OPTIONS = `--import=${pathToFileURL(preload).href}`;
+  }
+  const server = startServer(config, env);
   t.after(async () => {
     await stopChild(server.child, { graceful: (c) => c.kill("SIGKILL"), waitMs: 500 });
     await rm(fixture, { recursive: true, force: true });
@@ -740,6 +971,18 @@ test("modern discovery and SIGTERM shutdown are covered separately", async (t) =
   assert.ok(discovery.result, JSON.stringify(discovery));
   assert.ok(discovery.result.supportedVersions.includes("2026-07-28"));
 
+  if (blockDrain) {
+    server.notification({
+      jsonrpc: "2.0", id: 1, method: "subscriptions/listen",
+      params: {
+        notifications: { toolsListChanged: true },
+        _meta: {
+          "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+          "io.modelcontextprotocol/clientCapabilities": {},
+        },
+      },
+    });
+  }
   server.request(
     {
       jsonrpc: "2.0",
@@ -757,6 +1000,30 @@ test("modern discovery and SIGTERM shutdown are covered separately", async (t) =
     2,
   ).catch(() => {});
   await waitForFile(marker, (contents) => contents.trim().length > 0);
+  if (blockDrain) {
+    for (const id of [3, 4]) {
+      server.notification({
+        jsonrpc: "2.0", id, method: "tools/call",
+        params: {
+          _meta: {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+          },
+          name: "obsidian_daily_append",
+          arguments: {
+            content: "test", target_path: `Queued/${id}.md`, idempotency_key: `queued-${id}`,
+            ...(id === 4 ? { init_content: "seed" } : {}),
+          },
+        },
+      });
+    }
+    await waitForFile(marker + ".pending", (contents) => contents === "pending\npending\n");
+  }
   server.child.kill("SIGTERM");
   assert.deepEqual(await closeWithin(server.child, 5_000, "stdio server after SIGTERM"), [0, null]);
-});
+  if (blockDrain) {
+    assert.match(server.stderr(), /blocked completion/);
+    assert.match(server.stderr(), /group terminated[\s\S]*drain still blocked/);
+    assert.doesNotMatch(server.stderr(), /late keeper|late staging/);
+  }
+}
