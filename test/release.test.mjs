@@ -154,7 +154,8 @@ test("release workflow builds immutable revisions and only publishes pushed tags
   );
   const [, serverJobs] = serverCi.split("\njobs:\n");
   const [qualityJob, bundleJob] = serverJobs.split("\n  bundle:");
-  const [, publishJob, npmJob] = release.split(/\n  publish(?:-npm)?:/);
+  const releaseJobs = release.split("\njobs:\n")[1].split(/\n(?=  [^\s#])/);
+  const [publishJob, npmJob] = ["publish", "publish-npm"].map((name) => releaseJobs.find((job) => job.startsWith(`  ${name}:\n`)));
 
   assert.match(serverCi, /^  pull_request:$/m);
   assert.match(serverCi, /^  workflow_call:\n    inputs:\n      revision:/m);
