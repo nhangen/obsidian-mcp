@@ -8722,6 +8722,11 @@ module.hook(home, descriptor, json.loads(event))
                 "snapshots": {"0" * 64: {"call": "commit", "command": "git commit"}}
             },
             "save request": {"session_request": self.session_arguments(path)},
+            "outside commit": {
+                "outside_commits": {
+                    "1" * 64: {"status": "pending", "event": {}, "metadata": {}}
+                }
+            },
         }
         for name, fields in unresolved.items():
             with self.subTest(name):
