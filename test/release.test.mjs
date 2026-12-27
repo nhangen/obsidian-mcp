@@ -152,10 +152,13 @@ test("release workflow builds immutable revisions and only publishes pushed tags
   const [serverCi, release] = await Promise.all(
     ["mcp-server-ci.yml", "mcp-release.yml"].map((file) => readFile(join(workflowRoot, workflowDirectory, file), "utf8")),
   );
-  const [, serverJobs] = serverCi.split("\njobs:\n");
-  const [qualityJob, bundleJob] = serverJobs.split("\n  bundle:");
-  const releaseJobs = release.split("\njobs:\n")[1].split(/\n(?=  [^\s#])/);
-  const [publishJob, npmJob] = ["publish", "publish-npm"].map((name) => releaseJobs.find((job) => job.startsWith(`  ${name}:\n`)));
+  const workflowJob = (workflow, name) => {
+    const job = workflow.split("\njobs:\n")[1].split(/\n(?=  [^\s#])/).find((text) => text.startsWith(`  ${name}:\n`));
+    assert.ok(job, `workflow defines the ${name} job`);
+    return job;
+  };
+  const [qualityJob, bundleJob] = ["quality", "bundle"].map((name) => workflowJob(serverCi, name));
+  const [publishJob, npmJob] = ["publish", "publish-npm"].map((name) => workflowJob(release, name));
 
   assert.match(serverCi, /^  pull_request:$/m);
   assert.match(serverCi, /^  workflow_call:\n    inputs:\n      revision:/m);
