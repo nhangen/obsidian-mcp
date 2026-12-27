@@ -897,13 +897,38 @@ async function checkModernShutdown(t, blockDrain) {
 
   const env = { PATH: `${bin}:${process.env.PATH}`, MCP_GIT_MARKER: marker };
   if (blockDrain) {
+    env.MCP_STDIO_PROFILE = "write";
     const preload = join(fixture, "backpressure.mjs");
     await writeFile(preload, `
-import { writeSync } from "node:fs";
+import { appendFileSync, writeSync } from "node:fs";
+import fs from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+import { ChildProcess } from "node:child_process";
+let release;
+const blocked = new Promise(resolve => { release = resolve; });
+const lstat = fs.lstat;
+fs.lstat = async (path, ...args) => {
+  if (String(path).endsWith("/Queued")) {
+    appendFileSync(${JSON.stringify(marker + ".pending")}, "pending\\n");
+    await blocked;
+  }
+  return lstat(path, ...args);
+};
+syncBuiltinESMExports();
+const spawn = ChildProcess.prototype.spawn;
+ChildProcess.prototype.spawn = function (options) {
+  if (options.args.some(arg => arg.endsWith("/keeper"))) {
+    writeSync(2, "late keeper\\n");
+    throw new Error("unexpected keeper launch");
+  }
+  return spawn.call(this, options);
+};
 const write = process.stdout.write.bind(process.stdout);
 process.stdout.write = (chunk, ...args) => {
   const message = JSON.parse(chunk);
   if (message.id === 1 && message.result?.resultType === "complete") {
+    release();
+    setImmediate(() => writeSync(2, "drain still blocked\\n"));
     writeSync(2, "blocked completion\\n");
     return false;
   }
@@ -970,10 +995,27 @@ process.kill = (pid, signal) => {
     2,
   ).catch(() => {});
   await waitForFile(marker, (contents) => contents.trim().length > 0);
+  if (blockDrain) {
+    for (const id of [3, 4]) {
+      server.notification({
+        jsonrpc: "2.0", id, method: "tools/call",
+        params: {
+          _meta: {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+          },
+          name: "obsidian_daily_append",
+          arguments: { content: "test", target_path: `Queued/${id}.md`, idempotency_key: `queued-${id}` },
+        },
+      });
+    }
+    await waitForFile(marker + ".pending", (contents) => contents === "pending\npending\n");
+  }
   server.child.kill("SIGTERM");
   assert.deepEqual(await closeWithin(server.child, 5_000, "stdio server after SIGTERM"), [0, null]);
   if (blockDrain) {
     assert.match(server.stderr(), /blocked completion/);
-    assert.match(server.stderr(), /group terminated/);
+    assert.match(server.stderr(), /group terminated[\s\S]*drain still blocked/);
+    assert.doesNotMatch(server.stderr(), /late keeper/);
   }
 }

@@ -1302,7 +1302,8 @@ function advertisedInputSchema(schema) {
   };
 }
 
-export function createServer({ supportedProtocolVersions = protocolVersions, scopes = ["vault:read", "repo:read"], requireWriteIdempotency = false, publicHelperDetail } = {}) {
+export function createServer({ supportedProtocolVersions = protocolVersions, scopes = ["vault:read", "repo:read"], requireWriteIdempotency = false, publicHelperDetail, shutdownSignal } = {}) {
+  const helperSignal = (signal) => shutdownSignal ? AbortSignal.any([signal, shutdownSignal]) : signal;
   const configuration = loadConfiguration();
   const publicError = (error) => {
     const diagnostic = error?.[helperDiagnostic];
@@ -1344,7 +1345,7 @@ export function createServer({ supportedProtocolVersions = protocolVersions, sco
     async (args, ctx) => {
       try {
         const { repository } = parseToolInput(metadataInput, args);
-        return successResult(await commitMetadata(repository, configuration.repositoryRoots, ctx.mcpReq.signal));
+        return successResult(await commitMetadata(repository, configuration.repositoryRoots, helperSignal(ctx.mcpReq.signal)));
       } catch (error) {
         return errorResult(publicError(error));
       }
@@ -1366,7 +1367,7 @@ export function createServer({ supportedProtocolVersions = protocolVersions, sco
         const folderHint = input.folder_hint || input.target;
         if (requireWriteIdempotency && !input.idempotency_key) throw codedError("INVALID_INPUT", "idempotency_key is required for remote writes");
         if (input.session_link_date) requireDailyWriteConfiguration(configuration);
-        return successResult(await keeperSave({ ...input, folder_hint: folderHint, request_id: input.request_id || fallback.request_id }, configuration.vaultPath, ctx.mcpReq.signal, configuration.dailyPath));
+        return successResult(await keeperSave({ ...input, folder_hint: folderHint, request_id: input.request_id || fallback.request_id }, configuration.vaultPath, helperSignal(ctx.mcpReq.signal), configuration.dailyPath));
       } catch (error) {
         return writeErrorResult(publicError(error), fallback);
       }
@@ -1388,7 +1389,7 @@ export function createServer({ supportedProtocolVersions = protocolVersions, sco
         if (!input.target_path) requireDailyWriteConfiguration(configuration);
         if (requireWriteIdempotency && !input.idempotency_key) throw codedError("INVALID_INPUT", "idempotency_key is required for remote writes");
         const targetParentAbsent = input.target_path && await targetParentWasAbsent(input.target_path, configuration.vaultPath);
-        const outcome = await dailyAppend({ ...input, request_id: input.request_id || fallback.request_id }, configuration.vaultPath, configuration.dailyPath, ctx.mcpReq.signal);
+        const outcome = await dailyAppend({ ...input, request_id: input.request_id || fallback.request_id }, configuration.vaultPath, configuration.dailyPath, helperSignal(ctx.mcpReq.signal));
         if (outcome.status === "committed" && targetParentAbsent) {
           outcome.warnings.push("Target parent directory did not exist before this request");
         }
@@ -1773,11 +1774,12 @@ export function startStdio(argv = process.argv.slice(2)) {
     }
     return originalSend(message, ...rest);
   };
+  const helperShutdown = new AbortController();
   const handle = serveStdio(
     () => {
       lastFactoryError = null;
       try {
-        return createServer({ scopes: stdioScopes(cli) });
+        return createServer({ scopes: stdioScopes(cli), shutdownSignal: helperShutdown.signal });
       } catch (error) {
         if (error?.code === "CONFIG_INVALID" && typeof error?.publicDetail === "string") {
           lastFactoryError = error;
@@ -1794,6 +1796,7 @@ export function startStdio(argv = process.argv.slice(2)) {
     },
   );
   async function shutdown() {
+    helperShutdown.abort();
     // Closing the SDK stops intake, but subscription completions can wait forever for stdout.
     const closing = handle.close();
     let timer;
