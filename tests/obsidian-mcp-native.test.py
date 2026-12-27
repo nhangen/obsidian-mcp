@@ -8009,7 +8009,7 @@ module.hook(home, descriptor, json.loads(event))
         self.assertEqual(self.binding()["project"], str(worktree))
         self.assertEqual(self.binding()["archiveWorkspace"], self.workspace_key(self.project))
 
-    def missing_source_worktree(self, *, skip=True):
+    def missing_source_worktree(self, *, skip=True, archive=False):
         self.configure()
         worktree = self.add_worktree()
         self.hook("UserPromptSubmit", cwd=str(worktree), prompt="in worktree")
@@ -8029,6 +8029,10 @@ module.hook(home, descriptor, json.loads(event))
                 "no_meaningful_work",
             )
             self.assertEqual(result.returncode, 0, result.stderr)
+        if archive:
+            self.hook(
+                "UserPromptSubmit", cwd=str(worktree), session_id="other", prompt="Other work"
+            )
         shutil.rmtree(str(worktree))
         return worktree_key, worktree_child
 
@@ -8051,6 +8055,7 @@ module.hook(home, descriptor, json.loads(event))
             json.dumps(advisory),
         )
         self.assertNotIn("with pending evidence", json.dumps(advisory))
+        self.assertNotIn("source state unreadable", json.dumps(advisory))
         self.assert_refusal_left_binding(worktree_key)
 
     def test_missing_source_workspace_reports_open_turn_as_pending(self):
@@ -8066,8 +8071,7 @@ module.hook(home, descriptor, json.loads(event))
         )
         self.assert_refusal_left_binding(worktree_key)
 
-    def test_managed_worktree_transition_reports_missing_source_workspace_with_pending_evidence(self):
-        worktree_key, worktree_child = self.missing_source_worktree()
+    def add_missing_source_pending_commit(self, worktree_child):
         state_path = self.session_state(worktree_child)
         state = json.loads(state_path.read_bytes())
         self.assertNotIn(state.get("disposition"), ("open", "pending"))
@@ -8083,6 +8087,10 @@ module.hook(home, descriptor, json.loads(event))
             metadata={},
         )
         state_path.write_text(json.dumps(state))
+
+    def test_managed_worktree_transition_reports_missing_source_workspace_with_pending_evidence(self):
+        worktree_key, worktree_child = self.missing_source_worktree()
+        self.add_missing_source_pending_commit(worktree_child)
         advisory = self.hook("UserPromptSubmit", cwd=str(self.project), prompt="next")
         self.assertIn(
             "SESSION_WORKSPACE_CHANGED; original workspace path missing with pending evidence",
@@ -8133,6 +8141,7 @@ module.hook(home, descriptor, json.loads(event))
             advisory["permissionDecisionReason"],
         )
         self.assertNotIn("with pending evidence", advisory["permissionDecisionReason"])
+        self.assertNotIn("source state unreadable", advisory["permissionDecisionReason"])
         self.assert_refusal_left_binding(worktree_key)
 
     def test_missing_source_workspace_pretooluse_reports_open_turn_as_pending(self):
@@ -8153,6 +8162,58 @@ module.hook(home, descriptor, json.loads(event))
             "SESSION_WORKSPACE_CHANGED; original workspace path missing with pending evidence",
             advisory["permissionDecisionReason"],
         )
+        self.assert_refusal_left_binding(worktree_key)
+
+    def test_missing_source_workspace_pretooluse_reports_pending_commit(self):
+        worktree_key, worktree_child = self.missing_source_worktree()
+        self.add_missing_source_pending_commit(worktree_child)
+        state_path = self.session_state(worktree_child)
+        pending_state = state_path.read_bytes()
+
+        advisory = self.hook(
+            "PreToolUse",
+            cwd=str(self.project),
+            tool_name="mcp__obsidian-write__obsidian_keeper_save",
+            tool_use_id="pretool-pending-commit",
+            tool_input={},
+        )["hookSpecificOutput"]
+
+        self.assertEqual(advisory["permissionDecision"], "deny")
+        self.assertIn(
+            "SESSION_WORKSPACE_CHANGED; original workspace path missing with pending evidence",
+            advisory["permissionDecisionReason"],
+        )
+        self.assertEqual(state_path.read_bytes(), pending_state)
+        self.assert_refusal_left_binding(worktree_key)
+
+    def test_missing_source_workspace_pretooluse_refuses_archived_binding(self):
+        worktree_key, worktree_child = self.missing_source_worktree(archive=True)
+        session = self.session_key("session-1")
+        binding_path = self.home / "bindings" / (session + ".json")
+        index_path = self.home / "archive" / session / "index.json"
+        index = index_path.read_bytes()
+        self.assertEqual(json.loads(index)["location"], "archive")
+        self.assertFalse(binding_path.exists())
+        self.assertFalse(self.session_state(worktree_child).exists())
+
+        advisory = self.hook(
+            "PreToolUse",
+            cwd=str(self.project),
+            tool_name="mcp__obsidian-write__obsidian_keeper_save",
+            tool_use_id="pretool-archived-binding",
+            tool_input={},
+        )["hookSpecificOutput"]
+
+        self.assertEqual(advisory["permissionDecision"], "deny")
+        self.assertIn(
+            "SESSION_WORKSPACE_CHANGED; original workspace path missing",
+            advisory["permissionDecisionReason"],
+        )
+        self.assertNotIn("with pending evidence", advisory["permissionDecisionReason"])
+        self.assertNotIn("source state unreadable", advisory["permissionDecisionReason"])
+        self.assertEqual(index_path.read_bytes(), index)
+        self.assertFalse(binding_path.exists())
+        self.assertFalse(self.session_state(worktree_child).exists())
         self.assert_refusal_left_binding(worktree_key)
 
     def test_missing_source_workspace_reports_projectless_binding_as_invalid(self):
@@ -8771,6 +8832,11 @@ module.hook(home, descriptor, json.loads(event))
                 "snapshots": {"0" * 64: {"call": "commit", "command": "git commit"}}
             },
             "save request": {"session_request": self.session_arguments(path)},
+            "outside commit": {
+                "outside_commits": {
+                    "1" * 64: {"status": "pending", "event": {}, "metadata": {}}
+                }
+            },
         }
         for name, fields in unresolved.items():
             with self.subTest(name):

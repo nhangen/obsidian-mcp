@@ -1265,8 +1265,14 @@ function advertisedInputSchema(schema) {
   };
 }
 
-export function createServer({ supportedProtocolVersions = protocolVersions, scopes = ["vault:read", "repo:read"], requireWriteIdempotency = false } = {}) {
+export function createServer({ supportedProtocolVersions = protocolVersions, scopes = ["vault:read", "repo:read"], requireWriteIdempotency = false, publicHelperDetail } = {}) {
   const configuration = loadConfiguration();
+  const publicError = (error) => {
+    const diagnostic = error?.[helperDiagnostic];
+    if (!diagnostic || !publicHelperDetail) return error;
+    const detail = publicHelperDetail(diagnostic);
+    return codedError(error.code, detail, undefined, detail);
+  };
   const availableScopes = new Set(scopes);
   const server = new McpServer(
     { name: "claude-obsidian-mcp", version: packageVersion },
@@ -1285,7 +1291,7 @@ export function createServer({ supportedProtocolVersions = protocolVersions, sco
       try {
         return successResult(await findNotes(parseToolInput(searchInput, args), configuration.vaultPath, ctx.mcpReq.signal));
       } catch (error) {
-        return errorResult(error);
+        return errorResult(publicError(error));
       }
     },
   );
@@ -1303,7 +1309,7 @@ export function createServer({ supportedProtocolVersions = protocolVersions, sco
         const { repository } = parseToolInput(metadataInput, args);
         return successResult(await commitMetadata(repository, configuration.repositoryRoots, ctx.mcpReq.signal));
       } catch (error) {
-        return errorResult(error);
+        return errorResult(publicError(error));
       }
     },
   );
@@ -1325,7 +1331,7 @@ export function createServer({ supportedProtocolVersions = protocolVersions, sco
         if (input.session_link_date) requireDailyWriteConfiguration(configuration);
         return successResult(await keeperSave({ ...input, folder_hint: folderHint, request_id: input.request_id || fallback.request_id }, configuration.vaultPath, ctx.mcpReq.signal, configuration.dailyPath));
       } catch (error) {
-        return writeErrorResult(error, fallback);
+        return writeErrorResult(publicError(error), fallback);
       }
     },
   );
@@ -1351,7 +1357,7 @@ export function createServer({ supportedProtocolVersions = protocolVersions, sco
         }
         return successResult(outcome);
       } catch (error) {
-        return writeErrorResult(error, fallback);
+        return writeErrorResult(publicError(error), fallback);
       }
     },
   );
