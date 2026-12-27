@@ -860,7 +860,13 @@ ChildProcess.prototype.emit = function (event, ...args) {
   assert.match(server.stderr(), /group (\d+) SIGTERM\ngroup \1 SIGKILL\n/);
 }
 
-test("modern discovery and SIGTERM shutdown are covered separately", async (t) => {
+test("modern discovery and SIGTERM shutdown are covered separately", (t) => checkModernShutdown(t, false));
+
+test("SIGTERM still stops helpers when subscription completion cannot drain", {
+  skip: process.platform === "win32",
+}, (t) => checkModernShutdown(t, true));
+
+async function checkModernShutdown(t, blockDrain) {
   const fixture = await mkdtemp(join(tmpdir(), "mcp-signal-"));
   const vault = join(fixture, "vault");
   const config = join(fixture, "obsidian.local.md");
@@ -872,7 +878,30 @@ test("modern discovery and SIGTERM shutdown are covered separately", async (t) =
   await chmod(join(bin, "git"), 0o755);
   await writeFile(config, `---\nvault_path: ${vault}\n---\n`);
 
-  const server = startServer(config, { PATH: `${bin}:${process.env.PATH}`, MCP_GIT_MARKER: marker });
+  const env = { PATH: `${bin}:${process.env.PATH}`, MCP_GIT_MARKER: marker };
+  if (blockDrain) {
+    const preload = join(fixture, "backpressure.mjs");
+    await writeFile(preload, `
+import { writeSync } from "node:fs";
+const write = process.stdout.write.bind(process.stdout);
+process.stdout.write = (chunk, ...args) => {
+  const message = JSON.parse(chunk);
+  if (message.id === 1 && message.result?.resultType === "complete") {
+    writeSync(2, "blocked completion\\n");
+    return false;
+  }
+  return write(chunk, ...args);
+};
+const kill = process.kill;
+process.kill = (pid, signal) => {
+  const sent = kill(pid, signal);
+  if (pid < 0 && signal === "SIGTERM") writeSync(2, "group terminated\\n");
+  return sent;
+};
+`);
+    env.NODE_OPTIONS = `--import=${pathToFileURL(preload).href}`;
+  }
+  const server = startServer(config, env);
   t.after(async () => {
     await stopChild(server.child, { graceful: (c) => c.kill("SIGKILL"), waitMs: 500 });
     await rm(fixture, { recursive: true, force: true });
@@ -895,6 +924,18 @@ test("modern discovery and SIGTERM shutdown are covered separately", async (t) =
   assert.ok(discovery.result, JSON.stringify(discovery));
   assert.ok(discovery.result.supportedVersions.includes("2026-07-28"));
 
+  if (blockDrain) {
+    server.notification({
+      jsonrpc: "2.0", id: 1, method: "subscriptions/listen",
+      params: {
+        notifications: { toolsListChanged: true },
+        _meta: {
+          "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+          "io.modelcontextprotocol/clientCapabilities": {},
+        },
+      },
+    });
+  }
   server.request(
     {
       jsonrpc: "2.0",
@@ -914,4 +955,8 @@ test("modern discovery and SIGTERM shutdown are covered separately", async (t) =
   await waitForFile(marker, (contents) => contents.trim().length > 0);
   server.child.kill("SIGTERM");
   assert.deepEqual(await closeWithin(server.child, 5_000, "stdio server after SIGTERM"), [0, null]);
-});
+  if (blockDrain) {
+    assert.match(server.stderr(), /blocked completion/);
+    assert.match(server.stderr(), /group terminated/);
+  }
+}

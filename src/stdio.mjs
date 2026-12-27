@@ -1792,20 +1792,35 @@ export function startStdio(argv = process.argv.slice(2)) {
       },
     },
   );
-  let shuttingDown = false;
-  async function shutdown(exit = false) {
-    if (shuttingDown) return;
-    shuttingDown = true;
-    await handle.close();
+  async function shutdown() {
+    // Closing the SDK stops intake, but subscription completions can wait forever for stdout.
+    const closing = handle.close();
+    let timer;
+    const deadline = new Promise((resolveDeadline) => {
+      timer = setTimeout(resolveDeadline, childTerminationGraceMs);
+    });
+    try {
+      await Promise.all([closeActiveChildren(), Promise.race([closing, deadline])]);
+    } finally {
+      clearTimeout(timer);
+    }
     await closeActiveChildren();
     cleanupSyntheticConfig();
-    if (exit) process.exit(0);
   }
 
+  let shutdownPromise;
+  let exiting = false;
   for (const signal of ["SIGINT", "SIGTERM"]) {
-    process.on(signal, () => void shutdown(true));
+    process.on(signal, () => {
+      if (exiting) return;
+      exiting = true;
+      shutdownPromise ??= shutdown();
+      void shutdownPromise.finally(() => process.exit(0));
+    });
   }
-  process.stdin.once("end", () => void shutdown(false));
+  process.stdin.once("end", () => {
+    shutdownPromise ??= shutdown();
+  });
   process.on("exit", () => cleanupSyntheticConfig());
 }
 
