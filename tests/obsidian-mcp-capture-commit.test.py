@@ -204,6 +204,8 @@ class CaptureCommitTest(unittest.TestCase):
     def environment(self, **updates):
         env = os.environ.copy()
         env.pop("OBSIDIAN_MCP_CAPTURE_BRIDGE_TIMEOUT_SECONDS", None)
+        # The write launcher exits 64 on a malformed read profile before checking its endpoint.
+        env.pop("OBSIDIAN_MCP_READ_CREDENTIAL_PROVIDER", None)
         env.update(IDENTITY)
         env.update(
             {"HOME": str(self.home), "GIT_CONFIG_NOSYSTEM": "1", "LC_ALL": "C.UTF-8"}
