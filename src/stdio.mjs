@@ -1789,7 +1789,7 @@ export function startStdio(argv = process.argv.slice(2)) {
   }
 
   for (const signal of ["SIGINT", "SIGTERM"]) {
-    process.once(signal, () => void shutdown(true));
+    process.on(signal, () => void shutdown(true));
   }
   process.stdin.once("end", () => void shutdown(false));
   process.on("exit", () => cleanupSyntheticConfig());

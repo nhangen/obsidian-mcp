@@ -718,11 +718,15 @@ test("shutdown waits for cancellation after the keeper closes its pipes", {
   skip: process.platform === "win32",
 }, (t) => checkShutdownDuringCancellation(t, { redirect: true, keeper: true }));
 
+test("shutdown waits for cancellation through repeated SIGTERM", {
+  skip: process.platform === "win32",
+}, (t) => checkShutdownDuringCancellation(t, { repeat: true }));
+
 test("shutdown skips escalation after the helper group exits", {
   skip: process.platform === "win32",
 }, (t) => checkShutdownDuringCancellation(t, { ordinary: true }));
 
-async function checkShutdownDuringCancellation(t, { redirect = false, keeper = false, ordinary = false }) {
+async function checkShutdownDuringCancellation(t, { redirect = false, keeper = false, ordinary = false, repeat = false }) {
   const fixture = await mkdtemp(join(tmpdir(), "mcp-shutdown-cancel-"));
   const vault = join(fixture, "vault");
   const config = join(fixture, "obsidian.local.md");
@@ -765,7 +769,12 @@ const emit = ChildProcess.prototype.emit;
 ChildProcess.prototype.emit = function (event, ...args) {
   const result = emit.call(this, event, ...args);
   if (event === "${keeper ? "close" : "exit"}" && this.signalCode === "SIGTERM") {
-    process.emit("SIGTERM");
+    if (${repeat}) {
+      process.kill(process.pid, "SIGTERM");
+      setTimeout(() => process.kill(process.pid, "SIGTERM"), 50);
+    } else {
+      process.emit("SIGTERM");
+    }
   }
   return result;
 };
