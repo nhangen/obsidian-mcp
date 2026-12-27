@@ -60,13 +60,12 @@ else:
 
 
 def node_sqlite_ready():
-    try:
-        answer = subprocess.check_output(
-            ["node", "-e", "console.log(require('node:module').isBuiltin('node:sqlite'))"],
-            text=True,
-        ).strip()
-    except (OSError, subprocess.CalledProcessError):
-        return False
+    answer = subprocess.check_output(
+        ["node", "-e", "console.log(require('node:module').isBuiltin('node:sqlite'))"],
+        text=True,
+    ).strip()
+    if answer not in ("true", "false"):
+        raise ValueError("invalid node:sqlite readiness response")
     return answer == "true"
 
 
@@ -85,6 +84,23 @@ def metafile(paths):
             "node_modules/undici/lib/client.js": {"bytesInOutput": 1},
         },
     }
+
+
+class NodeSqliteReadinessTests(unittest.TestCase):
+    def test_probe_failures_propagate(self):
+        for error in (OSError("node unavailable"), subprocess.CalledProcessError(9, "node")):
+            with self.subTest(error=error), mock.patch.object(subprocess, "check_output", side_effect=error):
+                with self.assertRaises(type(error)):
+                    node_sqlite_ready()
+
+    def test_only_explicit_false_skips_sqlite_tests(self):
+        for answer, ready in (("true\n", True), ("false\n", False)):
+            with self.subTest(answer=answer), mock.patch.object(subprocess, "check_output", return_value=answer):
+                self.assertIs(node_sqlite_ready(), ready)
+        for answer in ("", "unexpected\n"):
+            with self.subTest(answer=answer), mock.patch.object(subprocess, "check_output", return_value=answer):
+                with self.assertRaisesRegex(ValueError, "node:sqlite"):
+                    node_sqlite_ready()
 
 
 class ValidateMetafileIsBuiltinTests(unittest.TestCase):
