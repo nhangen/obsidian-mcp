@@ -203,7 +203,7 @@ test("release workflow builds immutable revisions and only publishes pushed tags
   assert.match(publishJob, /if: github\.event_name == 'push' && startsWith\(github\.ref, 'refs\/tags\/mcp-v'\)/);
   assert.match(publishJob, /needs: verify-and-bundle/);
   assert.match(publishJob, /GitHub Release \$RELEASE_TAG already exists/);
-  assert.doesNotMatch(publishJob, /gh release upload|--clobber/);
+  assert.doesNotMatch(release, /gh release upload|--clobber/);
   assert.match(publishJob, /name: Note skipped npm publish\n\s+if: vars\.MCP_NPM_PUBLISH_ENABLED != 'true'\n\s+run: echo "::notice::/);
   assert.match(npmJob, /if: github\.event_name == 'push' && startsWith\(github\.ref, 'refs\/tags\/mcp-v'\) && vars\.MCP_NPM_PUBLISH_ENABLED == 'true'/);
   assert.match(npmJob, /needs: \[verify-and-bundle, publish\]/);
