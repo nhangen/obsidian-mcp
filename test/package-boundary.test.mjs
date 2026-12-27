@@ -966,6 +966,26 @@ test("source entrypoint uses canonical helpers before a build exists", async (t)
   assertMcpOutput(output);
 });
 
+async function createStandaloneMarker(dependencyTarget) {
+  assert.ok((await lstat(dependencyTarget)).isDirectory(), "first dependency copy must be a real directory before writing the marker");
+  const marker = join(dependencyTarget, ".standalone-source");
+  await writeFile(marker, "keep", { flag: "wx" });
+  return marker;
+}
+
+test("standalone marker creation refuses an existing symlink without changing its target", async (t) => {
+  const fixture = await mkdtemp(join(tmpdir(), "mcp-standalone-marker-"));
+  t.after(() => rm(fixture, { recursive: true, force: true }));
+  const dependencies = join(fixture, "dependencies");
+  const sentinel = join(fixture, "sentinel");
+  await mkdir(dependencies);
+  await writeFile(sentinel, "original");
+  await symlink(sentinel, join(dependencies, ".standalone-source"));
+
+  await assert.rejects(createStandaloneMarker(dependencies), { code: "EEXIST" });
+  assert.equal(await readFile(sentinel, "utf8"), "original");
+});
+
 test("extracted package builds, tests, and runs without sibling plugin or repo", { timeout: 600_000 }, async (t) => {
   if (process.env.OBSIDIAN_MCP_STANDALONE_FIXTURE) {
     t.skip("Skipping recursive standalone package extraction test inside standalone fixture");
@@ -1038,10 +1058,8 @@ test("extracted package builds, tests, and runs without sibling plugin or repo",
     recursive: true,
     verbatimSymlinks: true,
   });
-  assert.ok((await lstat(dependencyTarget)).isDirectory(), "first dependency copy must be a real directory before writing the marker");
+  const marker = await createStandaloneMarker(dependencyTarget);
   await symlink(dependencyTarget, dependencyLink, "dir");
-  const marker = join(dependencyTarget, ".standalone-source");
-  await writeFile(marker, "keep");
   await cp(await realpath(dependencyLink), extractedDependencies, { recursive: true, verbatimSymlinks: true });
   assert.ok((await lstat(extractedDependencies)).isDirectory(), "extracted dependencies must be a real directory");
 
