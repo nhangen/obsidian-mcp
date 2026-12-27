@@ -101,7 +101,9 @@ async function run(command, args, { limitMs = 120_000, ...options } = {}) {
     error.message += `\nstdout: ${stdout.slice(-4000)}\nstderr: ${stderr.slice(-4000)}`;
     throw error;
   }
-  if (code !== 0) throw new Error(`${label} exited with ${code ?? signal}: ${stderr || stdout}`);
+  if (code !== 0) {
+    throw new Error(`${label} exited with ${code ?? signal}\nstdout: ${stdout.slice(-4000)}\nstderr: ${stderr.slice(-4000)}`);
+  }
   return { stdout, stderr };
 }
 
