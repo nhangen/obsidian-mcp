@@ -147,36 +147,44 @@ class NativeCaptureFixture(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout or "{}")
 
-    def interrupt_hook_after_watch_state(self, path, head, event):
+    def interrupt_hook_after_watch_state(self, path, head, event, *, phase="position"):
         program = """
 import json, os, sys, types
 from pathlib import Path
-script, target, head, *args = sys.argv[1:]
+script, target, head, phase, *args = sys.argv[1:]
 sys.argv = [script, *args]
 module = types.ModuleType("watch_fixture")
 module.__file__ = script
 exec(compile(Path(script).read_text(), script, "exec"), module.__dict__)
 replace = os.replace
 def interrupt(source, destination):
+    if str(destination) != target:
+        return replace(source, destination)
+    state = json.loads(Path(source).read_bytes())
+    matched = state.get("git_watch", {}).get("head") == head
+    acknowledged = matched and "git_watch_unavailable" not in state
+    if phase == "before-ack" and acknowledged:
+        os._exit(73)
     replace(source, destination)
-    if str(destination) == target:
-        state = json.loads(Path(destination).read_bytes())
-        if state.get("git_watch", {}).get("head") == head:
-            os._exit(73)
+    if phase == "position" and matched:
+        os._exit(73)
 module.os.replace = interrupt
 raise SystemExit(module.main())
 """
         result = subprocess.run(
             [
                 sys.executable, "-c", program,
-                str(self.bundle / "bin/obsidian-mcp-native"), str(path), head,
+                str(self.bundle / "bin/obsidian-mcp-native"), str(path), head, phase,
                 "hook", "--home", str(self.home),
             ],
             input=json.dumps(event), env=self.environment, text=True,
             capture_output=True, timeout=30,
         )
         self.assertEqual(result.returncode, 73, result.stderr)
-        self.assertEqual(result.stdout, "")
+        if phase == "before-ack":
+            self.assertEqual(json.loads(result.stdout)["systemMessage"].count(WATCH_NOTICE), 1)
+        else:
+            self.assertEqual(result.stdout, "")
 
     def put_stale_watcher_snapshot(self, path):
         state = json.loads(path.read_text())
@@ -7988,6 +7996,24 @@ module.hook(home, descriptor, json.loads(event))
         self.assertIn("obsidian_keeper_save", json.dumps(resumed))
         self.assertFalse((home / "retention-journal.json").exists())
         self.assertFalse(path.exists())
+
+    def test_interrupted_warning_ack_preserves_pending_commit_and_retry(self):
+        worktree, path = self.move_after_failed_read()
+        self.git("-C", str(worktree), "commit", "--allow-empty", "-m", "after move")
+        head = self.git("-C", str(worktree), "rev-parse", "HEAD").stdout.strip()
+        stop = dict(cwd=str(worktree), stop_hook_active=True)
+        self.interrupt_hook_after_watch_state(
+            path, head, dict(self.event("Stop"), **stop), phase="before-ack",
+        )
+        queued = json.loads(path.read_text())["commits"]
+        pending, = queued.values()
+        self.assertEqual((pending["status"], pending["event"]["commit"]), ("pending", head))
+        retry = self.hook("Stop", **stop)
+        self.assertIn(WATCH_NOTICE, retry.get("systemMessage", ""))
+        self.assertEqual(json.loads(path.read_text())["commits"], queued)
+        self.assertNotIn(WATCH_NOTICE, json.dumps(self.hook("Stop", **stop)))
+        self.assertTrue(self.drain()["complete"])
+        self.assertFalse(list(self.home.rglob(".watch-ack-*")))
 
     def test_interrupted_watch_keeps_the_pending_commit_and_warning(self):
         worktree, path = self.move_after_failed_read()

@@ -7103,7 +7103,8 @@ def acknowledge_watch_notices(profile_home, watch_acks):
                 # A concurrent hook can record a newer failed read before this lock is reacquired.
                 if state is not None and state.get("git_watch_unavailable") == warning:
                     del state["git_watch_unavailable"]
-                    atomic_write(path, encode(state))
+                    # An interrupted acknowledgment is disposable, unlike a pending capture.
+                    atomic_write(path, encode(state), staging=home / (".watch-ack-" + session))
         except (NativeError, OSError):
             # A later response can repeat the warning if acknowledgement fails.
             pass
