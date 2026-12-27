@@ -2653,7 +2653,7 @@ def retained_capture_event(home, profile, event):
         return False
 
 
-def user_hook(home, profile, event):
+def user_hook(home, profile, event, watch_acks):
     try:
         with lock_budget(hook_lock_wait()), gate_lock(home, nonblocking=True):
             check_user_state(home)
@@ -2761,7 +2761,7 @@ def user_hook(home, profile, event):
             try:
                 result = host_output(
                     descriptor,
-                    engine_hook(child, descriptor, event),
+                    engine_hook(child, descriptor, event, watch_acks),
                     event.get("hook_event_name"),
                 )
             except Exception as error:
@@ -3878,13 +3878,11 @@ def watch_git_history(home, session, state, path, profile, routes, *, verify_onl
     unavailable = state.get("git_watch_unavailable", False)
 
     def persist(updated, note=None, *, pending=False):
-        updated.pop("git_watch_unavailable", None)
         if pending:
             note = record_watch_result(home, session, updated, path)
         else:
             atomic_write(path, encode(updated))
         state.update(updated)
-        state.pop("git_watch_unavailable", None)
         return note, unavailable
 
     if before is None:
@@ -3892,9 +3890,7 @@ def watch_git_history(home, session, state, path, profile, routes, *, verify_onl
             return None, False
         return persist(dict(state, git_watch=current))
     if all(before[key] == current[key] for key in current):
-        if verify_only or not unavailable:
-            return None, False
-        return persist(dict(state))
+        return None, unavailable if not verify_only else False
     entries = reflog_entries(root, before)
     unproven = entries is None or (
         not entries and before["head"] != current["head"]
@@ -4886,11 +4882,11 @@ def claude_output(value, name):
     return value
 
 
-def hook(home, profile, event):
+def hook(home, profile, event, watch_acks=None):
     ordinary = isinstance(event, dict) and event.get("tool_name") == "Bash"
     name = event.get("hook_event_name") if isinstance(event, dict) else None
     try:
-        result = capture_hook(home, profile, event)
+        result = capture_hook(home, profile, event, watch_acks)
     except Exception as error:
         if not ordinary or name not in (
             "PreToolUse",
@@ -4926,16 +4922,16 @@ def hook(home, profile, event):
     return result
 
 
-def capture_hook(home, profile, event):
+def capture_hook(home, profile, event, watch_acks):
     if capture_scope(profile) == "user":
-        return user_hook(home, profile, event)
+        return user_hook(home, profile, event, watch_acks)
     if profile["host"] != "claude-plugin":
         with lock_budget(hook_lock_wait()):
-            return engine_hook(home, profile, event)
+            return engine_hook(home, profile, event, watch_acks)
     name = event.get("hook_event_name")
     try:
         with lock_budget(hook_lock_wait()):
-            return claude_output(engine_hook(home, profile, event), name)
+            return claude_output(engine_hook(home, profile, event, watch_acks), name)
     except Exception as error:
         code = (
             str(error)
@@ -4959,14 +4955,13 @@ def capture_hook(home, profile, event):
         return context(name, message)
 
 
-def engine_hook(home, profile, event):
+def engine_hook(home, profile, event, watch_acks=None):
     notices = []
     try:
-        result = engine_event(home, profile, event, notices)
+        result = engine_event(home, profile, event, notices, watch_acks)
     except Exception as error:
         if not notices:
             raise
-        # The baseline is already saved, so no later check repeats the notice.
         code = str(error) if isinstance(error, NativeError) else type(error).__name__
         raise WatchNoticeError(code, notices) from error
     if notices:
@@ -4983,10 +4978,15 @@ def engine_hook(home, profile, event):
     return result
 
 
-def engine_event(home, profile, event, notices):
+def engine_event(home, profile, event, notices, watch_acks):
     """Handle one event; tool-call watch notices go to notices for engine_hook."""
     name = event.get("hook_event_name")
     session = digest(identifier(event.get("session_id")).encode())
+
+    def acknowledge_watch_after_output(warning):
+        if warning and watch_acks is not None:
+            watch_acks[home, session] = warning
+
     cwd = event.get("cwd", "")
     mode = project_mode(profile)
     routes = commit_routes(profile)
@@ -5056,6 +5056,10 @@ def engine_event(home, profile, event, notices):
             continuation = state and prompt.startswith(
                 "OBSIDIAN_MCP_CONTINUE:" + state["turn"] + "\n"
             )
+            earlier_warning = (state or {}).get("git_watch_unavailable")
+            if earlier_warning and state.get("git_watch"):
+                notices.append(WATCH_UNAVAILABLE)
+                acknowledge_watch_after_output(earlier_warning)
             reconcile_note = ""
             if not continuation and (state is None or state["turn"] != turn):
                 # A repaired state carries only a synthetic pending disposition;
@@ -5097,10 +5101,12 @@ def engine_event(home, profile, event, notices):
                         _, unavailable = watch_git_history(
                             home, session, state, path, profile, routes
                         )
-                        if unavailable:
+                        if unavailable and WATCH_UNAVAILABLE not in notices:
                             notices.append(WATCH_UNAVAILABLE)
+                            acknowledge_watch_after_output(unavailable)
                     except WATCH_ERRORS:
-                        reconcile_note = WATCH_UNAVAILABLE + "\n"
+                        if WATCH_UNAVAILABLE not in notices:
+                            reconcile_note = WATCH_UNAVAILABLE + "\n"
                         unresolved_watch = held_watch(state)
                     if has_pending_capture(state):
                         raise NativeError("PREVIOUS_CAPTURE_UNRESOLVED")
@@ -5128,12 +5134,14 @@ def engine_event(home, profile, event, notices):
                 if unjournaled_misses:
                     state["watch_misses"] = unjournaled_misses
                 if mode == "git":
+                    if earlier_warning:
+                        state["git_watch_unavailable"] = earlier_warning
                     try:
                         state["git_watch"] = unresolved_watch or git_position(
                             Path(profile["project"])
                         )
                     except WATCH_ERRORS:
-                        state["git_watch_unavailable"] = True
+                        state["git_watch_unavailable"] = os.urandom(16).hex()
                         if WATCH_UNAVAILABLE not in notices:
                             reconcile_note = WATCH_UNAVAILABLE + "\n"
             atomic_write(path, encode(state))
@@ -5169,9 +5177,11 @@ def engine_event(home, profile, event, notices):
                 atomic_write(path, encode(state))
             if mode == "git":
                 try:
-                    watched, watch_failed = watch_git_history(
+                    watched, unavailable = watch_git_history(
                         home, session, state, path, profile, routes
                     )
+                    watch_failed = bool(unavailable)
+                    acknowledge_watch_after_output(unavailable)
                     if watched and watched.startswith(WATCH_MISSED):
                         missed_note = watched
                     if not state["snapshots"]:
@@ -5285,6 +5295,7 @@ def engine_event(home, profile, event, notices):
             else:
                 if unavailable:
                     notices.append(WATCH_UNAVAILABLE)
+                    acknowledge_watch_after_output(unavailable)
         if name == "PostToolUse" and wrapped_snapshot:
             fingerprint, before = wrapped_snapshot
             if event.get("host_tool_failed"):
@@ -5909,7 +5920,8 @@ def repair_state(home, profile, args):
             try:
                 state["git_watch"] = git_position(Path(profile["project"]))
             except WATCH_ERRORS:
-                watch_unavailable = state["git_watch_unavailable"] = True
+                watch_unavailable = True
+                state["git_watch_unavailable"] = os.urandom(16).hex()
             if owner is not None:
                 release_gate(gate)
             atomic_write(state_path, encode(state), staging=staging)
@@ -7074,6 +7086,20 @@ def state_unavailable(home, session):
     return not valid
 
 
+def acknowledge_watch_notices(watch_acks):
+    # A concurrent hook can record a newer failed read before this lock is
+    # reacquired. Only clear the warning that was included in the response.
+    for (home, session), warning in watch_acks.items():
+        try:
+            with state_lock(home, session, create=False, wait=0) as (state, path):
+                if state is not None and state.get("git_watch_unavailable") == warning:
+                    del state["git_watch_unavailable"]
+                    atomic_write(path, encode(state))
+        except (NativeError, OSError):
+            # A later response can repeat the warning if acknowledgement fails.
+            pass
+
+
 def child_state_invalid(home, profile, record):
     if not record["enrolled"]:
         return False
@@ -7243,7 +7269,13 @@ def dispatch_command(args, extra, locks):
         elif args.operation == "add-commit":
             result = add_commit(home, profile, args)
         elif args.operation == "hook":
-            result = hook(home, profile, input_json())
+            watch_acks = {}
+            response = json.dumps(hook(home, profile, input_json(), watch_acks))
+            print(response, flush=True)
+            # Error adapters can replace the response assembled by the engine.
+            if watch_acks and WATCH_UNAVAILABLE.rstrip(".") in response:
+                acknowledge_watch_notices(watch_acks)
+            return 0
         elif args.operation in ("prepare", "retry"):
             result = (
                 prepare_commit(home, profile, args)

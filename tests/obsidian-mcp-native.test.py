@@ -147,6 +147,37 @@ class NativeCaptureFixture(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout or "{}")
 
+    def interrupt_hook_after_watch_state(self, path, head, event):
+        program = """
+import json, os, sys, types
+from pathlib import Path
+script, target, head, *args = sys.argv[1:]
+sys.argv = [script, *args]
+module = types.ModuleType("watch_fixture")
+module.__file__ = script
+exec(compile(Path(script).read_text(), script, "exec"), module.__dict__)
+replace = os.replace
+def interrupt(source, destination):
+    replace(source, destination)
+    if str(destination) == target:
+        state = json.loads(Path(destination).read_bytes())
+        if state.get("git_watch", {}).get("head") == head:
+            os._exit(73)
+module.os.replace = interrupt
+raise SystemExit(module.main())
+"""
+        result = subprocess.run(
+            [
+                sys.executable, "-c", program,
+                str(self.bundle / "bin/obsidian-mcp-native"), str(path), head,
+                "hook", "--home", str(self.home),
+            ],
+            input=json.dumps(event), env=self.environment, text=True,
+            capture_output=True, timeout=30,
+        )
+        self.assertEqual(result.returncode, 73, result.stderr)
+        self.assertEqual(result.stdout, "")
+
     def put_stale_watcher_snapshot(self, path):
         state = json.loads(path.read_text())
         state["snapshots"]["stale-watcher"] = dict(
@@ -7904,6 +7935,24 @@ module.hook(home, descriptor, json.loads(event))
             [("pending", head)],
         )
 
+    def test_interrupted_watch_keeps_the_pending_commit_and_warning(self):
+        worktree, path = self.move_after_failed_read()
+        self.git("-C", str(worktree), "commit", "--allow-empty", "-m", "after move")
+        head = self.git("-C", str(worktree), "rev-parse", "HEAD").stdout.strip()
+        stop = dict(cwd=str(worktree), stop_hook_active=True)
+        event = dict(self.event("Stop"), **stop)
+
+        self.interrupt_hook_after_watch_state(path, head, event)
+
+        queued = json.loads(path.read_text())["commits"]
+        self.assertEqual(
+            [(item["status"], item["event"]["commit"]) for item in queued.values()],
+            [("pending", head)],
+        )
+        self.assertEqual(json.dumps(self.hook("Stop", **stop)).count(WATCH_NOTICE), 1)
+        self.assertEqual(json.loads(path.read_text())["commits"], queued)
+        self.assertNotIn(WATCH_NOTICE, json.dumps(self.hook("Stop", **stop)))
+
     def test_worktree_move_keeps_a_failed_read_until_it_is_reported(self):
         worktree, path = self.move_after_failed_read()
         stopped = self.hook("Stop", cwd=str(worktree), stop_hook_active=True)
@@ -11052,6 +11101,21 @@ class CaptureShellParserTest(NativeCaptureFixture):
         self.assertNotIn(
             WATCH_NOTICE, json.dumps(self.hook("Stop", stop_hook_active=True))
         )
+
+    def test_interrupted_baseline_recovery_keeps_the_warning(self):
+        self.start_turn_with_failed_read()
+        path = self.state_paths()[0]
+        head = self.head()
+
+        self.interrupt_hook_after_watch_state(
+            path, head, self.event("Stop", stop_hook_active=True)
+        )
+
+        self.assertEqual(self.watched_state()["git_watch"]["head"], head)
+        retry = self.hook("Stop", stop_hook_active=True)
+        self.assertEqual(json.dumps(retry).count(WATCH_NOTICE), 1)
+        self.assert_baseline_written()
+        self.assertNotIn(WATCH_NOTICE, json.dumps(self.hook("Stop", stop_hook_active=True)))
 
     def test_tool_call_reports_a_baseline_adopted_after_a_failed_read_once(self):
         for command, original in (
