@@ -193,7 +193,7 @@ test("release workflow builds immutable revisions and only publishes pushed tags
   }
   for (const job of [qualityJob, bundleJob]) {
     assert.match(job, /ref: \$\{\{ inputs\.revision \|\| github\.sha \}\}/);
-    assert.match(job, /^    timeout-minutes: \d+$/m);
+    assert.match(job, /^    timeout-minutes: [1-9]\d*$/m);
   }
   const pushedReleaseTag = "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/mcp-v')";
   assert.ok(bundleJob.includes(`Verify release source lineage\n        if: ${pushedReleaseTag}\n`));
