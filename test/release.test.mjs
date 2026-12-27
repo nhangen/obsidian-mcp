@@ -152,9 +152,13 @@ test("release workflow builds immutable revisions and only publishes pushed tags
   const [serverCi, release] = await Promise.all(
     ["mcp-server-ci.yml", "mcp-release.yml"].map((file) => readFile(join(workflowRoot, workflowDirectory, file), "utf8")),
   );
-  const [, serverJobs] = serverCi.split("\njobs:\n");
-  const [qualityJob, bundleJob] = serverJobs.split("\n  bundle:");
-  const [, publishJob, npmJob] = release.split(/\n  publish(?:-npm)?:/);
+  const workflowJob = (workflow, name) => {
+    const job = workflow.split("\njobs:\n")[1].split(/\n(?=  [^\s#])/).find((text) => text.startsWith(`  ${name}:\n`));
+    assert.ok(job, `workflow defines the ${name} job`);
+    return job;
+  };
+  const [qualityJob, bundleJob] = ["quality", "bundle"].map((name) => workflowJob(serverCi, name));
+  const [publishJob, npmJob] = ["publish", "publish-npm"].map((name) => workflowJob(release, name));
 
   assert.match(serverCi, /^  pull_request:$/m);
   assert.match(serverCi, /^  workflow_call:\n    inputs:\n      revision:/m);
@@ -189,7 +193,7 @@ test("release workflow builds immutable revisions and only publishes pushed tags
   }
   for (const job of [qualityJob, bundleJob]) {
     assert.match(job, /ref: \$\{\{ inputs\.revision \|\| github\.sha \}\}/);
-    assert.match(job, /^    timeout-minutes: \d+$/m);
+    assert.match(job, /^    timeout-minutes: [1-9]\d*$/m);
   }
   const pushedReleaseTag = "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/mcp-v')";
   assert.ok(bundleJob.includes(`Verify release source lineage\n        if: ${pushedReleaseTag}\n`));
@@ -199,7 +203,7 @@ test("release workflow builds immutable revisions and only publishes pushed tags
   assert.match(publishJob, /if: github\.event_name == 'push' && startsWith\(github\.ref, 'refs\/tags\/mcp-v'\)/);
   assert.match(publishJob, /needs: verify-and-bundle/);
   assert.match(publishJob, /GitHub Release \$RELEASE_TAG already exists/);
-  assert.doesNotMatch(publishJob, /gh release upload|--clobber/);
+  assert.doesNotMatch(release, /gh release upload|--clobber/);
   assert.match(publishJob, /name: Note skipped npm publish\n\s+if: vars\.MCP_NPM_PUBLISH_ENABLED != 'true'\n\s+run: echo "::notice::/);
   assert.match(npmJob, /if: github\.event_name == 'push' && startsWith\(github\.ref, 'refs\/tags\/mcp-v'\) && vars\.MCP_NPM_PUBLISH_ENABLED == 'true'/);
   assert.match(npmJob, /needs: \[verify-and-bundle, publish\]/);

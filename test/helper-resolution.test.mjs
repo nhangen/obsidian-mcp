@@ -122,20 +122,20 @@ function initializeMessage(id = 1) {
   };
 }
 
-function bearerToken() {
+function bearerToken(scope = "vault:read repo:read") {
   const header = Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url");
   const payload = Buffer.from(JSON.stringify({
     aud: audience,
     exp: Math.floor(Date.now() / 1000) + 300,
     iss: issuer,
-    scope: "vault:read repo:read",
+    scope,
     sub: "helper-resolution-test",
   })).toString("base64url");
   const signature = createHmac("sha256", secret).update(`${header}.${payload}`).digest("base64url");
   return `${header}.${payload}.${signature}`;
 }
 
-function startHttp(entrypoint, startupTimeout = 5000) {
+function startHttp(entrypoint, startupTimeout = 5000, envOverrides = {}) {
   const env = {
     ...process.env,
     MCP_HTTP_BIND: "127.0.0.1",
@@ -147,6 +147,7 @@ function startHttp(entrypoint, startupTimeout = 5000) {
     MCP_HTTP_ALLOWED_ORIGINS: "https://allowed.example",
   };
   delete env.OBSIDIAN_LOCAL_MD;
+  Object.assign(env, envOverrides);
   const child = spawn(process.execPath, [entrypoint], {
     cwd: tmpdir(),
     env,
@@ -175,6 +176,52 @@ function startHttp(entrypoint, startupTimeout = 5000) {
     };
   }).finally(() => cleanup());
   return { child, ready, stderr: () => stderr };
+}
+
+async function startHttpSession(t, layout, scope) {
+  const config = join(layout.root, "obsidian.local.md");
+  await writeFile(config, `---\nvault_path: ${layout.vaultDir}\ndaily_path: Daily/\n---\n`);
+  const server = startHttp(join(layout.serverDir, "http.mjs"), 5000, {
+    OBSIDIAN_LOCAL_MD: config,
+    MCP_REPOSITORY_ROOTS: layout.repoDir,
+  });
+  t.after(() => stopChild(server.child, { graceful: (c) => c.kill("SIGTERM") }));
+  const url = await server.ready;
+  const token = bearerToken(scope);
+  let sessionId;
+  const post = async (message) => {
+    const response = await fetch(`${url}/mcp`, {
+      method: "POST",
+      headers: {
+        Accept: "application/json, text/event-stream",
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+        Origin: "https://allowed.example",
+        ...(sessionId ? { "Mcp-Session-Id": sessionId, "MCP-Protocol-Version": "2025-11-25" } : {}),
+      },
+      body: JSON.stringify(message),
+    });
+    sessionId ??= response.headers.get("mcp-session-id");
+    return { status: response.status, body: await response.text() };
+  };
+  const initialized = await post(initializeMessage(1));
+  assert.equal(initialized.status, 200, initialized.body);
+  await post({ jsonrpc: "2.0", method: "notifications/initialized" });
+  return {
+    async callTool(id, name, args) {
+      const { status, body } = await post({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } });
+      assert.equal(status, 200, body);
+      const data = body.split(/\r?\n/).filter((line) => line.startsWith("data: {")).map((line) => JSON.parse(line.slice("data: ".length)));
+      const message = data.find((candidate) => candidate.id === id) ?? JSON.parse(body);
+      return { body, result: message.result };
+    },
+    async helperDiagnostics() {
+      await stopChild(server.child, { graceful: (c) => c.kill("SIGTERM") });
+      return server.stderr().split("\n")
+        .filter((line) => line.startsWith("mcp-http-error "))
+        .map((line) => JSON.parse(line.slice("mcp-http-error ".length)));
+    },
+  };
 }
 
 for (const [name, source, error] of [
@@ -343,6 +390,23 @@ for (const missing of ["commit-meta.sh", "lib/commit-capture-parse.sh"]) {
   });
 }
 
+for (const missing of ["commit-meta.sh", "lib/commit-capture-parse.sh"]) {
+  test(`HTTP obsidian_commit_meta hides the path of missing ${missing}`, async (t) => {
+    const layout = await createIsolatedLayout();
+    t.after(() => rm(layout.root, { recursive: true, force: true }));
+    if (missing !== "commit-meta.sh") await installHelpers(layout, ["commit-meta.sh"]);
+    const session = await startHttpSession(t, layout, "repo:read");
+
+    const { body, result } = await session.callTool(2, "obsidian_commit_meta", { repository: layout.repoDir });
+    assert.equal(result.isError, true);
+    assert.deepEqual(JSON.parse(result.content[0].text), { code: "CONFIG_INVALID", detail: "HELPER_UNAVAILABLE" });
+    assert.ok(!body.includes(layout.root), body);
+    assert.deepEqual(await session.helperDiagnostics(), [
+      { code: "CONFIG_INVALID", detail: `Required helper script is missing: ${layout.expectedHelper(missing)}` },
+    ]);
+  });
+}
+
 const keeperFiles = ["keeper", "lib/note-hash.sh", "lib/vault-index.sh", "lib/resolve-config.sh"];
 for (const missing of keeperFiles) {
   test(`write tools name missing ${missing}`, async (t) => {
@@ -385,6 +449,7 @@ for (const missing of keeperFiles) {
     assert.equal(savePayload.error_code, "CONFIG_INVALID");
     assert.equal(saveResponse.result?.structuredContent?.error_code, "CONFIG_INVALID");
     assert.ok(savePayload.detail?.includes(expectedPath), `expected ${expectedPath} in ${savePayload.detail}`);
+    assert.deepEqual(saveResponse.result.structuredContent.warnings, [`Required helper script is missing: ${expectedPath}`]);
 
     const appendResponse = await server.request({
       jsonrpc: "2.0",
@@ -401,7 +466,34 @@ for (const missing of keeperFiles) {
     assert.equal(appendPayload.error_code, "CONFIG_INVALID");
     assert.equal(appendResponse.result?.structuredContent?.error_code, "CONFIG_INVALID");
     assert.ok(appendPayload.detail?.includes(expectedPath), `expected ${expectedPath} in ${appendPayload.detail}`);
+    assert.deepEqual(appendResponse.result.structuredContent.warnings, [`Required helper script is missing: ${expectedPath}`]);
     assert.deepEqual(await readdir(layout.vaultDir), ["Daily"]);
     assert.deepEqual(await readdir(join(layout.vaultDir, "Daily")), []);
+  });
+}
+
+for (const missing of keeperFiles) {
+  test(`HTTP write tools hide the path of missing ${missing}`, async (t) => {
+    const layout = await createIsolatedLayout();
+    t.after(() => rm(layout.root, { recursive: true, force: true }));
+    if (missing !== "keeper") await installHelpers(layout, keeperFiles.filter((file) => file !== missing));
+    const session = await startHttpSession(t, layout, "vault:write");
+
+    for (const [id, name, args] of [
+      [2, "obsidian_keeper_save", { title: "Missing Keeper Test", body: "Body text", folder_hint: "Inbox", resolved: true, idempotency_key: "save-key" }],
+      [3, "obsidian_daily_append", { content: "Daily note entry", idempotency_key: "append-key" }],
+    ]) {
+      const { body, result } = await session.callTool(id, name, args);
+      assert.equal(result.isError, true);
+      const payload = JSON.parse(result.content[0].text);
+      assert.equal(payload.code, "CONFIG_INVALID");
+      assert.equal(payload.detail, "HELPER_UNAVAILABLE");
+      assert.deepEqual(payload.warnings, ["HELPER_UNAVAILABLE"]);
+      assert.equal(result.structuredContent.error_code, "CONFIG_INVALID");
+      assert.deepEqual(result.structuredContent.warnings, ["HELPER_UNAVAILABLE"]);
+      assert.ok(!body.includes(layout.root), body);
+    }
+    const diagnostic = { code: "CONFIG_INVALID", detail: `Required helper script is missing: ${layout.expectedHelper(missing)}` };
+    assert.deepEqual(await session.helperDiagnostics(), [diagnostic, diagnostic]);
   });
 }
