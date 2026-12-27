@@ -101,7 +101,9 @@ async function run(command, args, { limitMs = 120_000, ...options } = {}) {
     error.message += `\nstdout: ${stdout.slice(-4000)}\nstderr: ${stderr.slice(-4000)}`;
     throw error;
   }
-  if (code !== 0) throw new Error(`${label} exited with ${code ?? signal}: ${stderr || stdout}`);
+  if (code !== 0) {
+    throw new Error(`${label} exited with ${code ?? signal}\nstdout: ${stdout.slice(-4000)}\nstderr: ${stderr.slice(-4000)}`);
+  }
   return { stdout, stderr };
 }
 
@@ -188,6 +190,11 @@ function assertMcpOutput(output) {
   }
   assert.equal(output.stderr, "");
 }
+
+test("run reports both output tails when a command exits nonzero", async () => {
+  const script = 'process.stdout.write("x".repeat(4001) + "not ok"); process.stderr.write("y".repeat(4001) + "notice"); process.exitCode = 7';
+  await assert.rejects(run(process.execPath, ["-e", script]), /exited with 7\nstdout: x{3994}not ok\nstderr: y{3994}notice$/);
+});
 
 test("run kills the whole process group when its limit expires (#171)", { timeout: 30_000 }, async (t) => {
   const fixture = await mkdtemp(join(tmpdir(), "mcp-run-limit-"));
