@@ -860,6 +860,36 @@ runpy.run_path(script, run_name='__main__')
                 self.save(path, turn_id="native-turn-uuid")
                 self.assertTrue(self.drain()["quiescent"])
 
+    def test_enrollment_recovery_refuses_malformed_unjournaled_watch_miss(self):
+        self.configure()
+        event = self.event("UserPromptSubmit", prompt="Recover original")
+        self.crash_publication("enrolled", event)
+        (path,) = self.state_paths()
+        binding = self.home / "bindings" / path.name
+        unpublished = binding.read_bytes()
+        self.assertFalse(json.loads(unpublished)["enrolled"])
+        (candidate,) = binding.parent.glob(".capture-*")
+        self.assertTrue(json.loads(candidate.read_bytes())["enrolled"])
+
+        state = json.loads(path.read_bytes())
+        state["watch_misses"] = [
+            dict(
+                snapshot="b" * 64,
+                before={},
+                observed_head="invalid",
+                source="watcher",
+                status="not_captured",
+                journaled=False,
+            )
+        ]
+        path.write_text(json.dumps(state))
+
+        output = self.hook("SessionStart", turn_id=None)
+
+        self.assertIn("ENROLLMENT_PUBLICATION_INVALID", json.dumps(output))
+        self.assertEqual(binding.read_bytes(), unpublished)
+        self.assertTrue(candidate.exists())
+
     def continuation_fixture(self):
         path = self.start()
         stopped = self.hook("Stop", stop_hook_active=False)
