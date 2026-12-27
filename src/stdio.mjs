@@ -1782,8 +1782,8 @@ export function startStdio(argv = process.argv.slice(2)) {
   async function shutdown(exit = false) {
     if (shuttingDown) return;
     shuttingDown = true;
-    await closeActiveChildren();
     await handle.close();
+    await closeActiveChildren();
     cleanupSyntheticConfig();
     if (exit) process.exit(0);
   }

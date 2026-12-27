@@ -722,11 +722,19 @@ test("shutdown waits for cancellation through repeated SIGTERM", {
   skip: process.platform === "win32",
 }, (t) => checkShutdownDuringCancellation(t, { repeat: true }));
 
+test("shutdown stops accepting keeper requests before waiting for cancellation", {
+  skip: process.platform === "win32",
+}, (t) => checkShutdownDuringCancellation(t, { redirect: true, keeper: true, lateRequest: true }));
+
+test("shutdown stops accepting helper requests before waiting for cancellation", {
+  skip: process.platform === "win32",
+}, (t) => checkShutdownDuringCancellation(t, { redirect: true, lateRequest: true }));
+
 test("shutdown skips escalation after the helper group exits", {
   skip: process.platform === "win32",
 }, (t) => checkShutdownDuringCancellation(t, { ordinary: true }));
 
-async function checkShutdownDuringCancellation(t, { redirect = false, keeper = false, ordinary = false, repeat = false }) {
+async function checkShutdownDuringCancellation(t, { redirect = false, keeper = false, ordinary = false, repeat = false, lateRequest = false }) {
   const fixture = await mkdtemp(join(tmpdir(), "mcp-shutdown-cancel-"));
   const vault = join(fixture, "vault");
   const config = join(fixture, "obsidian.local.md");
@@ -741,6 +749,10 @@ case "$1" in
   */${keeper ? "keeper" : "commit-meta.sh"}) ;;
   *) exit 2 ;;
 esac
+if [ -e "$0.ready" ]; then
+  printf 'late\\n' > "$0.ready"
+  exit 2
+fi
 if [ "${ordinary}" = true ]; then
   printf 'ready\\n' > "$0.ready"
   exec sleep 15
@@ -752,6 +764,12 @@ fi
 ) &
 wait
 `, { mode: 0o755 });
+  const lateCall = JSON.stringify({
+    jsonrpc: "2.0", id: 3, method: "tools/call",
+    params: keeper
+      ? { name: "obsidian_keeper_save", arguments: { title: "Late", body: "test", resolved: true, folder_hint: "Inbox", idempotency_key: "late" } }
+      : { name: "obsidian_commit_meta", arguments: { repository: repositoryRoot } },
+  });
   // Keeper removes the child from activeChildren on close, before shutdown can see it.
   await writeFile(preload, `
 import { ChildProcess } from "node:child_process";
@@ -774,6 +792,7 @@ ChildProcess.prototype.emit = function (event, ...args) {
       setTimeout(() => process.kill(process.pid, "SIGTERM"), 50);
     } else {
       process.emit("SIGTERM");
+      if (${lateRequest}) setImmediate(() => process.stdin.push(${JSON.stringify(lateCall + "\n")}));
     }
   }
   return result;
@@ -817,6 +836,7 @@ ChildProcess.prototype.emit = function (event, ...args) {
   server.notification({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 2 } });
 
   assert.deepEqual(await closeWithin(server.child, 5_000, "stdio server after helper exit"), [0, null]);
+  if (lateRequest) assert.equal(await readFile(marker, "utf8"), "ready\n");
   if (ordinary) {
     assert.match(server.stderr(), /group \d+ SIGTERM/);
     assert.doesNotMatch(server.stderr(), /SIGKILL/);
