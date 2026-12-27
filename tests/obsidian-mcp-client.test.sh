@@ -366,8 +366,27 @@ fake_bin="$tmp/bin"
 fake_home="$tmp/home"
 mkdir -p "$fake_bin" "$fake_home"
 
+# Launches use a restricted PATH, so hand them the suite's interpreter. A wrapper, unlike
+# a symlink, lets a virtualenv or relocated Python still find its own prefix.
+selected_python="$(python3 -c 'import sys; print(sys.executable)')"
+python3 -c 'import sys; print(sys.version)' >"$tmp/python-version"
+{
+  printf '#!/bin/sh\npython=%q\n' "$selected_python"
+  cat <<'SH'
+if [ -n "${OBSIDIAN_MCP_TEST_DIR-}" ]; then
+  "$python" -c 'import sys; print(sys.version)' >"$OBSIDIAN_MCP_TEST_DIR/python-version"
+fi
+exec "$python" "$@"
+SH
+} >"$fake_bin/python3"
+chmod +x "$fake_bin/python3"
+
 cat >"$fake_bin/npx" <<'SH'
 #!/bin/sh
+if ! cmp -s "$OBSIDIAN_MCP_TEST_DIR/python-version" "${0%/*}/../python-version"; then
+  echo 'launcher did not verify the bridge with the selected Python' >&2
+  exit 1
+fi
 printf '%s\n' "$@" >"$OBSIDIAN_MCP_TEST_DIR/argv"
 env | LC_ALL=C sort >"$OBSIDIAN_MCP_TEST_DIR/env"
 SH
@@ -416,6 +435,7 @@ run_profile() {
   TEST_READ_TOKEN='read-secret' \
   TEST_WRITE_TOKEN='write-secret' \
   "$bundle/bin/obsidian-mcp-$profile" >"$output/stdout" 2>"$output/stderr"; then
+    cat "$output/stderr" >&2
     fail "$profile launcher rejected valid isolated configuration"
   fi
   return 0
@@ -559,6 +579,7 @@ for scenario in missing_bridge changed_bridge changed_provenance nonexecutable_h
   if HOME="$fake_home" PATH="$fake_bin:/usr/bin:/bin" OBSIDIAN_MCP_TEST_DIR="$output" OBSIDIAN_MCP_NPX="$fake_bin/npx" OBSIDIAN_MCP_READ_ENDPOINT='https://mcp.example.invalid/mcp' OBSIDIAN_MCP_READ_CREDENTIAL_PROVIDER=env OBSIDIAN_MCP_READ_TOKEN_ENV=TEST_READ_TOKEN TEST_READ_TOKEN=read-secret "$broken/bin/obsidian-mcp-read" >"$output/stdout" 2>"$output/stderr"; then
     fail "$scenario executed an unverified bridge"
   fi
+  cmp -s "$output/python-version" "$tmp/python-version" || fail "$scenario was not checked with the selected Python"
   test ! -e "$output/argv" || fail "$scenario reached a bridge process"
   ! grep -Fq 'read-secret' "$output/stdout" "$output/stderr" || fail "$scenario printed a credential"
 
@@ -567,6 +588,7 @@ for scenario in missing_bridge changed_bridge changed_provenance nonexecutable_h
   if HOME="$fake_home" PATH="$fake_bin:/usr/bin:/bin" OBSIDIAN_MCP_TEST_DIR="$write_fail_output" OBSIDIAN_MCP_NPX="$fake_bin/npx" OBSIDIAN_MCP_WRITE_ENDPOINT='https://mcp.example.invalid/mcp' OBSIDIAN_MCP_WRITE_CREDENTIAL_PROVIDER=env OBSIDIAN_MCP_WRITE_TOKEN_ENV=TEST_WRITE_TOKEN TEST_WRITE_TOKEN=write-secret "$broken/bin/obsidian-mcp-write" >"$write_fail_output/stdout" 2>"$write_fail_output/stderr"; then
     fail "$scenario executed an unverified bridge on write"
   fi
+  cmp -s "$write_fail_output/python-version" "$tmp/python-version" || fail "$scenario was not checked with the selected Python on write"
   test ! -e "$write_fail_output/argv" || fail "$scenario reached a bridge process on write"
   ! grep -Fq 'write-secret' "$write_fail_output/stdout" "$write_fail_output/stderr" || fail "$scenario printed a write credential"
 done
