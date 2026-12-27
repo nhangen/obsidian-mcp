@@ -413,7 +413,7 @@ function createSession(configuration, auth) {
     closed: false,
     closeReason: undefined,
     closeLogged: false,
-    server: createServer({ supportedProtocolVersions: protocolVersions, scopes: auth.scopes, requireWriteIdempotency: true }),
+    server: createServer({ supportedProtocolVersions: protocolVersions, scopes: auth.scopes, requireWriteIdempotency: true, publicHelperDetail }),
     transport,
   };
   return session;
@@ -585,11 +585,15 @@ async function sendWebResponse(response, res, maximumBytes, signal) {
   }
 }
 
+function publicHelperDetail(diagnostic) {
+  process.stderr.write(`mcp-http-error ${JSON.stringify({ code: "CONFIG_INVALID", detail: diagnostic })}\n`);
+  return "HELPER_UNAVAILABLE";
+}
+
 function sendBoundaryError(error, res) {
   const diagnostic = error?.[helperDiagnostic];
   if (diagnostic) {
-    process.stderr.write(`mcp-http-error ${JSON.stringify({ code: "CONFIG_INVALID", detail: diagnostic })}\n`);
-    const detail = "HELPER_UNAVAILABLE";
+    const detail = publicHelperDetail(diagnostic);
     return sendWebResponse(jsonResponse(500, -32603, detail, {}, { code: "CONFIG_INVALID", detail }), res, 64 * 1024);
   }
   const response = error instanceof HttpBoundaryError
