@@ -308,6 +308,30 @@ async function findNotes({ query }, vaultPath, signal) {
   return { matches: matches.slice(0, maxResults).map(({ path, preview: text }) => ({ path, preview: text })) };
 }
 
+function signalHelper(child, signal) {
+  let groupFailure;
+  if (process.platform !== "win32" && child.pid) {
+    try {
+      process.kill(-child.pid, signal);
+      return;
+    } catch (error) {
+      if (error.code === "ESRCH") return;
+      groupFailure = ["EPERM", "EACCES", "EINVAL"].includes(error.code) ? error.code : "unknown";
+    }
+  }
+  let sent = false;
+  try {
+    sent = child.kill(signal);
+  } catch (error) {
+    if (error.code === "ESRCH" && !groupFailure) return;
+  }
+  if (groupFailure) {
+    stderr(`helper group ${signal} failed (${groupFailure}), direct child ${sent ? "signaled" : "not signaled"}`);
+  } else if (!sent && child.exitCode === null && !child.signalCode) {
+    stderr(`helper child ${signal} failed`);
+  }
+}
+
 async function terminateChild(child) {
   if (!child) return;
   const pending = pendingTerminations.get(child);
@@ -335,19 +359,9 @@ async function terminateChild(child) {
       }
       finish();
     });
-    try {
-      if (process.platform === "win32") child.kill("SIGTERM");
-      else process.kill(-child.pid, "SIGTERM");
-    } catch {
-      child.kill("SIGTERM");
-    }
+    signalHelper(child, "SIGTERM");
     hardTimer = setTimeout(() => {
-      try {
-        if (process.platform === "win32") child.kill("SIGKILL");
-        else process.kill(-child.pid, "SIGKILL");
-      } catch {
-        child.kill("SIGKILL");
-      }
+      signalHelper(child, "SIGKILL");
       setTimeout(finish, childTerminationGraceMs / 2);
     }, childTerminationGraceMs / 2);
   });

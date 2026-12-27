@@ -730,11 +730,17 @@ test("shutdown stops accepting helper requests before waiting for cancellation",
   skip: process.platform === "win32",
 }, (t) => checkShutdownDuringCancellation(t, { redirect: true, lateRequest: true }));
 
+test("shutdown reports a denied group kill after the leader exits", {
+  skip: process.platform === "win32",
+}, (t) => checkShutdownDuringCancellation(t, { denyKill: true }));
+
 test("shutdown skips escalation after the helper group exits", {
   skip: process.platform === "win32",
 }, (t) => checkShutdownDuringCancellation(t, { ordinary: true }));
 
-async function checkShutdownDuringCancellation(t, { redirect = false, keeper = false, ordinary = false, repeat = false, lateRequest = false }) {
+async function checkShutdownDuringCancellation(t, {
+  redirect = false, keeper = false, ordinary = false, repeat = false, lateRequest = false, denyKill = false,
+}) {
   const fixture = await mkdtemp(join(tmpdir(), "mcp-shutdown-cancel-"));
   const vault = join(fixture, "vault");
   const config = join(fixture, "obsidian.local.md");
@@ -778,6 +784,9 @@ import { writeSync } from "node:fs";
 const kill = process.kill;
 process.kill = function (pid, signal) {
   if (${ordinary} && signal === "SIGKILL") writeSync(2, "attempted SIGKILL\\n");
+  if (${denyKill} && pid < 0 && signal === "SIGKILL") {
+    throw Object.assign(new Error("private fixture detail"), { code: "EPERM" });
+  }
   const result = kill.call(this, pid, signal);
   if (pid < 0 && signal !== 0) writeSync(2, \`group \${-pid} \${signal}\\n\`);
   return result;
@@ -837,6 +846,12 @@ ChildProcess.prototype.emit = function (event, ...args) {
 
   assert.deepEqual(await closeWithin(server.child, 5_000, "stdio server after helper exit"), [0, null]);
   if (lateRequest) assert.equal(await readFile(marker, "utf8"), "ready\n");
+  if (denyKill) {
+    assert.match(server.stderr(), /group \d+ SIGTERM/);
+    assert.match(server.stderr(), /helper group SIGKILL failed \(EPERM\).*direct child not signaled/);
+    assert.doesNotMatch(server.stderr(), /private fixture detail/);
+    return;
+  }
   if (ordinary) {
     assert.match(server.stderr(), /group \d+ SIGTERM/);
     assert.doesNotMatch(server.stderr(), /SIGKILL/);
