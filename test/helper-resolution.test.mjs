@@ -22,7 +22,7 @@ async function createIsolatedLayout() {
   await mkdir(vaultDir, { recursive: true });
   await mkdir(join(vaultDir, "Daily"), { recursive: true });
   await mkdir(repoDir, { recursive: true });
-  for (const file of ["stdio.mjs", "http.mjs", "settings.mjs", "tour.mjs", "version.mjs"]) {
+  for (const file of ["stdio.mjs", "http.mjs", "settings.mjs", "token.mjs", "tour.mjs", "version.mjs"]) {
     await copyFile(join(distRoot, file), join(serverDir, file));
   }
   await symlink(join(packageRoot, "node_modules"), join(root, "node_modules"));
