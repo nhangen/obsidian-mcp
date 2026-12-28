@@ -109,6 +109,10 @@ for line in sys.stdin:
         if scenario == "stdin-closed-after-tools-list":
             os._exit(64)
     elif request.get("method") == "tools/call":
+        if scenario == "expired-at-append":
+            message = "Access token expired at 2026-12-28T19:20:20Z. " + os.environ["FAKE_SECRET"]
+            send({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32001,"message":message}})
+            continue
         arguments = request["params"]["arguments"]
         with Path(os.environ["FAKE_CALLS"]).open("a") as handle:
             handle.write(json.dumps(arguments, separators=(",", ":")) + "\n")
@@ -917,6 +921,11 @@ class CaptureCommitTest(unittest.TestCase):
         for scenario, code, detail in (
             (
                 "rejected-expired",
+                "TOKEN_EXPIRED",
+                "The access token expired at 2026-12-28T19:20:20Z. Renew it before retrying.",
+            ),
+            (
+                "expired-at-append",
                 "TOKEN_EXPIRED",
                 "The access token expired at 2026-12-28T19:20:20Z. Renew it before retrying.",
             ),

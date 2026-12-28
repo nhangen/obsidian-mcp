@@ -978,6 +978,9 @@ def invoke(bundle, protocol, allowed_errors, arguments, target):
         return status
     except CaptureError as error:
         bridge.abort()
+        # The server rejects an expired token before it reads the request.
+        if error.code == "TOKEN_EXPIRED":
+            raise
         if dispatched and error.envelope is None:
             raise CaptureError(
                 error.code, unknown_outcome(error.code, target, arguments)
