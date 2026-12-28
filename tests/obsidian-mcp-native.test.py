@@ -12271,6 +12271,55 @@ class OutsideCommitTest(NativeCaptureFixture):
         stopped = self.hook("Stop", stop_hook_active=False)
         self.assertIn("expired at 2026-12-28T19:20:20Z", stopped["reason"])
 
+    def test_expired_token_is_named_when_a_paused_session_resumes(self):
+        path = self.start()
+        _, _, arguments = self.add_other(path)
+        self.next_prompt()
+        binding = self.home / "bindings" / (path.stem + ".json")
+        self.assertTrue(json.loads(binding.read_bytes())["paused"])
+        self.save(path)
+        call = self.append_call(arguments)
+        self.assertEqual(self.hook("PreToolUse", **call), {})
+        self.hook(
+            "PostToolUseFailure",
+            **call,
+            error="Access token expired at 2026-12-28T19:20:20Z.",
+        )
+        prompted = self.next_prompt()
+        self.assertIn("expired at 2026-12-28T19:20:20Z", json.dumps(prompted))
+        self.assertFalse(json.loads(binding.read_bytes())["paused"])
+        stopped = self.hook("Stop", stop_hook_active=False)
+        self.assertEqual(stopped["decision"], "block")
+        self.assertIn("expired at 2026-12-28T19:20:20Z", stopped["reason"])
+
+    def test_enrollment_check_accepts_only_a_carried_expiry_time(self):
+        self.configure()
+        native = self.load_native()
+        _, profile = native.load_profile(str(self.home))
+        session = self.session_key("session-1")
+
+        def validate(expired, **carried):
+            state = native.initial_session_state(
+                profile, session, "c" * 64, "d" * 64, date="2026-11-01"
+            )
+            native.validate_initial_state(
+                profile, session, dict(state, expired_token=expired, **carried)
+            )
+
+        outside = {"1" * 64: self.outside_entry()}
+        validate("2026-12-28T19:20:20Z", outside_commits=outside)
+        for expired, carried in (
+            ("2026-12-28T19:20:20Z", {}),
+            ("soon", dict(outside_commits=outside)),
+            ("2026-12-28T19:20:20Z\n", dict(outside_commits=outside)),
+            (True, dict(outside_commits=outside)),
+        ):
+            with self.subTest(expired=expired, carried=bool(carried)):
+                with self.assertRaisesRegex(
+                    native.NativeError, "ENROLLMENT_PUBLICATION_INVALID"
+                ):
+                    validate(expired, **carried)
+
     def test_open_outside_entry_blocks_drain(self):
         path = self.saved_with_outside()
         result = self.drain()

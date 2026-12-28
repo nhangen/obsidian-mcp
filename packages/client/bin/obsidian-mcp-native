@@ -2416,6 +2416,13 @@ def validate_initial_state(profile, session, state):
             )
         ):
             raise NativeError("ENROLLMENT_PUBLICATION_INVALID")
+    if "expired_token" in state and (
+        "outside_commits" not in state
+        or not isinstance(state["expired_token"], str)
+        or expired_token_time(f"Access token expired at {state['expired_token']}")
+        != state["expired_token"]
+    ):
+        raise NativeError("ENROLLMENT_PUBLICATION_INVALID")
     if "transcript_rebinds" in state and (
         profile["host"] != "claude-plugin"
         or not valid_transcript_rebind_history(state["transcript_rebinds"])
@@ -2438,6 +2445,7 @@ def validate_initial_state(profile, session, state):
             for key, value in state.items()
             if key
             not in (
+                "expired_token",
                 "git_watch",
                 "git_watch_unavailable",
                 "outside_commits",
