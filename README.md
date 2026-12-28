@@ -645,10 +645,12 @@ retryable. Their recovery action requires manual verification of
 If `recovery.required` remains true, follow its action before changing the key
 or editing affected files manually.
 
-`obsidian_find_notes` reads every note it covers on each call. Pass the optional
-`folder` (a vault-relative path such as `Projects/Example`) to search one folder
-and its subfolders; hidden folders, build folders such as `node_modules`, and
-symlinks are never searched. A search that covers more than
+`obsidian_find_notes` reads the notes it covers again on each call. Notes over
+4 MiB are skipped without a warning, even when the file name matches, but still
+count toward the byte limit below. Pass the optional `folder` (a vault-relative
+path such as `Projects/Example`; requires a server newer than 0.2.7) to search
+one folder and its subfolders. Hidden folders, build folders such as
+`node_modules`, and symlinks are never searched. A search that covers more than
 `MCP_MAX_SCAN_ENTRIES` folders and notes (default 50000, maximum 1000000) or
 `MCP_MAX_SCAN_BYTES` bytes of notes (default 268435456, maximum 4294967296)
 fails with `SCAN_LIMIT`, and the message names the setting to raise. An invalid

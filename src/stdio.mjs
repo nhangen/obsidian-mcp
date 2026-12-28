@@ -241,9 +241,15 @@ function isSkippedDirectory(name) {
 }
 
 function scanLimitError(problem, setting) {
-  const detail = `search ${problem}; pass folder to search one folder, or raise ${setting} on the server`;
+  const detail = `search ${problem}; pass a smaller folder, or raise ${setting} on the server`;
   return codedError("SCAN_LIMIT", detail, null, detail);
 }
+
+function scanReadError(detail) {
+  return codedError("READ_FAILED", detail, null, detail);
+}
+
+const unreadableFolder = "a vault folder in this search could not be read";
 
 async function forEachConcurrently(items, task) {
   let nextIndex = 0;
@@ -275,7 +281,7 @@ async function searchRoot(vaultPath, folder) {
       details = await lstat(current);
     } catch (error) {
       if (["ENOENT", "ENOTDIR"].includes(error.code)) throw rejected("does not exist in the vault");
-      throw codedError("READ_FAILED", "folder could not be inspected");
+      throw scanReadError(unreadableFolder);
     }
     // The scan never follows symlinks, so a requested folder cannot either.
     if (details.isSymbolicLink() || !details.isDirectory()) throw rejected("is not a regular vault folder");
@@ -285,7 +291,12 @@ async function searchRoot(vaultPath, folder) {
 
 async function listMarkdownFiles(current, signal, state = { entries: 0, files: [] }) {
   throwIfAborted(signal);
-  const entries = await readdir(current, { withFileTypes: true });
+  let entries;
+  try {
+    entries = await readdir(current, { withFileTypes: true });
+  } catch {
+    throw scanReadError(unreadableFolder);
+  }
   const directories = [];
   for (const entry of entries) {
     throwIfAborted(signal);
@@ -310,7 +321,7 @@ async function enforceScanBytes(files, signal) {
       details = await lstat(path);
     } catch (error) {
       if (error.code === "ENOENT") return;
-      throw codedError("READ_FAILED", "vault entry could not be inspected");
+      throw scanReadError("a note in this search could not be inspected");
     }
     bytes += details.size;
     if (bytes > maxScanBytes) throw scanLimitError(`exceeds ${maxScanBytes} bytes of notes`, scanLimitSettings.bytes);

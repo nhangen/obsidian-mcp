@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { access, mkdtemp, readdir, readFile, rm, symlink, writeFile, mkdir, open } from "node:fs/promises";
+import { access, chmod, mkdtemp, readdir, readFile, rm, symlink, writeFile, mkdir, open } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -1379,8 +1379,34 @@ test("find_notes names the entry limit and searches a folder that fits inside it
 
   const { error } = await find({ query: "limit_token" });
   assert.equal(error.code, "SCAN_LIMIT");
-  assert.match(error.detail, /more than 40 folders and notes; .*folder.*MCP_MAX_SCAN_ENTRIES/);
+  assert.match(error.detail, /more than 40 folders and notes; pass a smaller folder, or raise MCP_MAX_SCAN_ENTRIES/);
   assert.deepEqual(await find({ query: "limit_token", folder: "Small" }), { paths: ["Small/Nested/note_0.md"] });
+});
+
+test("find_notes default entry limit covers a vault above the old 10,000 limit", { timeout: 60_000 }, async (t) => {
+  const { vaultPath, find } = await findNotesIn(t);
+  for (let i = 0; i < 11; i += 1) await writeNotes(vaultPath, `Bulk${i}`, 1000, "bulk\n");
+  await writeNotes(vaultPath, "Small", 1, "limit_token\n");
+
+  assert.deepEqual(await find({ query: "limit_token" }), { paths: ["Small/note_0.md"] });
+});
+
+test("find_notes counts folders and notes, and allows exactly the entry limit", async (t) => {
+  const { vaultPath, find } = await findNotesIn(t, { MCP_MAX_SCAN_ENTRIES: "3" });
+  await writeNotes(vaultPath, "Edge/One", 2, "limit_token\n");
+  assert.equal((await find({ query: "limit_token", folder: "Edge" })).paths?.length, 2);
+
+  await mkdir(join(vaultPath, "Edge", "Empty"));
+  assert.equal((await find({ query: "limit_token", folder: "Edge" })).error?.code, "SCAN_LIMIT");
+});
+
+test("find_notes allows exactly the byte limit", async (t) => {
+  const { vaultPath, find } = await findNotesIn(t, { MCP_MAX_SCAN_BYTES: "24" });
+  await writeNotes(vaultPath, "Edge", 2, "limit_token\n");
+  assert.equal((await find({ query: "limit_token", folder: "Edge" })).paths?.length, 2);
+
+  await writeFile(join(vaultPath, "Edge", "extra.md"), "x", "utf8");
+  assert.equal((await find({ query: "limit_token", folder: "Edge" })).error?.code, "SCAN_LIMIT");
 });
 
 test("find_notes does not hold every matching note in memory", { timeout: 60_000 }, async (t) => {
@@ -1388,6 +1414,23 @@ test("find_notes does not hold every matching note in memory", { timeout: 60_000
   await writeNotes(vaultPath, "Large", 200, `heap_token ${"x".repeat(1024 * 1024)}`);
 
   assert.equal((await find({ query: "heap_token" })).paths?.length, 5);
+});
+
+test("find_notes says a folder could not be read", { skip: process.getuid?.() === 0 && "root ignores folder permissions" }, async (t) => {
+  const { vaultPath, find } = await findNotesIn(t);
+  await writeNotes(vaultPath, "Locked/Sub", 1, "limit_token\n");
+  const locked = join(vaultPath, "Locked");
+  await chmod(locked, 0o000);
+
+  try {
+    for (const args of [{}, { folder: "Locked" }, { folder: "Locked/Sub" }]) {
+      assert.deepEqual((await find({ query: "limit_token", ...args })).error, {
+        code: "READ_FAILED", detail: "a vault folder in this search could not be read",
+      }, JSON.stringify(args));
+    }
+  } finally {
+    await chmod(locked, 0o755);
+  }
 });
 
 test("find_notes applies MCP_MAX_SCAN_BYTES to the total size of many notes", async (t) => {
@@ -1423,10 +1466,15 @@ test("find_notes folder cannot leave the vault or reach folders the search skips
   for (const folder of ["..", "../outside", "Real/../../outside", join(root, "outside"), "Real\\Deep", " "]) {
     assert.equal((await find({ query: "secret_token", folder })).error?.code, "INVALID_INPUT", folder);
   }
-  for (const folder of ["Escape", "Alias", "Alias/Deep", ".trash", "Code/node_modules", "Code/node_modules/pkg", "Plain.md", "Missing"]) {
-    const { error } = await find({ query: "secret_token", folder });
-    assert.equal(error?.code, "PATH_INVALID", folder);
-    assert.match(error.detail, /^folder /, folder);
+  for (const [reason, folders] of [
+    ["folder is not a regular vault folder", ["Escape", "Alias", "Alias/Deep", "Plain.md"]],
+    ["folder is one that search always skips", [".trash", "Code/node_modules", "Code/node_modules/pkg"]],
+    ["folder does not exist in the vault", ["Missing", "Real/Missing"]],
+  ]) {
+    for (const folder of folders) {
+      const { error } = await find({ query: "secret_token", folder });
+      assert.deepEqual(error, { code: "PATH_INVALID", detail: reason }, folder);
+    }
   }
 });
 

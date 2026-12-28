@@ -76,7 +76,7 @@ This rule permits `obsidian_keeper_save` and `obsidian_daily_append` under the a
 
 | Workflow | Tool / Resource | Access | Description |
 | --- | --- | --- | --- |
-| Bounded read | `obsidian_find_notes` | Read | Scans vault notes for query; returns top 5 bounded snippets. |
+| Bounded read | `obsidian_find_notes` | Read | Scans vault notes for query, in one `folder` if given (requires a server newer than 0.2.7); returns top 5 bounded snippets. |
 | Resource read | `obsidian://*` | Read | Accesses published resources (`taxonomy`, `daily/{date}`, `librarian`, `pending`). |
 | Commit metadata | `obsidian_commit_meta` | Read | Emits sanitized commit info for an allowlisted repository. |
 | Guarded note save | `obsidian_keeper_save` | Write | Saves a structured note into an authorized taxonomy folder; requires `idempotency_key`. |
