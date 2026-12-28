@@ -292,18 +292,37 @@ both.
 `obsidian-mcp-renew-token` runs on the server machine with the server's
 `MCP_HTTP_JWT_*` settings. It reads the current token on standard input, checks
 that this server issued it, and writes a replacement with the same subject and
-scopes. It accepts an expired token and never displays a token on a terminal.
-Replacements last 30 days; pass `--days` with a value from 1 to 365 to change
+scopes. It accepts an expired token, refuses one that was never usable, and
+never displays a token on a terminal. Replacements last 30 days; pass `--days` with a value from 1 to 365 to change
 that. Server 0.2.9 or later includes the command.
 
-From the machine running your MCP app, with the token in a private file:
+Run these steps in Bash on the machine with your MCP app. They keep the current
+token unless the server accepts the new one. Connect with an SSH account that
+can read the server's environment file, and change the paths and endpoint to
+match yours:
 
 ```bash
-token=/absolute/private/path/read.jwt
-(umask 077
-ssh mcp-host 'set -a; . /etc/obsidian-mcp/server.env; set +a; obsidian-mcp-renew-token' \
-  < "$token" > "$token.new" && mv "$token.new" "$token" || rm -f "$token.new")
+(
+  set -eu
+  umask 077
+  token=/absolute/private/path/read.jwt
+  trap 'rm -f "$token.new"' EXIT
+  ssh mcp-host 'set -a; . /etc/obsidian-mcp/server.env; set +a
+    node /opt/obsidian-mcp/current/dist/renew-token.mjs' < "$token" > "$token.new"
+  new="$(cat "$token.new")"
+  [[ "$new" =~ ^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$ ]]
+  printf 'Authorization: Bearer %s\n' "$new" | curl -fsS -o /dev/null -H @- \
+    -H 'Origin: https://mcp.example.com' -H 'Content-Type: application/json' \
+    -H 'Accept: application/json, text/event-stream' \
+    -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"renewal-check","version":"1"}}}' \
+    https://mcp.example.com/mcp
+  mv "$token.new" "$token"
+  echo "Token renewed."
+)
 ```
+
+If you installed the package with npm so that its commands are on the server's
+`PATH`, run `obsidian-mcp-renew-token` instead of the `node` command.
 
 Then reconnect the MCP client or restart its app. A running client keeps the
 token it started with. Renewing does not revoke the previous token, which works
@@ -320,7 +339,8 @@ until its own expiration time. To revoke every token, change
 | Checksum, bundle, or installer fails | Re-download all four matching assets into a new directory. Verify before extracting. Do not reuse a partly extracted bundle or overwrite a tampered installed release. |
 | Client exits 64 or reports `invalid configuration` | Check the exact endpoint including `/mcp`, the matching `READ` or `WRITE` settings, a readable owner-only token file (`0400` or `0600`, no symlink), and the runtime paths. Plain HTTP requires an explicit opt-in and is not for public endpoints. |
 | Connection refused or `EADDRINUSE` | Read the HTTP server log. Confirm the server is listening, the app uses the correct URL and port, and the proxy can reach the loopback listener. |
-| `Access token expired at …`, `TOKEN_EXPIRED`, or `Dynamic Client Registration rejected (HTTP 404)` | The access token ran out, or for the registration error is missing or invalid. Retrying doesn't help. [Renew the token](#renew-an-access-token), then reconnect the MCP client. |
+| `Access token expired at …` or `TOKEN_EXPIRED` | The access token ran out. Retrying doesn't help. [Renew the token](#renew-an-access-token), then reconnect the MCP client. |
+| `Dynamic Client Registration rejected (HTTP 404)` without an expiration time | The client's access token is missing or invalid. If the message doesn't mention fixed access tokens, the server is older than 0.2.9 or the proxy doesn't forward `/register`, and the token may have expired. |
 | HTTP 401, 403, or 404 | For 401 check the token's expiration, signature, exact issuer, and audience. For 403 check the scope, forwarded Host, and exact Origin including scheme and any nondefault port. A 404 can mean a wrong path or expired session. Reconnect before retrying reads and verify the receipt before retrying a write. |
 | No write tools | The read profile is intentional. Enable `--write` locally or configure a separate write-scoped client remotely. Restart the host after editing its registration. |
 | Saving works but automatic capture doesn't | A tools connection does not install capture hooks. Follow the relevant host guide only if you want capture and keep the current writer until you verify the new route. |
@@ -458,7 +478,8 @@ is installed by these commands.
 The build emits the runnable package into `dist/` and copies the
 canonical deterministic config and commit-metadata helpers into that package
 output. The package exposes `claude-obsidian-mcp` for stdio and
-`claude-obsidian-mcp-http` for authenticated Streamable HTTP. Both commands
+`claude-obsidian-mcp-http` for authenticated Streamable HTTP, and
+`obsidian-mcp-renew-token` for [token renewal](#renew-an-access-token). All three
 resolve their implementation from the installed package, independent of the
 caller's working directory.
 
@@ -875,8 +896,8 @@ Use `sudo journalctl -u obsidian-mcp -n 50` to confirm startup or see failures.
 Expose the HTTP service exclusively through a reverse proxy terminating TLS. For example, using Nginx:
 
 ```nginx
-location /mcp {
-    proxy_pass http://127.0.0.1:3000/mcp;
+location ~ ^/(mcp|register)$ {
+    proxy_pass http://127.0.0.1:3000;
     proxy_http_version 1.1;
     proxy_set_header Connection "";
     proxy_set_header Host $host;
@@ -886,6 +907,9 @@ location /mcp {
     proxy_buffering off;
 }
 ```
+
+The server has no OAuth sign-in. Forward `/register` anyway: some MCP clients try
+it when a token stops working, and the server's reply there tells the user why.
 
 **Host header validation:** `MCP_HTTP_ALLOWED_HOSTS` validates the HTTP `Host` header received by the server. When Nginx forwards the incoming host via `proxy_set_header Host $host;`, ensure your public domain (e.g. `mcp.example.com`) is present in `MCP_HTTP_ALLOWED_HOSTS`. Alternatively, rewrite the upstream Host header to loopback (`proxy_set_header Host 127.0.0.1;`) if public hostname forwarding is not needed.
 

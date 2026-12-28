@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHmac } from "node:crypto";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { createInterface } from "node:readline";
 import { test } from "node:test";
 import { stopChild } from "./helpers/child.mjs";
 
@@ -69,7 +70,7 @@ async function startServer(t) {
       params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "expiry-test", version: "1" } },
     }),
   });
-  return { post, stderr: () => stderr };
+  return { url, post, stderr: () => stderr };
 }
 
 function renew(input, { args = [], env = environment } = {}) {
@@ -109,6 +110,7 @@ test("an expired token is reported as expired only when the server really issued
   }
   const huge = await server.post(token({ exp: -Number.MAX_SAFE_INTEGER }));
   assert.equal(huge.status, 401);
+  assert.equal((await huge.json()).error.message, "Unauthorized");
   assert.match(server.stderr(), /"status":401.*"rejection_reason":"token-expired"/);
 });
 
@@ -132,17 +134,28 @@ test("the server warns through its instructions in the last week of a token", as
   const soon = await (await server.post(token({ exp }))).json();
   assert.match(soon.result.instructions, new RegExp(`expires at ${isoSeconds(exp)}`));
   assert.match(soon.result.instructions, /[Tt]ell the user/);
-  const later = await (await server.post(token({ exp: now() + 8 * day }))).json();
+  const insideWeek = await (await server.post(token({ exp: now() + 7 * day - 60 }))).json();
+  assert.match(insideWeek.result.instructions, /expires at/);
+  const later = await (await server.post(token({ exp: now() + 7 * day + 60 }))).json();
   assert.equal(later.result.instructions, undefined);
   const farFuture = await server.post(token({ exp: Number.MAX_SAFE_INTEGER }));
   assert.equal(farFuture.status, 200);
 });
 
-test("an OAuth registration attempt says this server uses fixed tokens", async (t) => {
+test("an OAuth registration attempt names an expired token, or says this server uses fixed tokens", async (t) => {
   const server = await startServer(t);
-  const register = await server.post(token({ exp: now() - 60 }), { path: "/register", body: {} });
-  assert.equal(register.status, 404);
-  assert.match((await register.json()).error.message, /fixed access tokens.*missing, invalid, or expired/);
+  const exp = now() - 60;
+  const register = async (bearer) => {
+    const response = await server.post(bearer, { path: "/register", body: {} });
+    assert.equal(response.status, 404);
+    return (await response.json()).error.message;
+  };
+  assert.match(await register(token({ exp })), new RegExp(`^Access token expired at ${isoSeconds(exp)}\\.`));
+  for (const other of ["", "not-a-token", token(), token({ exp }, "another-secret-another-secret-another"), token({ exp, aud: "someone-else" })]) {
+    const message = await register(other);
+    assert.match(message, /fixed access tokens, not OAuth sign-in/);
+    assert.doesNotMatch(message, /expired/);
+  }
   const other = await server.post(token(), { path: "/elsewhere", body: {} });
   assert.equal(other.status, 404);
   assert.equal((await other.json()).error.message, "Not found");
@@ -179,6 +192,15 @@ test("renewing refuses tokens this server did not issue and never echoes them", 
     assert.match(result.stderr, /^obsidian-mcp-renew-token: /);
     if (input) assert.ok(!result.stderr.includes(input));
   }
+  assert.match((await renew("")).stderr, /no token on standard input/);
+  assert.match((await renew("x".repeat(70_000))).stderr, /too large/);
+  assert.match((await renew(token(), { env: { ...environment, MCP_HTTP_JWT_ISSUER: "https://typo.example" } })).stderr, /MCP_HTTP_JWT_/);
+  for (const claims of [{ exp: undefined }, { exp: "soon" }, { nbf: now() + day }, { nbf: "soon" }]) {
+    const result = await renew(token(claims));
+    assert.equal(result.code, 1);
+    assert.equal(result.stdout, "");
+    assert.match(result.stderr, /never been usable/);
+  }
   for (const args of [["--days", "0"], ["--days", "366"], ["--days", "1.5"], ["--days"], ["extra"]]) {
     const result = await renew(token(), { args });
     assert.equal(result.code, 64);
@@ -187,4 +209,129 @@ test("renewing refuses tokens this server did not issue and never echoes them", 
   const noSecret = await renew(token(), { env: { ...environment, MCP_HTTP_JWT_SECRET: "" } });
   assert.equal(noSecret.code, 1);
   assert.match(noSecret.stderr, /MCP_HTTP_JWT_SECRET is required/);
+});
+
+test("renewing refuses a terminal on either side", async () => {
+  const script = `
+import os, pty, subprocess, sys
+terminal, side = pty.openpty()
+streams = {"stdin": subprocess.PIPE, "stdout": subprocess.PIPE, sys.argv[1]: side}
+child = subprocess.Popen(sys.argv[2:], stderr=subprocess.PIPE, **streams)
+_, error = child.communicate(os.environ["TOKEN"].encode() if sys.argv[1] == "stdout" else None, timeout=20)
+sys.stderr.buffer.write(error)
+sys.exit(child.returncode)
+`;
+  for (const side of ["stdin", "stdout"]) {
+    const child = spawn("python3", ["-c", script, side, process.execPath, join(packageRoot, "src", "renew-token.mjs")], {
+      env: { ...process.env, ...environment, TOKEN: token() }, stdio: ["ignore", "ignore", "pipe"],
+    });
+    let stderr = "";
+    child.stderr.on("data", (chunk) => { stderr += chunk; });
+    const code = await new Promise((resolveExit) => child.once("close", resolveExit));
+    assert.equal(code, 64, stderr);
+    assert.match(stderr, /refusing to read or show a token on a terminal/);
+  }
+});
+
+test("renewing reports a new token it could not write, and does not claim success", async () => {
+  const child = spawn(process.execPath, [join(packageRoot, "src", "renew-token.mjs")], {
+    env: { PATH: process.env.PATH, ...environment }, stdio: ["pipe", "pipe", "pipe"],
+  });
+  child.stdout.destroy();
+  let stderr = "";
+  child.stderr.on("data", (chunk) => { stderr += chunk; });
+  await new Promise((resolveWait) => setTimeout(resolveWait, 100));
+  child.stdin.end(token());
+  const code = await new Promise((resolveExit) => child.once("close", resolveExit));
+  assert.equal(code, 1);
+  assert.equal(stderr, "obsidian-mcp-renew-token: could not write the new token\n");
+});
+
+async function readmeRenewal(t, { url, banner = false, output }) {
+  const directory = await mkdtemp(join(tmpdir(), "mcp-readme-renewal-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const readme = await readFile(join(packageRoot, "README.md"), "utf8");
+  const block = readme.split("### Renew an access token")[1].match(/```bash\n([\s\S]*?)```/)[1];
+  const file = join(directory, "read.jwt");
+  const original = token({ exp: now() - 60 });
+  await writeFile(file, `${original}\n`, { mode: 0o600 });
+  await writeFile(join(directory, "ssh"), `#!/bin/sh
+${banner ? "echo Welcome to host" : ":"}
+${output === undefined ? `exec "${process.execPath}" "${join(packageRoot, "src", "renew-token.mjs")}"` : `cat >/dev/null; ${output}`}
+`);
+  await chmod(join(directory, "ssh"), 0o755);
+  const script = block.replace("/absolute/private/path/read.jwt", file)
+    .replace("https://mcp.example.com/mcp", `${url}/mcp`).replace("https://mcp.example.com", "https://allowed.example");
+  assert.ok(script.includes(file) && script.includes(url) && script.includes("https://allowed.example"));
+  const child = spawn("bash", ["-c", script], {
+    env: { ...process.env, ...environment, PATH: `${directory}:${process.env.PATH}` }, stdio: ["ignore", "pipe", "pipe"],
+  });
+  let printed = "";
+  for (const stream of [child.stdout, child.stderr]) stream.on("data", (chunk) => { printed += chunk; });
+  const code = await new Promise((resolveExit) => child.once("close", resolveExit));
+  return { code, printed, original, saved: (await readFile(file, "utf8")).trim(), files: await readdir(directory) };
+}
+
+test("the README renewal steps replace the token only with one the server accepts", async (t) => {
+  const server = await startServer(t);
+  const renewed = await readmeRenewal(t, server);
+  assert.equal(renewed.code, 0, renewed.printed);
+  assert.notEqual(renewed.saved, renewed.original);
+  assert.equal((await server.post(renewed.saved)).status, 200);
+  for (const failure of [
+    { banner: true }, { output: "exit 1" }, { output: ":" },
+    { output: `echo ${token({}, "another-secret-another-secret-another")}` },
+  ]) {
+    const result = await readmeRenewal(t, { ...server, ...failure });
+    assert.notEqual(result.code, 0);
+    assert.equal(result.saved, result.original);
+    assert.deepEqual(result.files.sort(), ["read.jwt", "ssh"]);
+    assert.ok(!result.printed.includes(result.original));
+  }
+});
+
+async function packagedBridge(t, url, bearer) {
+  const child = spawn(process.execPath, [
+    join(packageRoot, "packages/client/vendor/mcp-remote-read/mcp-remote-read.mjs"), `${url}/mcp`, "--allow-http",
+    "--preauthenticated-http", "--header", "Authorization:${TEST_AUTHORIZATION}", "--header", "Origin:https://allowed.example", "--silent",
+  ], { env: { ...process.env, TEST_AUTHORIZATION: `Bearer ${bearer}` }, stdio: ["pipe", "pipe", "ignore"] });
+  t.after(() => stopChild(child, { graceful: (c) => c.kill("SIGTERM") }));
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  const send = (message) => child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
+  return {
+    send,
+    request: async (id, method, params) => {
+      send({ id, method, params });
+      for (;;) {
+        const { value, done } = await lines.next();
+        assert.ok(!done, "the bridge closed before answering");
+        const message = JSON.parse(value);
+        if (message.id === id) return message;
+      }
+    },
+  };
+}
+
+test("the packaged bridge carries the expiry message to the client, which recognizes it", { timeout: 60_000 }, async (t) => {
+  const server = await startServer(t);
+  const initialize = { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "expiry-test", version: "1" } };
+  const atStartup = await (await packagedBridge(t, server.url, token({ exp: now() - 60 }))).request(1, "initialize", initialize);
+  const bridge = await packagedBridge(t, server.url, token({ exp: now() + 4 }));
+  assert.ok((await bridge.request(1, "initialize", initialize)).result);
+  bridge.send({ method: "notifications/initialized" });
+  await new Promise((resolveWait) => setTimeout(resolveWait, 4_500));
+  const midSession = await bridge.request(2, "tools/list", {});
+  const script = `
+import json, runpy, sys
+client = runpy.run_path(sys.argv[1])
+print(client["rejection_error"](json.loads(sys.argv[2])).code)
+`;
+  for (const { error } of [atStartup, midSession]) {
+    assert.match(error.message, /Access token expired at .*renew the token, then reconnect/);
+    const child = spawn("python3", ["-c", script, join(packageRoot, "packages/client/bin/obsidian-mcp-capture-commit"), JSON.stringify(error)], { stdio: ["ignore", "pipe", "inherit"] });
+    let code = "";
+    child.stdout.on("data", (chunk) => { code += chunk; });
+    await new Promise((resolveExit) => child.once("close", resolveExit));
+    assert.equal(code.trim(), "TOKEN_EXPIRED");
+  }
 });

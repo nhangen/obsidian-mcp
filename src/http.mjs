@@ -144,12 +144,21 @@ function validateTransportBoundary(req, configuration) {
   }
   const requestUrl = new URL(req.url ?? "/", `http://${req.headers.host}`);
   if (requestUrl.search) throw new HttpBoundaryError(400, -32600, "Query strings are not allowed");
-  // MCP clients answer a 401 by trying OAuth registration here, and show only this reply.
-  if (requestUrl.pathname === "/register") {
-    throw new HttpBoundaryError(404, -32601, "This server uses fixed access tokens, not OAuth sign-in. The client's token is missing, invalid, or expired: replace it, then reconnect this MCP client.");
-  }
+  if (requestUrl.pathname === "/register") throw registrationError(req, configuration);
   if (requestUrl.pathname !== "/mcp") throw new HttpBoundaryError(404, -32601, "Not found");
   return requestUrl;
+}
+
+// Some MCP clients answer a 401 by trying OAuth registration here, and show only this reply.
+function registrationError(req, configuration) {
+  try {
+    validateToken(req, configuration);
+  } catch (error) {
+    if (error.rejectionReason === "token-expired") {
+      return new HttpBoundaryError(404, -32601, error.message, error.rejectionReason);
+    }
+  }
+  return new HttpBoundaryError(404, -32601, "This server uses fixed access tokens, not OAuth sign-in. The client's token is missing or invalid: replace it, then reconnect this MCP client.");
 }
 
 function validateToken(req, configuration) {

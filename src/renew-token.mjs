@@ -39,15 +39,22 @@ try {
 }
 
 const token = await readToken();
+if (!token) fail("no token on standard input");
 let claims;
 try {
   claims = issuedClaims(token, configuration);
 } catch {
-  fail("the token on standard input was not issued by this server");
+  fail("the token on standard input was not issued by this server; check the token and the MCP_HTTP_JWT_* settings");
 }
 
 const iat = Math.floor(Date.now() / 1000);
+const started = claims.nbf === undefined || (Number.isSafeInteger(claims.nbf) && claims.nbf <= iat);
+if (!Number.isSafeInteger(claims.exp) || !started) {
+  fail("the token on standard input has never been usable, so renewing it would grant new access");
+}
 const renewed = { ...claims, iat, exp: iat + days * 24 * 60 * 60 };
 delete renewed.nbf;
-process.stderr.write(`obsidian-mcp-renew-token: renewed with the same access; expires at ${expiryText(renewed.exp)}\n`);
-process.stdout.write(`${signToken(renewed, configuration.jwtSecret)}\n`);
+process.stdout.on("error", () => fail("could not write the new token"));
+process.stdout.write(`${signToken(renewed, configuration.jwtSecret)}\n`, (error) => {
+  if (!error) process.stderr.write(`obsidian-mcp-renew-token: renewed with the same access; expires at ${expiryText(renewed.exp)}\n`);
+});
