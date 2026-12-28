@@ -73,8 +73,9 @@ const maxChildOutput = 64 * 1024;
 const maxResourceBytes = 64 * 1024;
 const maxPromptTranscriptCharacters = 256 * 1024;
 const maxRepositoryPathCharacters = 4096;
-const maxScanEntries = 10_000;
-const maxScanBytes = 64 * 1024 * 1024;
+const scanLimitSettings = Object.freeze({ entries: "MCP_MAX_SCAN_ENTRIES", bytes: "MCP_MAX_SCAN_BYTES" });
+const maxScanEntries = integerSetting(scanLimitSettings.entries, 50_000, 1, 1_000_000);
+const maxScanBytes = integerSetting(scanLimitSettings.bytes, 256 * 1024 * 1024, 1, 4 * 1024 * 1024 * 1024);
 const searchConcurrency = 16;
 const ignoredDirectoryNames = new Set([
   "node_modules",
@@ -235,76 +236,139 @@ function loadConfiguration() {
   return { config, configPath, dailyPath, dailyPathError, repositoryRoots, vaultPath: resolvedVault };
 }
 
-async function collectMarkdownFiles(root, current = root, files = [], signal, state = { entries: 0, bytes: 0 }) {
+function isSkippedDirectory(name) {
+  return name.startsWith(".") || ignoredDirectoryNames.has(name.toLowerCase());
+}
+
+function scanLimitError(problem, setting) {
+  const detail = `search ${problem}; pass a smaller folder, or raise ${setting} on the server`;
+  return codedError("SCAN_LIMIT", detail, null, detail);
+}
+
+function scanReadError(detail) {
+  return codedError("READ_FAILED", detail, null, detail);
+}
+
+const unreadableFolder = "a vault folder in this search could not be read";
+
+async function forEachConcurrently(items, task) {
+  let nextIndex = 0;
+  let failed = false;
+  async function worker() {
+    while (!failed && nextIndex < items.length) {
+      const item = items[nextIndex];
+      nextIndex += 1;
+      try {
+        await task(item);
+      } catch (error) {
+        failed = true;
+        throw error;
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(searchConcurrency, items.length) }, () => worker()));
+}
+
+async function searchRoot(vaultPath, folder) {
+  if (folder === undefined) return vaultPath;
+  const rejected = (reason) => codedError("PATH_INVALID", `folder ${reason}`, null, `folder ${reason}`);
+  let current = vaultPath;
+  for (const component of folder.split("/")) {
+    if (isSkippedDirectory(component)) throw rejected("is one that search always skips");
+    current = join(current, component);
+    let details;
+    try {
+      details = await lstat(current);
+    } catch (error) {
+      if (["ENOENT", "ENOTDIR"].includes(error.code)) throw rejected("does not exist in the vault");
+      throw scanReadError(unreadableFolder);
+    }
+    // The scan never follows symlinks, so a requested folder cannot either.
+    if (details.isSymbolicLink() || !details.isDirectory()) throw rejected("is not a regular vault folder");
+  }
+  return current;
+}
+
+async function listMarkdownFiles(current, signal, state = { entries: 0, files: [] }) {
   throwIfAborted(signal);
-  const entries = await readdir(current, { withFileTypes: true });
+  let entries;
+  try {
+    entries = await readdir(current, { withFileTypes: true });
+  } catch {
+    throw scanReadError(unreadableFolder);
+  }
   const directories = [];
   for (const entry of entries) {
     throwIfAborted(signal);
-    const path = join(current, entry.name);
-    if (entry.isDirectory()) {
-      if (entry.name.startsWith(".") || ignoredDirectoryNames.has(entry.name.toLowerCase())) continue;
-      state.entries += 1;
-      if (state.entries > maxScanEntries) throw codedError("SCAN_LIMIT", "vault scan exceeded entry limit");
-      directories.push(path);
-    } else if (entry.isFile() && extname(entry.name).toLowerCase() === ".md") {
-      state.entries += 1;
-      if (state.entries > maxScanEntries) throw codedError("SCAN_LIMIT", "vault scan exceeded entry limit");
-      let details;
-      try {
-        details = await lstat(path);
-      } catch (error) {
-        if (error.code === "ENOENT") continue;
-        throw codedError("READ_FAILED", "vault entry could not be inspected");
-      }
-      state.bytes += details.size;
-      if (state.bytes > maxScanBytes) throw codedError("SCAN_LIMIT", "vault scan exceeded byte limit");
-      files.push(path);
+    const isNote = entry.isFile() && extname(entry.name).toLowerCase() === ".md";
+    if (!isNote && (!entry.isDirectory() || isSkippedDirectory(entry.name))) continue;
+    state.entries += 1;
+    if (state.entries > maxScanEntries) {
+      throw scanLimitError(`covers more than ${maxScanEntries} folders and notes`, scanLimitSettings.entries);
     }
+    (isNote ? state.files : directories).push(join(current, entry.name));
   }
-  await Promise.all(directories.map((path) => collectMarkdownFiles(root, path, files, signal, state)));
-  return files;
+  await Promise.all(directories.map((path) => listMarkdownFiles(path, signal, state)));
+  return state.files;
+}
+
+async function enforceScanBytes(files, signal) {
+  let bytes = 0;
+  await forEachConcurrently(files, async (path) => {
+    throwIfAborted(signal);
+    let details;
+    try {
+      details = await lstat(path);
+    } catch (error) {
+      if (error.code === "ENOENT") return;
+      throw scanReadError("a note in this search could not be inspected");
+    }
+    bytes += details.size;
+    if (bytes > maxScanBytes) throw scanLimitError(`exceeds ${maxScanBytes} bytes of notes`, scanLimitSettings.bytes);
+  });
 }
 
 function preview(contents, terms) {
   const lines = contents.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
   const relevant = lines.find((line) => terms.some((term) => line.toLowerCase().includes(term)));
-  return (relevant || lines[0] || "").slice(0, maxPreviewLength);
+  // A slice can keep the whole note in memory, so copy the text out of it.
+  return Buffer.from((relevant || lines[0] || "").slice(0, maxPreviewLength)).toString();
 }
 
-async function findNotes({ query }, vaultPath, signal) {
+async function findNotes({ query, folder }, vaultPath, signal) {
   throwIfAborted(signal);
   // Every whitespace-separated term must appear somewhere in the path, tags, or
   // body; a whole-phrase substring returned nothing for multi-word queries.
   const terms = [...new Set(query.toLowerCase().split(/\s+/).filter(Boolean))];
-  const files = await collectMarkdownFiles(vaultPath, vaultPath, [], signal);
+  const files = await listMarkdownFiles(await searchRoot(vaultPath, folder), signal);
+  await enforceScanBytes(files, signal);
   const matches = [];
-  let nextIndex = 0;
-  async function searchWorker() {
-    while (nextIndex < files.length) {
-      const path = files[nextIndex];
-      nextIndex += 1;
-      throwIfAborted(signal);
-      const contents = await readRegularFile(path, signal, maxFileBytes, true);
-      if (contents === null) continue;
-      const loweredContents = contents.toLowerCase();
-      const relativePath = relative(vaultPath, path).split("\\").join("/");
-      const loweredPath = relativePath.toLowerCase();
-      const loweredTags = (contents.match(/^tags:.*$/im)?.[0] || "").toLowerCase();
-      let score = 0;
-      let allTermsFound = true;
-      for (const term of terms) {
-        const filenameMatch = loweredPath.includes(term);
-        const tagMatch = loweredTags.includes(term);
-        const occurrences = loweredContents.split(term).length - 1;
-        if (!filenameMatch && !tagMatch && occurrences === 0) { allTermsFound = false; break; }
-        score += (filenameMatch ? 1_000_000 : 0) + (tagMatch ? 10_000 : 0) + occurrences * 100;
-      }
-      if (!allTermsFound) continue;
-      matches.push({ path: relativePath, preview: preview(contents, terms), score });
+  await forEachConcurrently(files, async (path) => {
+    throwIfAborted(signal);
+    let contents;
+    try {
+      contents = await readRegularFile(path, signal, maxFileBytes, true);
+    } catch (error) {
+      if (error?.code === "READ_FAILED") throw scanReadError("a note in this search could not be read");
+      throw error;
     }
-  }
-  await Promise.all(Array.from({ length: Math.min(searchConcurrency, files.length) }, () => searchWorker()));
+    if (contents === null) return;
+    const loweredContents = contents.toLowerCase();
+    const relativePath = relative(vaultPath, path).split("\\").join("/");
+    const loweredPath = relativePath.toLowerCase();
+    const loweredTags = (contents.match(/^tags:.*$/im)?.[0] || "").toLowerCase();
+    let score = 0;
+    let allTermsFound = true;
+    for (const term of terms) {
+      const filenameMatch = loweredPath.includes(term);
+      const tagMatch = loweredTags.includes(term);
+      const occurrences = loweredContents.split(term).length - 1;
+      if (!filenameMatch && !tagMatch && occurrences === 0) { allTermsFound = false; break; }
+      score += (filenameMatch ? 1_000_000 : 0) + (tagMatch ? 10_000 : 0) + occurrences * 100;
+    }
+    if (!allTermsFound) return;
+    matches.push({ path: relativePath, preview: preview(contents, terms), score });
+  });
   matches.sort((left, right) => right.score - left.score);
   return { matches: matches.slice(0, maxResults).map(({ path, preview: text }) => ({ path, preview: text })) };
 }
@@ -1226,11 +1290,11 @@ function sectionHeadingHasHash(section, skipIfHash) {
 
 const calendarDate = (field) => z.string().regex(/^\d{4}-\d{2}-\d{2}$/).refine(isCalendarDate, `${field} must be a valid calendar date`);
 const nonBlankText = (max) => z.string().trim().min(1).max(max).regex(/\S/);
-const searchInput = z.strictObject({ query: nonBlankText(240) });
 const metadataInput = z.strictObject({ repository: nonBlankText(maxRepositoryPathCharacters) });
 const safeText = (max) => z.string().max(max).regex(/^[^\u0000-\u001F\u007F]*$/);
 const noteTitle = z.string().trim().min(1).max(240).regex(/^[^\/\\\u0000-\u001F\u007F]*$/);
 const safeFolder = z.string().trim().min(1).max(1024).regex(/^(?!\.{1,2}(?:\/|$))[^\\/\u0000-\u001F\u007F]+(?:\/(?!\.{1,2}(?:\/|$))[^\\/\u0000-\u001F\u007F]+)*$/);
+const searchInput = z.strictObject({ query: nonBlankText(240), folder: safeFolder.optional() });
 // The keeper drops anything outside a-z0-9-, so a tag needs a letter or digit to survive.
 const tagText = z.string().max(100).regex(/^[^,\[\]\u0000-\u001F\u007FA-Za-z0-9]*[A-Za-z0-9][^,\[\]\u0000-\u001F\u007F]*$/);
 const keeperSaveInput = z.strictObject({
@@ -1321,7 +1385,7 @@ export function createServer({ supportedProtocolVersions = protocolVersions, sco
     "obsidian_find_notes",
     {
       title: "Find Obsidian notes",
-      description: "Search the configured Obsidian vault without modifying it. Every whitespace-separated term must appear in the path, tags, or body; results are ranked by summed per-term score.",
+      description: "Search the configured Obsidian vault without modifying it. Every whitespace-separated term must appear in the path, tags, or body; results are ranked by summed per-term score. Pass folder to search one vault folder and its subfolders, which is faster in a large vault.",
       inputSchema: advertisedInputSchema(searchInput),
       outputSchema: searchOutput,
       annotations: readToolAnnotations,
