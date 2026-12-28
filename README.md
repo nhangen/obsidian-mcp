@@ -310,7 +310,7 @@ match yours:
   ssh mcp-host 'set -a; . /etc/obsidian-mcp/server.env; set +a
     node /opt/obsidian-mcp/current/dist/renew-token.mjs' < "$token" > "$token.new"
   new="$(cat "$token.new")"
-  [[ "$new" =~ ^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$ ]]
+  [[ "$new" =~ ^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$ ]] || exit 1
   printf 'Authorization: Bearer %s\n' "$new" | curl -fsS -o /dev/null -H @- \
     -H 'Origin: https://mcp.example.com' -H 'Content-Type: application/json' \
     -H 'Accept: application/json, text/event-stream' \

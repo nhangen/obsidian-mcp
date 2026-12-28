@@ -247,7 +247,7 @@ test("renewing reports a new token it could not write, and does not claim succes
   assert.equal(stderr, "obsidian-mcp-renew-token: could not write the new token\n");
 });
 
-async function readmeRenewal(t, { url, banner = false, output }) {
+async function readmeRenewal(t, { url, banner = false, logout = false, output }) {
   const directory = await mkdtemp(join(tmpdir(), "mcp-readme-renewal-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const readme = await readFile(join(packageRoot, "README.md"), "utf8");
@@ -257,13 +257,15 @@ async function readmeRenewal(t, { url, banner = false, output }) {
   await writeFile(file, `${original}\n`, { mode: 0o600 });
   await writeFile(join(directory, "ssh"), `#!/bin/sh
 ${banner ? "echo Welcome to host" : ":"}
-${output === undefined ? `exec "${process.execPath}" "${join(packageRoot, "src", "renew-token.mjs")}"` : `cat >/dev/null; ${output}`}
+${output === undefined ? `"${process.execPath}" "${join(packageRoot, "src", "renew-token.mjs")}"` : `cat >/dev/null; ${output}`}
+${logout ? "echo Goodbye" : ""}
 `);
   await chmod(join(directory, "ssh"), 0o755);
   const script = block.replace("/absolute/private/path/read.jwt", file)
     .replace("https://mcp.example.com/mcp", `${url}/mcp`).replace("https://mcp.example.com", "https://allowed.example");
   assert.ok(script.includes(file) && script.includes(url) && script.includes("https://allowed.example"));
-  const child = spawn("bash", ["-c", script], {
+  // Not a PATH lookup: macOS keeps Bash 3.2 here, where set -e ignores a failed [[ ]].
+  const child = spawn("/bin/bash", ["-c", script], {
     env: { ...process.env, ...environment, PATH: `${directory}:${process.env.PATH}` }, stdio: ["ignore", "pipe", "pipe"],
   });
   let printed = "";
@@ -279,7 +281,7 @@ test("the README renewal steps replace the token only with one the server accept
   assert.notEqual(renewed.saved, renewed.original);
   assert.equal((await server.post(renewed.saved)).status, 200);
   for (const failure of [
-    { banner: true }, { output: "exit 1" }, { output: ":" },
+    { banner: true }, { logout: true }, { output: "exit 1" }, { output: ":" },
     { output: `echo ${token({}, "another-secret-another-secret-another")}` },
   ]) {
     const result = await readmeRenewal(t, { ...server, ...failure });
@@ -312,7 +314,9 @@ async function packagedBridge(t, url, bearer) {
   };
 }
 
-test("the packaged bridge carries the expiry message to the client, which recognizes it", { timeout: 60_000 }, async (t) => {
+test("the packaged bridge carries the expiry message to the client, which recognizes it", {
+  timeout: 60_000, skip: Boolean(process.env.OBSIDIAN_MCP_STANDALONE_FIXTURE) && "the client is not part of the standalone package",
+}, async (t) => {
   const server = await startServer(t);
   const initialize = { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "expiry-test", version: "1" } };
   const atStartup = await (await packagedBridge(t, server.url, token({ exp: now() - 60 }))).request(1, "initialize", initialize);
