@@ -4068,6 +4068,23 @@ class ClaudePluginCaptureTest(NativeCaptureFixture):
         self.assertEqual(self.hook("Stop", stop_hook_active=False)["decision"], "block")
         self.assertNotIn("decision", self.hook("Stop", stop_hook_active=False))
 
+    def test_expired_token_is_found_in_an_error_result(self):
+        path = self.start()
+        event = dict(
+            tool_name="mcp__obsidian-write__obsidian_keeper_save",
+            tool_input=self.session_arguments(path),
+        )
+        text = "Access token expired at 2026-12-28T19:20:20Z."
+        result = {"isError": True, "content": [{"type": "text", "text": text}]}
+        for response in (result, json.dumps(result)):
+            with self.subTest(response=type(response).__name__):
+                call = dict(event, tool_use_id="call-" + type(response).__name__)
+                self.assertEqual(self.hook("PreToolUse", **call), {})
+                self.hook("PostToolUse", **call, tool_response=response)
+                state = json.loads(path.read_text())
+                self.assertEqual(state["expired_token"], "2026-12-28T19:20:20Z")
+                self.assertFalse(state["session_recovery"])
+
     def test_commit_executor_and_failure_receipts_use_shared_canonical_plan(self):
         path = self.start()
         _path, _state, commit = self.pending_commit()
@@ -12241,6 +12258,16 @@ class OutsideCommitTest(NativeCaptureFixture):
         self.save(path)
         self.put_outside(path, entry)
         return path
+
+    def test_expired_token_is_still_named_after_a_new_prompt(self):
+        path = self.saved_with_outside()
+        state = json.loads(path.read_text())
+        state["expired_token"] = "2026-12-28T19:20:20Z"
+        path.write_text(json.dumps(state))
+        prompted = self.next_prompt()
+        self.assertIn("expired at 2026-12-28T19:20:20Z", json.dumps(prompted))
+        stopped = self.hook("Stop", stop_hook_active=False)
+        self.assertIn("expired at 2026-12-28T19:20:20Z", stopped["reason"])
 
     def test_open_outside_entry_blocks_drain(self):
         path = self.saved_with_outside()

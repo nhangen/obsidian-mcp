@@ -4113,6 +4113,11 @@ def observe_expired_token(state, event):
     # The server rejects an expired token before it reads the request, so the
     # outcome is known: nothing was written, and the same call can be sent again.
     response = event.get("tool_response")
+    if isinstance(response, str):
+        try:
+            response = json.loads(response)
+        except (ValueError, RecursionError):
+            response = None
     if event.get("host_tool_failed"):
         error = event.get("error")
     elif isinstance(response, dict) and response.get("isError") is True:
@@ -5168,6 +5173,7 @@ def engine_event(home, profile, event, notices, watch_acks):
                 }
                 transcript_rebinds = state.get("transcript_rebinds") if state else None
                 unjournaled_misses = carried_watch_misses(state)
+                expired_token = state.get("expired_token") if state else None
                 state = initial_session_state(
                     profile,
                     session,
@@ -5180,6 +5186,8 @@ def engine_event(home, profile, event, notices, watch_acks):
                 )
                 if carried:
                     state["outside_commits"] = carried
+                    if expired_token:
+                        state["expired_token"] = expired_token
                 if transcript_rebinds:
                     state["transcript_rebinds"] = transcript_rebinds
                 if unjournaled_misses:
