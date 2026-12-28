@@ -4099,19 +4099,34 @@ def keeper_arguments_valid(arguments):
     return True
 
 
-def expired_token_context(event):
-    # The server rejects an expired token before it reads the request, so the
-    # outcome is known: nothing was written, and the same call can be sent again.
-    error = event.get("error") if event.get("host_tool_failed") else None
-    if not isinstance(error, str):
+def expired_token_time(error):
+    text = error if isinstance(error, str) else json.dumps(error)
+    # Every write receipt names its key, and a receipt means the call did run.
+    if "idempotency_key" in text:
         return None
     consumer = runpy.run_path(str(BUNDLE / "bin/obsidian-mcp-capture-commit"))
-    expired = consumer["TOKEN_EXPIRED"].search(error)
+    expired = consumer["TOKEN_EXPIRED"].search(text)
+    return expired[1] if expired else None
+
+
+def observe_expired_token(state, event):
+    # The server rejects an expired token before it reads the request, so the
+    # outcome is known: nothing was written, and the same call can be sent again.
+    response = event.get("tool_response")
+    if event.get("host_tool_failed"):
+        error = event.get("error")
+    elif isinstance(response, dict) and response.get("isError") is True:
+        error = response
+    else:
+        error = None
+    expired = expired_token_time(error)
     if expired is None:
+        state.pop("expired_token", None)
         return None
+    state["expired_token"] = expired
     return context(
         event["hook_event_name"],
-        f"The write server's access token expired at {expired[1]}, so nothing was "
+        f"The write server's access token expired at {expired}, so nothing was "
         "saved. Do not retry yet: ask the user to renew the token and reconnect the "
         "write MCP client, then send the same call again.",
     )
@@ -4168,9 +4183,10 @@ def observe_session(state, event):
         )
     state.setdefault("session_request", arguments)
     state.setdefault("session_payload_digest", digest(encode(arguments)))
-    expired = None if reason else expired_token_context(event)
+    expired = None if reason else observe_expired_token(state, event)
     if expired:
         state["session_in_flight"] = False
+        state["session_recovery"] = False
         return expired
     try:
         success = not reason and session_receipt(event, plan)
@@ -4677,6 +4693,13 @@ def capture_guidance(
     if state.get("snapshots"):
         commands.append(
             "An unfinished commit tool event remains unresolved. After confirming the tool stopped and inspecting local history, use resolve-snapshot with the exact snapshot ID from status; this records an uncaptured event, never a successful capture."
+        )
+    if commands and state.get("expired_token"):
+        commands.insert(
+            0,
+            f"The last save failed because the write server's access token expired at {state['expired_token']}. "
+            "Until the user confirms that they renewed it and reconnected the write MCP client, "
+            "send none of the saves below: tell the user that they need to do so, then stop.",
         )
     return "\n".join(commands)
 
@@ -5827,7 +5850,7 @@ def observe_commit(state, event, *, attached=False, routes=None):
             name,
             "Commit receipt did not match the prepared native call; capture remains unresolved.",
         )
-    expired = expired_token_context(event)
+    expired = observe_expired_token(state, event)
     if expired:
         pending["in_flight"] = False
         return expired
@@ -6322,6 +6345,9 @@ def backfill_authorized_retry(state):
         return False
     if state.get("session_outcome", {}).get("status") == "saved":
         return False
+    # Nothing was written, so there is no outcome to review.
+    if state.get("expired_token"):
+        return True
     reviews = state.get("recovery_reviews")
     if not isinstance(reviews, list):
         return False
@@ -6705,6 +6731,8 @@ class BackfillMcpClient:
                 },
             )
             result = init_result.get("result")
+            if expired_token_time(init_result.get("error")):
+                raise NativeError("TOKEN_EXPIRED")
             if (
                 "error" in init_result
                 or not isinstance(result, dict)
@@ -6866,8 +6894,14 @@ def run_backfill(home, profile, args):
         env["OBSIDIAN_VAULT_PATH"] = str(Path(args.vault).resolve())
 
     with BackfillMcpClient(server_command, env=env) as mcp_client:
+        token_expired = False
         for item in candidates:
             session = item["session"]
+            if token_expired:
+                failed.append(
+                    {"session": session, "reason": "TOKEN_EXPIRED", "write_attempted": False}
+                )
+                continue
             call_id = "backfill-" + digest((session + ":" + item["turn"]).encode())[:16]
             write_attempted = False
             try:
@@ -6966,10 +7000,13 @@ def run_backfill(home, profile, args):
                                 }
                             )
                         else:
+                            token_expired = bool((verified_state or {}).get("expired_token"))
                             failed.append(
                                 {
                                     "session": session,
-                                    "reason": "RECEIPT_VERIFICATION_FAILED",
+                                    "reason": "TOKEN_EXPIRED"
+                                    if token_expired
+                                    else "RECEIPT_VERIFICATION_FAILED",
                                     "write_attempted": True,
                                     "outcome_status": (verified_state or {})
                                     .get("session_outcome", {})

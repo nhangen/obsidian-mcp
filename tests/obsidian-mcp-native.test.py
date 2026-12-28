@@ -3434,10 +3434,40 @@ class ClaudePluginCaptureTest(NativeCaptureFixture):
         self.assertEqual(pending["status"], "pending")
         self.assertFalse(pending.get("recovery"))
         self.assertFalse(pending["in_flight"])
+        stopped = self.hook("Stop", stop_hook_active=False)
+        self.assertEqual(stopped["decision"], "block")
+        self.assertIn("expired at 2026-12-28T19:20:20Z", stopped["reason"])
+        self.assertIn("send none of the saves below", stopped["reason"])
         for event in (session_event, commit_event):
             self.assertEqual(
                 self.hook("PreToolUse", **dict(event, tool_use_id="after-renewal")), {}
             )
+        self.hook(
+            "PostToolUse",
+            **dict(commit_event, tool_use_id="after-renewal"),
+            tool_response=self.commit_receipt(commit_event["tool_input"]),
+        )
+        state = json.loads(path.read_text())
+        self.assertEqual(state["commits"][commit]["status"], "committed")
+        self.assertNotIn("expired_token", state)
+
+    def test_receipt_that_mentions_an_expired_token_still_needs_recovery(self):
+        path = self.start()
+        event = dict(
+            tool_name="mcp__obsidian-write__obsidian_keeper_save",
+            tool_use_id="partial",
+            tool_input=self.session_arguments(path),
+        )
+        self.hook("PreToolUse", **event)
+        receipt = dict(
+            status="partial",
+            idempotency_key=event["tool_input"]["idempotency_key"],
+            warnings=["Access token expired at 2026-12-28T19:20:20Z"],
+        )
+        self.hook("PostToolUseFailure", **event, error=json.dumps(receipt))
+        state = json.loads(path.read_text())
+        self.assertTrue(state["session_recovery"])
+        self.assertNotIn("expired_token", state)
 
     def test_direct_commit_retry_preserves_arguments_and_requires_recovery_review(self):
         path = self.start()
