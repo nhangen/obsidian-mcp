@@ -107,6 +107,8 @@ jobs:
               "LICENSE",
               "dist/stdio.mjs",
               "dist/http.mjs",
+              "dist/token.mjs",
+              "dist/renew-token.mjs",
               "dist/settings.mjs",
               "dist/tour.mjs",
               "dist/version.mjs",

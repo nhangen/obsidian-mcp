@@ -54,6 +54,14 @@ for line in sys.stdin:
     with Path(os.environ["FAKE_REQUESTS"]).open("a") as handle:
         handle.write(request.get("method", "") + "\n")
     if request.get("method") == "initialize":
+        if scenario.startswith("rejected-"):
+            expired = "Access token expired at 2026-12-28T19:20:20Z. Retrying will not help. "
+            message = {"rejected-expired": expired, "rejected-other": "Unauthorized ", "rejected-nontext": None}[scenario]
+            if message is not None:
+                body = {"jsonrpc":"2.0","id":None,"error":{"code":-32001,"message":message + os.environ["FAKE_SECRET"]}}
+                message = "mcp-remote: Error POSTing to endpoint: " + json.dumps(body)
+            send({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32001,"message":message}})
+            continue
         Path(os.environ["FAKE_INITIALIZE_PROTOCOL"]).write_text(request["params"]["protocolVersion"])
         result = {"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"claude-obsidian-mcp","version":os.environ["FAKE_VERSION"]}}
         if scenario == "protocol-mismatch":
@@ -101,6 +109,10 @@ for line in sys.stdin:
         if scenario == "stdin-closed-after-tools-list":
             os._exit(64)
     elif request.get("method") == "tools/call":
+        if scenario == "expired-at-append":
+            message = "Access token expired at 2026-12-28T19:20:20Z. " + os.environ["FAKE_SECRET"]
+            send({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32001,"message":message}})
+            continue
         arguments = request["params"]["arguments"]
         with Path(os.environ["FAKE_CALLS"]).open("a") as handle:
             handle.write(json.dumps(arguments, separators=(",", ":")) + "\n")
@@ -903,6 +915,30 @@ class CaptureCommitTest(unittest.TestCase):
             "BRIDGE_PROTOCOL",
             "The write launcher exited with status 64 before the append was sent.",
         )
+
+    def test_expired_token_is_named_without_echoing_the_bridge_error(self):
+        secret = "do-not-print-this-secret"
+        for scenario, code, detail in (
+            (
+                "rejected-expired",
+                "TOKEN_EXPIRED",
+                "The access token expired at 2026-12-28T19:20:20Z. Renew it before retrying.",
+            ),
+            (
+                "expired-at-append",
+                "TOKEN_EXPIRED",
+                "The access token expired at 2026-12-28T19:20:20Z. Renew it before retrying.",
+            ),
+            ("rejected-other", "BRIDGE_PROTOCOL", None),
+            ("rejected-nontext", "BRIDGE_PROTOCOL", None),
+        ):
+            with self.subTest(scenario=scenario):
+                result = self.run_capture(
+                    self.event(), scenario=scenario, secret=secret
+                )
+                self.assert_error(result, code, detail)
+                self.assertNotIn(secret, result.stdout + result.stderr)
+                self.assertFalse(self.calls.exists())
 
     def test_launcher_that_hangs_up_but_keeps_running_reports_no_status(self):
         result = self.run_capture(self.event(), scenario="stdout-closed-on-tools-list")

@@ -1105,6 +1105,25 @@ class NativeCaptureTest(NativeCaptureFixture):
             path, "mcp__obsidian_write__obsidian_keeper_save"
         )
 
+    def test_expired_token_is_found_in_an_error_result(self):
+        self.configure()
+        self.hook("UserPromptSubmit", prompt="work")
+        [path] = self.state_paths()
+        event = dict(
+            tool_name="mcp__obsidian_write__obsidian_keeper_save",
+            tool_input=self.session_arguments(path),
+        )
+        text = "Access token expired at 2026-12-28T19:20:20Z."
+        result = {"isError": True, "content": [{"type": "text", "text": text}]}
+        for response in (result, json.dumps(result)):
+            with self.subTest(response=type(response).__name__):
+                call = dict(event, tool_use_id="call-" + type(response).__name__)
+                self.assertEqual(self.hook("PreToolUse", **call), {})
+                self.hook("PostToolUse", **call, tool_response=response)
+                state = json.loads(path.read_text())
+                self.assertEqual(state["expired_token"], "2026-12-28T19:20:20Z")
+                self.assertFalse(state["session_recovery"])
+
     def test_text_block_commit_receipt_settles_capture(self):
         self.configure()
         self.hook("UserPromptSubmit", prompt="work")
@@ -3402,6 +3421,72 @@ class ClaudePluginCaptureTest(NativeCaptureFixture):
         self.assertEqual(
             json.loads(path.read_text())["commits"][commit]["status"], "pending"
         )
+
+    def test_expired_token_leaves_a_save_ready_to_resend_after_renewal(self):
+        path = self.start()
+        _, _, commit = self.pending_commit()
+        error = (
+            "Error POSTing to endpoint: Access token expired at 2026-12-28T19:20:20Z. "
+            "SECRET-PROVIDER-ERROR"
+        )
+        session_event = dict(
+            tool_name="mcp__obsidian-write__obsidian_keeper_save",
+            tool_use_id="expired-session",
+            tool_input=self.session_arguments(path),
+        )
+        commit_event = self.commit_event(self.commit_arguments(path, ["A fact"]))
+        for event in (session_event, commit_event):
+            with self.subTest(tool=event["tool_name"]):
+                self.assertEqual(self.hook("PreToolUse", **event), {})
+                output = self.hook("PostToolUseFailure", **event, error=error)
+                message = output["hookSpecificOutput"]["additionalContext"]
+                self.assertIn("expired at 2026-12-28T19:20:20Z", message)
+                self.assertIn("nothing was saved", message)
+                self.assertNotIn(
+                    "SECRET-PROVIDER-ERROR", path.read_text() + json.dumps(output)
+                )
+        state = json.loads(path.read_text())
+        self.assertFalse(state.get("session_recovery"))
+        self.assertFalse(state["session_in_flight"])
+        self.assertEqual(state["disposition"], "pending")
+        pending = state["commits"][commit]
+        self.assertEqual(pending["status"], "pending")
+        self.assertFalse(pending.get("recovery"))
+        self.assertFalse(pending["in_flight"])
+        stopped = self.hook("Stop", stop_hook_active=False)
+        self.assertEqual(stopped["decision"], "block")
+        self.assertIn("expired at 2026-12-28T19:20:20Z", stopped["reason"])
+        self.assertIn("send none of the saves below", stopped["reason"])
+        for event in (session_event, commit_event):
+            self.assertEqual(
+                self.hook("PreToolUse", **dict(event, tool_use_id="after-renewal")), {}
+            )
+        self.hook(
+            "PostToolUse",
+            **dict(commit_event, tool_use_id="after-renewal"),
+            tool_response=self.commit_receipt(commit_event["tool_input"]),
+        )
+        state = json.loads(path.read_text())
+        self.assertEqual(state["commits"][commit]["status"], "committed")
+        self.assertNotIn("expired_token", state)
+
+    def test_receipt_that_mentions_an_expired_token_still_needs_recovery(self):
+        path = self.start()
+        event = dict(
+            tool_name="mcp__obsidian-write__obsidian_keeper_save",
+            tool_use_id="partial",
+            tool_input=self.session_arguments(path),
+        )
+        self.hook("PreToolUse", **event)
+        receipt = dict(
+            status="partial",
+            idempotency_key=event["tool_input"]["idempotency_key"],
+            warnings=["Access token expired at 2026-12-28T19:20:20Z"],
+        )
+        self.hook("PostToolUseFailure", **event, error=json.dumps(receipt))
+        state = json.loads(path.read_text())
+        self.assertTrue(state["session_recovery"])
+        self.assertNotIn("expired_token", state)
 
     def test_direct_commit_retry_preserves_arguments_and_requires_recovery_review(self):
         path = self.start()
@@ -12175,6 +12260,65 @@ class OutsideCommitTest(NativeCaptureFixture):
         self.save(path)
         self.put_outside(path, entry)
         return path
+
+    def test_expired_token_is_still_named_after_a_new_prompt(self):
+        path = self.saved_with_outside()
+        state = json.loads(path.read_text())
+        state["expired_token"] = "2026-12-28T19:20:20Z"
+        path.write_text(json.dumps(state))
+        prompted = self.next_prompt()
+        self.assertIn("expired at 2026-12-28T19:20:20Z", json.dumps(prompted))
+        stopped = self.hook("Stop", stop_hook_active=False)
+        self.assertIn("expired at 2026-12-28T19:20:20Z", stopped["reason"])
+
+    def test_expired_token_is_named_when_a_paused_session_resumes(self):
+        path = self.start()
+        _, _, arguments = self.add_other(path)
+        self.next_prompt()
+        binding = self.home / "bindings" / (path.stem + ".json")
+        self.assertTrue(json.loads(binding.read_bytes())["paused"])
+        self.save(path)
+        call = self.append_call(arguments)
+        self.assertEqual(self.hook("PreToolUse", **call), {})
+        self.hook(
+            "PostToolUseFailure",
+            **call,
+            error="Access token expired at 2026-12-28T19:20:20Z.",
+        )
+        prompted = self.next_prompt()
+        self.assertIn("expired at 2026-12-28T19:20:20Z", json.dumps(prompted))
+        self.assertFalse(json.loads(binding.read_bytes())["paused"])
+        stopped = self.hook("Stop", stop_hook_active=False)
+        self.assertEqual(stopped["decision"], "block")
+        self.assertIn("expired at 2026-12-28T19:20:20Z", stopped["reason"])
+
+    def test_enrollment_check_accepts_only_a_carried_expiry_time(self):
+        self.configure()
+        native = self.load_native()
+        _, profile = native.load_profile(str(self.home))
+        session = self.session_key("session-1")
+
+        def validate(expired, **carried):
+            state = native.initial_session_state(
+                profile, session, "c" * 64, "d" * 64, date="2026-11-01"
+            )
+            native.validate_initial_state(
+                profile, session, dict(state, expired_token=expired, **carried)
+            )
+
+        outside = {"1" * 64: self.outside_entry()}
+        validate("2026-12-28T19:20:20Z", outside_commits=outside)
+        for expired, carried in (
+            ("2026-12-28T19:20:20Z", {}),
+            ("soon", dict(outside_commits=outside)),
+            ("2026-12-28T19:20:20Z\n", dict(outside_commits=outside)),
+            (True, dict(outside_commits=outside)),
+        ):
+            with self.subTest(expired=expired, carried=bool(carried)):
+                with self.assertRaisesRegex(
+                    native.NativeError, "ENROLLMENT_PUBLICATION_INVALID"
+                ):
+                    validate(expired, **carried)
 
     def test_open_outside_entry_blocks_drain(self):
         path = self.saved_with_outside()

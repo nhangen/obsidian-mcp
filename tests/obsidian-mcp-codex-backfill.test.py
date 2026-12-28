@@ -653,7 +653,7 @@ for line in sys.stdin:
             *args,
         )
 
-    def fake_mcp(self, on_call, *, protocol="2025-11-25"):
+    def fake_mcp(self, on_call, *, protocol="2025-11-25", initialize_error=None):
         path = self.directory / f"fake-mcp-{len(list(self.directory.glob('fake-mcp-*')))}.py"
         path.write_text(
             "import fcntl, json, os, sys\n"
@@ -665,7 +665,9 @@ for line in sys.stdin:
             "        continue\n"
             "    if msg['method'] == 'initialize':\n"
             f"        res = {{'protocolVersion': {protocol!r}, 'capabilities': {{}}, 'serverInfo': {{'name': 'fake', 'version': '1'}}}}\n"
-            "        print(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'result': res}), flush=True)\n"
+            f"        error = {initialize_error!r}\n"
+            "        answer = {'error': {'code': -32001, 'message': error}} if error else {'result': res}\n"
+            "        print(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], **answer}), flush=True)\n"
             "        continue\n"
             + "".join("    " + line + "\n" for line in on_call.splitlines()),
             encoding="utf-8",
@@ -1035,6 +1037,41 @@ for line in sys.stdin:
         self.assertEqual(len(attempted), 1)
         _, blockers = self.manual_review_blockers()
         self.assertIn("IN_FLIGHT_WRITE", blockers[attempted[0]])
+
+    def test_expired_token_at_startup_is_named_before_any_write(self):
+        self.attach_user_profile()
+        session_hash, _, state_path = self.enroll_record("codex-expired-start", self.project)
+        before = state_path.read_bytes()
+        server = self.fake_mcp(
+            "pass", initialize_error="Access token expired at 2026-12-28T19:20:20Z."
+        )
+        result = self.backfill(
+            "--apply", "--sessions", session_hash, "--mcp-command", server
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("TOKEN_EXPIRED", result.stderr)
+        self.assertEqual(state_path.read_bytes(), before)
+
+    def test_expired_token_stops_the_batch_and_leaves_sessions_eligible(self):
+        self.attach_user_profile()
+        first, _, _ = self.enroll_record("codex-expired-1", self.project)
+        second, _, _ = self.enroll_record("codex-expired-2", self.project)
+        calls = self.directory / "expired-calls"
+        server = self.fake_mcp(
+            f"open({str(calls)!r}, 'a').write('call\\n')\n"
+            "error = {'code': -32001, 'message': 'Access token expired at 2026-12-28T19:20:20Z.'}\n"
+            "print(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'error': error}), flush=True)"
+        )
+        result = self.backfill(
+            "--apply", "--sessions", f"{first},{second}", "--mcp-command", server
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual({item["session"] for item in report["failed"]}, {first, second})
+        self.assertEqual({item["reason"] for item in report["failed"]}, {"TOKEN_EXPIRED"})
+        self.assertEqual(calls.read_text(), "call\n")
+        self.assertEqual(report["remaining_eligible_count"], 2)
+        self.assertEqual(report["manual_review_count"], 0)
 
 
 if __name__ == "__main__":

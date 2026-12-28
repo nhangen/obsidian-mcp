@@ -307,6 +307,7 @@ test("packed package exposes a built stdio launcher that works outside the insta
     "obsidian-mcp": "dist/stdio.mjs",
     "claude-obsidian-mcp": "dist/stdio.mjs",
     "claude-obsidian-mcp-http": "dist/http.mjs",
+    "obsidian-mcp-renew-token": "dist/renew-token.mjs",
   });
 
   const fixture = await mkdtemp(join(tmpdir(), "mcp-package-boundary-"));
