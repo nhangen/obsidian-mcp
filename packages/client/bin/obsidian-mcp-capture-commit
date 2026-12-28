@@ -44,6 +44,9 @@ REQUIRED_TOOL_FIELDS = {
 }
 IMPLEMENTED_INITIALIZE_PROTOCOLS = ("2025-11-25",)
 REQUIRED_INITIALIZE_TRANSPORTS = ("stdio", "streamable-http")
+TOKEN_EXPIRED = re.compile(
+    r"Access token expired at ([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z)"
+)
 MATRIX_STATUSES = {"supported", "compatibility", "planned"}
 
 
@@ -628,6 +631,18 @@ def bridge_timeout():
     return float(value)
 
 
+def rejection_error(error):
+    text = error.get("message") if isinstance(error, dict) else None
+    # The rest of the text can carry a URL or token, so report only the time.
+    expired = TOKEN_EXPIRED.search(text) if isinstance(text, str) else None
+    if expired is None:
+        return CaptureError("BRIDGE_PROTOCOL")
+    return CaptureError(
+        "TOKEN_EXPIRED",
+        detail=f"The access token expired at {expired[1]}. Renew it before retrying.",
+    )
+
+
 class Bridge:
     def __init__(self, path, timeout):
         try:
@@ -704,7 +719,9 @@ class Bridge:
                 continue
             if message.get("id") != request_id or message.get("jsonrpc") != "2.0":
                 raise CaptureError("BRIDGE_PROTOCOL")
-            if "error" in message or not isinstance(message.get("result"), dict):
+            if "error" in message:
+                raise rejection_error(message["error"])
+            if not isinstance(message.get("result"), dict):
                 raise CaptureError("BRIDGE_PROTOCOL")
             return message["result"]
         raise CaptureError("BRIDGE_PROTOCOL")
