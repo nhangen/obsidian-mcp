@@ -282,6 +282,34 @@ register `obsidian-mcp-write` using the corresponding `OBSIDIAN_MCP_WRITE_*`
 settings. Don't give the read entry the write token. HTTP writes require a
 stable [idempotency key](#write-contract) for each intended change.
 
+### Renew an access token
+
+Tokens stop working at their expiration time. In a token's last seven days the
+server asks the assistant, at the start of each connection, to tell you when it
+expires. Read and write tokens issued together also expire together, so renew
+both.
+
+`obsidian-mcp-renew-token` runs on the server machine with the server's
+`MCP_HTTP_JWT_*` settings. It reads the current token on standard input, checks
+that this server issued it, and writes a replacement with the same subject and
+scopes. It accepts an expired token and never displays a token on a terminal.
+Replacements last 30 days; pass `--days` with a value from 1 to 365 to change
+that. Server 0.2.9 or later includes the command.
+
+From the machine running your MCP app, with the token in a private file:
+
+```bash
+token=/absolute/private/path/read.jwt
+(umask 077
+ssh mcp-host 'set -a; . /etc/obsidian-mcp/server.env; set +a; obsidian-mcp-renew-token' \
+  < "$token" > "$token.new" && mv "$token.new" "$token" || rm -f "$token.new")
+```
+
+Then reconnect the MCP client or restart its app. A running client keeps the
+token it started with. Renewing does not revoke the previous token, which works
+until its own expiration time. To revoke every token, change
+`MCP_HTTP_JWT_SECRET` and issue new ones.
+
 ## Troubleshooting
 
 | Symptom | What to check |
@@ -292,6 +320,7 @@ stable [idempotency key](#write-contract) for each intended change.
 | Checksum, bundle, or installer fails | Re-download all four matching assets into a new directory. Verify before extracting. Do not reuse a partly extracted bundle or overwrite a tampered installed release. |
 | Client exits 64 or reports `invalid configuration` | Check the exact endpoint including `/mcp`, the matching `READ` or `WRITE` settings, a readable owner-only token file (`0400` or `0600`, no symlink), and the runtime paths. Plain HTTP requires an explicit opt-in and is not for public endpoints. |
 | Connection refused or `EADDRINUSE` | Read the HTTP server log. Confirm the server is listening, the app uses the correct URL and port, and the proxy can reach the loopback listener. |
+| `Access token expired at …`, `TOKEN_EXPIRED`, or `Dynamic Client Registration rejected (HTTP 404)` | The access token ran out, or for the registration error is missing or invalid. Retrying doesn't help. [Renew the token](#renew-an-access-token), then reconnect the MCP client. |
 | HTTP 401, 403, or 404 | For 401 check the token's expiration, signature, exact issuer, and audience. For 403 check the scope, forwarded Host, and exact Origin including scheme and any nondefault port. A 404 can mean a wrong path or expired session. Reconnect before retrying reads and verify the receipt before retrying a write. |
 | No write tools | The read profile is intentional. Enable `--write` locally or configure a separate write-scoped client remotely. Restart the host after editing its registration. |
 | Saving works but automatic capture doesn't | A tools connection does not install capture hooks. Follow the relevant host guide only if you want capture and keep the current writer until you verify the new route. |
