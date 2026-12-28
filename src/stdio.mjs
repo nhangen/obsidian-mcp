@@ -345,7 +345,13 @@ async function findNotes({ query, folder }, vaultPath, signal) {
   const matches = [];
   await forEachConcurrently(files, async (path) => {
     throwIfAborted(signal);
-    const contents = await readRegularFile(path, signal, maxFileBytes, true);
+    let contents;
+    try {
+      contents = await readRegularFile(path, signal, maxFileBytes, true);
+    } catch (error) {
+      if (error?.code === "READ_FAILED") throw scanReadError("a note in this search could not be read");
+      throw error;
+    }
     if (contents === null) return;
     const loweredContents = contents.toLowerCase();
     const relativePath = relative(vaultPath, path).split("\\").join("/");

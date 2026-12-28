@@ -1433,6 +1433,24 @@ test("find_notes says a folder could not be read", { skip: process.getuid?.() ==
   }
 });
 
+test("find_notes says a note could not be inspected or read", { skip: process.getuid?.() === 0 && "root ignores file permissions" }, async (t) => {
+  const { vaultPath, find } = await findNotesIn(t);
+  await writeNotes(vaultPath, "Locked", 1, "limit_token\n");
+  const folder = join(vaultPath, "Locked");
+  const note = join(folder, "note_0.md");
+  for (const [path, mode, restored, detail] of [
+    [folder, 0o444, 0o755, "a note in this search could not be inspected"],
+    [note, 0o000, 0o644, "a note in this search could not be read"],
+  ]) {
+    await chmod(path, mode);
+    try {
+      assert.deepEqual((await find({ query: "limit_token" })).error, { code: "READ_FAILED", detail });
+    } finally {
+      await chmod(path, restored);
+    }
+  }
+});
+
 test("find_notes applies MCP_MAX_SCAN_BYTES to the total size of many notes", async (t) => {
   const { vaultPath, find } = await findNotesIn(t, { MCP_MAX_SCAN_BYTES: "20000" });
   await writeNotes(vaultPath, "Bulk", 40, "x".repeat(1000));
