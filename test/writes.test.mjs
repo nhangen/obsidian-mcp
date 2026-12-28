@@ -1342,6 +1342,10 @@ test("find_notes reports SCAN_LIMIT when vault markdown size exceeds maxScanByte
   assert.match(payload.detail, /exceeds 268435456 bytes of notes; .*MCP_MAX_SCAN_BYTES/);
 });
 
+// The standalone package test runs this suite twice more under one time limit, so
+// tests that write a lot of data run only in the main suite.
+const skipInStandaloneRun = Boolean(process.env.OBSIDIAN_MCP_STANDALONE_FIXTURE) && "too slow for the standalone package run";
+
 async function findNotesIn(t, extraEnv = {}) {
   const fixture = await createFixtureVault();
   const server = startStdioServer(fixture.configPath, extraEnv);
@@ -1383,7 +1387,7 @@ test("find_notes names the entry limit and searches a folder that fits inside it
   assert.deepEqual(await find({ query: "limit_token", folder: "Small" }), { paths: ["Small/Nested/note_0.md"] });
 });
 
-test("find_notes default entry limit covers a vault above the old 10,000 limit", { timeout: 60_000 }, async (t) => {
+test("find_notes default entry limit covers a vault above the old 10,000 limit", { timeout: 60_000, skip: skipInStandaloneRun }, async (t) => {
   const { vaultPath, find } = await findNotesIn(t);
   for (let i = 0; i < 11; i += 1) await writeNotes(vaultPath, `Bulk${i}`, 1000, "bulk\n");
   await writeNotes(vaultPath, "Small", 1, "limit_token\n");
@@ -1409,7 +1413,7 @@ test("find_notes allows exactly the byte limit", async (t) => {
   assert.equal((await find({ query: "limit_token", folder: "Edge" })).error?.code, "SCAN_LIMIT");
 });
 
-test("find_notes does not hold every matching note in memory", { timeout: 60_000 }, async (t) => {
+test("find_notes does not hold every matching note in memory", { timeout: 60_000, skip: skipInStandaloneRun }, async (t) => {
   const { vaultPath, find } = await findNotesIn(t, { NODE_OPTIONS: "--max-old-space-size=100" });
   await writeNotes(vaultPath, "Large", 200, `heap_token ${"x".repeat(1024 * 1024)}`);
 
