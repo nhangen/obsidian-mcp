@@ -4099,6 +4099,24 @@ def keeper_arguments_valid(arguments):
     return True
 
 
+def expired_token_context(event):
+    # The server rejects an expired token before it reads the request, so the
+    # outcome is known: nothing was written, and the same call can be sent again.
+    error = event.get("error") if event.get("host_tool_failed") else None
+    if not isinstance(error, str):
+        return None
+    consumer = runpy.run_path(str(BUNDLE / "bin/obsidian-mcp-capture-commit"))
+    expired = consumer["TOKEN_EXPIRED"].search(error)
+    if expired is None:
+        return None
+    return context(
+        event["hook_event_name"],
+        f"The write server's access token expired at {expired[1]}, so nothing was "
+        "saved. Do not retry yet: ask the user to renew the token and reconnect the "
+        "write MCP client, then send the same call again.",
+    )
+
+
 def observe_session(state, event):
     reconcile_in_flight_session(state)
     plan = state["session_save"]
@@ -4150,6 +4168,10 @@ def observe_session(state, event):
         )
     state.setdefault("session_request", arguments)
     state.setdefault("session_payload_digest", digest(encode(arguments)))
+    expired = None if reason else expired_token_context(event)
+    if expired:
+        state["session_in_flight"] = False
+        return expired
     try:
         success = not reason and session_receipt(event, plan)
     except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
@@ -5805,6 +5827,10 @@ def observe_commit(state, event, *, attached=False, routes=None):
             name,
             "Commit receipt did not match the prepared native call; capture remains unresolved.",
         )
+    expired = expired_token_context(event)
+    if expired:
+        pending["in_flight"] = False
+        return expired
     consumer = consumer or runpy.run_path(
         str(BUNDLE / "bin/obsidian-mcp-capture-commit")
     )

@@ -3403,6 +3403,42 @@ class ClaudePluginCaptureTest(NativeCaptureFixture):
             json.loads(path.read_text())["commits"][commit]["status"], "pending"
         )
 
+    def test_expired_token_leaves_a_save_ready_to_resend_after_renewal(self):
+        path = self.start()
+        _, _, commit = self.pending_commit()
+        error = (
+            "Error POSTing to endpoint: Access token expired at 2026-12-28T19:20:20Z. "
+            "SECRET-PROVIDER-ERROR"
+        )
+        session_event = dict(
+            tool_name="mcp__obsidian-write__obsidian_keeper_save",
+            tool_use_id="expired-session",
+            tool_input=self.session_arguments(path),
+        )
+        commit_event = self.commit_event(self.commit_arguments(path, ["A fact"]))
+        for event in (session_event, commit_event):
+            with self.subTest(tool=event["tool_name"]):
+                self.assertEqual(self.hook("PreToolUse", **event), {})
+                output = self.hook("PostToolUseFailure", **event, error=error)
+                message = output["hookSpecificOutput"]["additionalContext"]
+                self.assertIn("expired at 2026-12-28T19:20:20Z", message)
+                self.assertIn("nothing was saved", message)
+                self.assertNotIn(
+                    "SECRET-PROVIDER-ERROR", path.read_text() + json.dumps(output)
+                )
+        state = json.loads(path.read_text())
+        self.assertFalse(state.get("session_recovery"))
+        self.assertFalse(state["session_in_flight"])
+        self.assertEqual(state["disposition"], "pending")
+        pending = state["commits"][commit]
+        self.assertEqual(pending["status"], "pending")
+        self.assertFalse(pending.get("recovery"))
+        self.assertFalse(pending["in_flight"])
+        for event in (session_event, commit_event):
+            self.assertEqual(
+                self.hook("PreToolUse", **dict(event, tool_use_id="after-renewal")), {}
+            )
+
     def test_direct_commit_retry_preserves_arguments_and_requires_recovery_review(self):
         path = self.start()
         _, _, commit = self.pending_commit()
