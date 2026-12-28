@@ -1,24 +1,27 @@
 #!/usr/bin/env node
 
-import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { createServer as createHttpServer } from "node:http";
 import { WebStandardStreamableHTTPServerTransport, validateHostHeader } from "@modelcontextprotocol/server";
 import { integerSetting } from "./settings.mjs";
 import {
   childTerminationGraceMs, closeActiveChildren, createServer, helperDiagnostic, subprocessTimeoutSettings, subprocessTimeouts,
 } from "./stdio.mjs";
+import { expiryText, issuedClaims, loadTokenConfiguration } from "./token.mjs";
 
 const protocolVersions = ["2025-11-25"];
 const sessions = new Map();
 const activeRequests = new Set();
 const activeStreams = new Set();
+const expiryWarningMs = 7 * 24 * 60 * 60 * 1000;
 let pendingSessionInitializations = 0;
 
 class HttpBoundaryError extends Error {
-  constructor(status, code, message) {
+  constructor(status, code, message, rejectionReason) {
     super(message);
     this.status = status;
     this.code = code;
+    this.rejectionReason = rejectionReason;
   }
 }
 
@@ -26,29 +29,6 @@ function listSetting(name, fallback) {
   const values = (process.env[name] ?? fallback).split(",").map((value) => value.trim()).filter(Boolean);
   if (values.length === 0) throw new Error(`${name} must not be empty`);
   return values;
-}
-
-function requiredSetting(name) {
-  const value = process.env[name]?.trim();
-  if (!value) throw new Error(`${name} is required`);
-  return value;
-}
-
-function validateJwtSecret(secret) {
-  if (Buffer.byteLength(secret, "utf8") < 32) {
-    throw new Error("MCP_HTTP_JWT_SECRET must be at least 32 bytes");
-  }
-  const placeholderSecrets = new Set([
-    "<generate-secret-using-openssl-rand-hex-32>",
-    "your-32-byte-secret-here-0123456789",
-    "change-me-please-secret-0123456789",
-    "example-secret-key-32-bytes-long",
-    "placeholder-secret-key-value-here",
-  ]);
-  if (placeholderSecrets.has(secret.toLowerCase())) {
-    throw new Error("MCP_HTTP_JWT_SECRET must not use an example or placeholder secret; generate a cryptographically secure secret (e.g. openssl rand -hex 32)");
-  }
-  return secret;
 }
 
 function loadHttpConfiguration() {
@@ -63,15 +43,12 @@ function loadHttpConfiguration() {
     }
     return parsed.origin;
   });
-  const jwtSecret = validateJwtSecret(requiredSetting("MCP_HTTP_JWT_SECRET"));
   return {
     bind,
     port,
     allowedHosts,
     allowedOrigins,
-    jwtSecret,
-    jwtIssuer: requiredSetting("MCP_HTTP_JWT_ISSUER"),
-    jwtAudience: requiredSetting("MCP_HTTP_JWT_AUDIENCE"),
+    ...loadTokenConfiguration(),
     maxBodyBytes: integerSetting("MCP_HTTP_MAX_BODY_BYTES", 1024 * 1024, 1, 64 * 1024 * 1024),
     maxResponseBytes: integerSetting("MCP_HTTP_MAX_RESPONSE_BYTES", 1024 * 1024, 1024, 64 * 1024 * 1024),
     concurrencyLimit: integerSetting("MCP_HTTP_CONCURRENCY_LIMIT", 16, 1, 1024),
@@ -167,20 +144,12 @@ function validateTransportBoundary(req, configuration) {
   }
   const requestUrl = new URL(req.url ?? "/", `http://${req.headers.host}`);
   if (requestUrl.search) throw new HttpBoundaryError(400, -32600, "Query strings are not allowed");
+  // MCP clients answer a 401 by trying OAuth registration here, and show only this reply.
+  if (requestUrl.pathname === "/register") {
+    throw new HttpBoundaryError(404, -32601, "This server uses fixed access tokens, not OAuth sign-in. The client's token is missing, invalid, or expired: replace it, then reconnect this MCP client.");
+  }
   if (requestUrl.pathname !== "/mcp") throw new HttpBoundaryError(404, -32601, "Not found");
   return requestUrl;
-}
-
-function decodeJwtSegment(segment) {
-  const bytes = decodeBase64url(segment);
-  return JSON.parse(bytes.toString("utf8"));
-}
-
-function decodeBase64url(segment) {
-  if (!/^[A-Za-z0-9_-]+$/.test(segment)) throw new Error("invalid token");
-  const bytes = Buffer.from(segment, "base64url");
-  if (bytes.toString("base64url") !== segment) throw new Error("invalid token");
-  return bytes;
 }
 
 function validateToken(req, configuration) {
@@ -189,20 +158,19 @@ function validateToken(req, configuration) {
     throw new HttpBoundaryError(401, -32001, "Unauthorized");
   }
   const token = authorization.slice("Bearer ".length);
-  const parts = token.split(".");
-  if (parts.length !== 3 || parts.some((part) => part.length === 0)) {
-    throw new HttpBoundaryError(401, -32001, "Unauthorized");
-  }
   try {
-    const header = decodeJwtSegment(parts[0]);
-    const claims = decodeJwtSegment(parts[1]);
-    if (header?.alg !== "HS256" || (header.typ !== undefined && header.typ !== "JWT")) throw new Error("invalid token");
-    const expected = createHmac("sha256", configuration.jwtSecret).update(`${parts[0]}.${parts[1]}`).digest();
-    const actual = decodeBase64url(parts[2]);
-    if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) throw new Error("invalid token");
+    const claims = issuedClaims(token, configuration);
     const now = Math.floor(Date.now() / 1000);
-    if (claims?.iss !== configuration.jwtIssuer || claims?.aud !== configuration.jwtAudience) throw new Error("invalid token");
-    if (!Number.isSafeInteger(claims?.exp) || claims.exp <= now) throw new Error("invalid token");
+    if (!Number.isSafeInteger(claims.exp)) throw new Error("invalid token");
+    if (claims.exp <= now) {
+      const expiredAt = expiryText(claims.exp);
+      if (!expiredAt) throw new Error("invalid token");
+      throw new HttpBoundaryError(
+        401, -32001,
+        `Access token expired at ${expiredAt}. Retrying will not help: renew the token, then reconnect this MCP client.`,
+        "token-expired",
+      );
+    }
     if (claims.nbf !== undefined && (!Number.isSafeInteger(claims.nbf) || claims.nbf > now)) throw new Error("invalid token");
     const scopes = Array.isArray(claims.scope)
       ? claims.scope.filter((scope) => typeof scope === "string")
@@ -381,6 +349,11 @@ function scheduleSessionClose(session, configuration, reason) {
   logSession({ action: "transport-disconnect", session, configuration, reason });
 }
 
+function expiryWarning(expiresAt) {
+  if (expiresAt - Date.now() > expiryWarningMs) return undefined;
+  return `This connection's access token expires at ${expiryText(expiresAt / 1000)}. Tell the user now so they can renew it: after that time every call fails until the token is renewed and this MCP client reconnects.`;
+}
+
 function createSession(configuration, auth) {
   let session;
   const transport = new WebStandardStreamableHTTPServerTransport({
@@ -413,7 +386,7 @@ function createSession(configuration, auth) {
     closed: false,
     closeReason: undefined,
     closeLogged: false,
-    server: createServer({ supportedProtocolVersions: protocolVersions, scopes: auth.scopes, requireWriteIdempotency: true, publicHelperDetail }),
+    server: createServer({ supportedProtocolVersions: protocolVersions, scopes: auth.scopes, requireWriteIdempotency: true, publicHelperDetail, instructions: expiryWarning(auth.expiresAt) }),
     transport,
   };
   return session;
@@ -724,6 +697,7 @@ async function handleRequest(req, res, configuration) {
     if (provisionalSession && !provisionalSession.id) await closeSession(provisionalSession, configuration, "initialize-failed");
   } catch (error) {
     status = error instanceof HttpBoundaryError ? error.status : 500;
+    if (error?.rejectionReason) summary = { ...summary, rejectionReason: error.rejectionReason };
     if (provisionalSession && !provisionalSession.id) await closeSession(provisionalSession, configuration, "initialize-failed");
     if (!res.headersSent) await sendBoundaryError(error, res);
     else res.end();

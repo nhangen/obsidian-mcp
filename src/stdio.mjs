@@ -1367,7 +1367,7 @@ function advertisedInputSchema(schema) {
   };
 }
 
-export function createServer({ supportedProtocolVersions = protocolVersions, scopes = ["vault:read", "repo:read"], requireWriteIdempotency = false, publicHelperDetail, shutdownSignal } = {}) {
+export function createServer({ supportedProtocolVersions = protocolVersions, scopes = ["vault:read", "repo:read"], requireWriteIdempotency = false, publicHelperDetail, shutdownSignal, instructions } = {}) {
   const helperSignal = (signal) => shutdownSignal ? AbortSignal.any([signal, shutdownSignal]) : signal;
   const configuration = loadConfiguration();
   const publicError = (error) => {
@@ -1379,7 +1379,7 @@ export function createServer({ supportedProtocolVersions = protocolVersions, sco
   const availableScopes = new Set(scopes);
   const server = new McpServer(
     { name: "claude-obsidian-mcp", version: packageVersion },
-    { capabilities: { tools: {}, resources: { listChanged: false }, prompts: { listChanged: false } }, supportedProtocolVersions },
+    { capabilities: { tools: {}, resources: { listChanged: false }, prompts: { listChanged: false } }, supportedProtocolVersions, instructions },
   );
   if (availableScopes.has("vault:read")) server.registerTool(
     "obsidian_find_notes",

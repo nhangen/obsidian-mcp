@@ -1,6 +1,6 @@
 {
   "name": "@nhangen/obsidian-mcp",
-  "version": "0.2.8",
+  "version": "0.2.9",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -33,7 +33,8 @@
   "bin": {
     "obsidian-mcp": "dist/stdio.mjs",
     "claude-obsidian-mcp": "dist/stdio.mjs",
-    "claude-obsidian-mcp-http": "dist/http.mjs"
+    "claude-obsidian-mcp-http": "dist/http.mjs",
+    "obsidian-mcp-renew-token": "dist/renew-token.mjs"
   },
   "publishConfig": {
     "access": "public"

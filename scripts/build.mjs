@@ -70,6 +70,7 @@ await writeFile(stdio.path, stdio.contents);
 await chmod(stdio.path, 0o755);
 await chmod(join(outputRoot, "stdio.mjs"), 0o755);
 await chmod(join(outputRoot, "http.mjs"), 0o755);
+await chmod(join(outputRoot, "renew-token.mjs"), 0o755);
 
 if (sourceCommit !== null) {
   if (git("rev-parse", "HEAD") !== sourceCommit) {
