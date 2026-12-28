@@ -1383,6 +1383,13 @@ test("find_notes names the entry limit and searches a folder that fits inside it
   assert.deepEqual(await find({ query: "limit_token", folder: "Small" }), { paths: ["Small/Nested/note_0.md"] });
 });
 
+test("find_notes does not hold every matching note in memory", { timeout: 60_000 }, async (t) => {
+  const { vaultPath, find } = await findNotesIn(t, { NODE_OPTIONS: "--max-old-space-size=100" });
+  await writeNotes(vaultPath, "Large", 200, `heap_token ${"x".repeat(1024 * 1024)}`);
+
+  assert.equal((await find({ query: "heap_token" })).paths?.length, 5);
+});
+
 test("find_notes applies MCP_MAX_SCAN_BYTES to the total size of many notes", async (t) => {
   const { vaultPath, find } = await findNotesIn(t, { MCP_MAX_SCAN_BYTES: "20000" });
   await writeNotes(vaultPath, "Bulk", 40, "x".repeat(1000));

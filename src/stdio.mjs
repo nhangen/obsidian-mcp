@@ -320,7 +320,8 @@ async function enforceScanBytes(files, signal) {
 function preview(contents, terms) {
   const lines = contents.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
   const relevant = lines.find((line) => terms.some((term) => line.toLowerCase().includes(term)));
-  return (relevant || lines[0] || "").slice(0, maxPreviewLength);
+  // A slice can keep the whole note in memory, so copy the text out of it.
+  return Buffer.from((relevant || lines[0] || "").slice(0, maxPreviewLength)).toString();
 }
 
 async function findNotes({ query, folder }, vaultPath, signal) {
