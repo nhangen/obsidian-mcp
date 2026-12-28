@@ -1283,7 +1283,7 @@ test("find_notes ignores hidden and build directories and non-markdown entries (
 
 test("find_notes scans notes successfully when non-markdown asset count exceeds maxScanEntries (#59)", async (t) => {
   const { root, vaultPath, configPath } = await createFixtureVault();
-  const server = startStdioServer(configPath);
+  const server = startStdioServer(configPath, { MCP_MAX_SCAN_ENTRIES: "50" });
   t.after(async () => {
     await stopChild(server.child);
     await rm(root, { recursive: true, force: true });
@@ -1293,7 +1293,7 @@ test("find_notes scans notes successfully when non-markdown asset count exceeds 
 
   await mkdir(join(vaultPath, "Assets"), { recursive: true });
   const assetWrites = [];
-  for (let i = 0; i < 10005; i++) {
+  for (let i = 0; i < 100; i++) {
     assetWrites.push(writeFile(join(vaultPath, "Assets", `asset_${i}.png`), ""));
   }
   await Promise.all(assetWrites);
@@ -1323,7 +1323,7 @@ test("find_notes reports SCAN_LIMIT when vault markdown size exceeds maxScanByte
 
   const hugeNote = join(vaultPath, "Projects", "Huge.md");
   const handle = await open(hugeNote, "w");
-  await handle.truncate(65 * 1024 * 1024);
+  await handle.truncate(257 * 1024 * 1024);
   await handle.close();
 
   await server.request({
@@ -1339,7 +1339,106 @@ test("find_notes reports SCAN_LIMIT when vault markdown size exceeds maxScanByte
   assert.equal(result.result.isError, true);
   const payload = JSON.parse(result.result.content[0].text);
   assert.equal(payload.code, "SCAN_LIMIT");
-  assert.match(payload.detail, /vault scan limit exceeded/);
+  assert.match(payload.detail, /exceeds 268435456 bytes of notes; .*MCP_MAX_SCAN_BYTES/);
+});
+
+async function findNotesIn(t, extraEnv = {}) {
+  const fixture = await createFixtureVault();
+  const server = startStdioServer(fixture.configPath, extraEnv);
+  t.after(async () => {
+    await stopChild(server.child);
+    await rm(fixture.root, { recursive: true, force: true });
+  });
+  await server.request({
+    jsonrpc: "2.0", id: 1, method: "initialize",
+    params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "test", version: "1.0" } },
+  }, 1);
+  server.notification({ jsonrpc: "2.0", method: "notifications/initialized" });
+  let id = 1;
+  const find = async (args) => {
+    id += 1;
+    const { result } = await server.request({
+      jsonrpc: "2.0", id, method: "tools/call", params: { name: "obsidian_find_notes", arguments: args },
+    }, id);
+    return result.isError
+      ? { error: JSON.parse(result.content[0].text) }
+      : { paths: result.structuredContent.matches.map((match) => match.path).sort() };
+  };
+  return { ...fixture, find };
+}
+
+async function writeNotes(vaultPath, folder, count, contents) {
+  await mkdir(join(vaultPath, folder), { recursive: true });
+  await Promise.all(Array.from({ length: count }, (_, i) => writeFile(join(vaultPath, folder, `note_${i}.md`), contents, "utf8")));
+}
+
+test("find_notes names the entry limit and searches a folder that fits inside it", async (t) => {
+  const { vaultPath, find } = await findNotesIn(t, { MCP_MAX_SCAN_ENTRIES: "40" });
+  await writeNotes(vaultPath, "Bulk", 60, "bulk\n");
+  await writeNotes(vaultPath, "Small/Nested", 1, "limit_token\n");
+
+  const { error } = await find({ query: "limit_token" });
+  assert.equal(error.code, "SCAN_LIMIT");
+  assert.match(error.detail, /more than 40 folders and notes; .*folder.*MCP_MAX_SCAN_ENTRIES/);
+  assert.deepEqual(await find({ query: "limit_token", folder: "Small" }), { paths: ["Small/Nested/note_0.md"] });
+});
+
+test("find_notes applies MCP_MAX_SCAN_BYTES to the total size of many notes", async (t) => {
+  const { vaultPath, find } = await findNotesIn(t, { MCP_MAX_SCAN_BYTES: "20000" });
+  await writeNotes(vaultPath, "Bulk", 40, "x".repeat(1000));
+  await writeNotes(vaultPath, "Small", 1, "limit_token\n");
+
+  const { error } = await find({ query: "limit_token" });
+  assert.equal(error.code, "SCAN_LIMIT");
+  assert.match(error.detail, /exceeds 20000 bytes of notes; .*MCP_MAX_SCAN_BYTES/);
+  assert.deepEqual(await find({ query: "limit_token", folder: "Small" }), { paths: ["Small/note_0.md"] });
+});
+
+test("find_notes folder excludes sibling folders, including ones sharing its prefix", async (t) => {
+  const { vaultPath, find } = await findNotesIn(t);
+  for (const folder of ["Scope", "Scope/Deep", "Scope Other", "Elsewhere"]) await writeNotes(vaultPath, folder, 1, "scope_token\n");
+
+  assert.equal((await find({ query: "scope_token" })).paths.length, 4);
+  assert.deepEqual(await find({ query: "scope_token", folder: "Scope" }), { paths: ["Scope/Deep/note_0.md", "Scope/note_0.md"] });
+  assert.deepEqual(await find({ query: "scope_token", folder: "Scope/Deep" }), { paths: ["Scope/Deep/note_0.md"] });
+});
+
+test("find_notes folder cannot leave the vault or reach folders the search skips", async (t) => {
+  const { root, vaultPath, find } = await findNotesIn(t);
+  await writeNotes(root, "outside", 1, "secret_token\n");
+  await writeNotes(vaultPath, ".trash", 1, "secret_token\n");
+  await writeNotes(vaultPath, "Code/node_modules/pkg", 1, "secret_token\n");
+  await writeNotes(vaultPath, "Real/Deep", 1, "secret_token\n");
+  await symlink(join(root, "outside"), join(vaultPath, "Escape"));
+  await symlink(join(vaultPath, "Real"), join(vaultPath, "Alias"));
+  await writeFile(join(vaultPath, "Plain.md"), "secret_token\n", "utf8");
+
+  for (const folder of ["..", "../outside", "Real/../../outside", join(root, "outside"), "Real\\Deep", " "]) {
+    assert.equal((await find({ query: "secret_token", folder })).error?.code, "INVALID_INPUT", folder);
+  }
+  for (const folder of ["Escape", "Alias", "Alias/Deep", ".trash", "Code/node_modules", "Code/node_modules/pkg", "Plain.md", "Missing"]) {
+    const { error } = await find({ query: "secret_token", folder });
+    assert.equal(error?.code, "PATH_INVALID", folder);
+    assert.match(error.detail, /^folder /, folder);
+  }
+});
+
+test("stdio rejects malformed and out-of-range scan limits", { timeout: 60_000 }, async (t) => {
+  const { root, configPath } = await createFixtureVault();
+  const children = [];
+  t.after(async () => {
+    for (const child of children) await stopChild(child);
+    await rm(root, { recursive: true, force: true });
+  });
+  for (const [name, tooLarge] of [["MCP_MAX_SCAN_ENTRIES", "1000001"], ["MCP_MAX_SCAN_BYTES", "4294967297"]]) {
+    for (const [value, message] of [["10k", "must be an integer"], ["0", "is outside its allowed range"], [tooLarge, "is outside its allowed range"]]) {
+      const server = startStdioServer(configPath, { [name]: value });
+      children.push(server.child);
+      const [code] = await closeWithin(server.child, 5_000, `${name}=${value}`);
+      assert.notEqual(code, 0, `${name}=${value}`);
+      assert.match(server.stderr(), new RegExp(`${name} ${message}`), `${name}=${value}`);
+    }
+  }
 });
 
 test("stdio writes fail with a structured configuration error when daily_path is missing or invalid", async (t) => {

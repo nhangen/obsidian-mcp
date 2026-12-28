@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "contractVersion": "0.1.4",
+  "contractVersion": "0.1.5",
   "protocol": {
     "sdk": "@modelcontextprotocol/server@2.0.0",
     "modernRevision": "2026-07-28",
@@ -50,8 +50,8 @@
     "toolOutputBytes": 65536,
     "subprocessTimeoutMs": 5000,
     "maxRepositoryPathCharacters": 4096,
-    "maxScanEntries": 10000,
-    "maxScanBytes": 67108864,
+    "maxScanEntries": 50000,
+    "maxScanBytes": 268435456,
     "maxResourceBytes": 65536,
     "httpRequestBodyBytesDefault": 1048576,
     "httpResponseBytesDefault": 1048576,
@@ -76,7 +76,8 @@
         "additionalProperties": false,
         "required": ["query"],
         "properties": {
-          "query": { "type": "string", "minLength": 1, "maxLength": 240, "pattern": "\\S" }
+          "query": { "type": "string", "minLength": 1, "maxLength": 240, "pattern": "\\S" },
+          "folder": { "type": "string", "minLength": 1, "maxLength": 1024, "pattern": "^(?!\\.{1,2}(?:\\/|$))[^\\\\/\\u0000-\\u001F\\u007F]+(?:\\/(?!\\.{1,2}(?:\\/|$))[^\\\\/\\u0000-\\u001F\\u007F]+)*$" }
         }
       },
       "resultSchema": {
@@ -100,7 +101,7 @@
         }
       },
       "idempotency": "not-required-read-only",
-      "errors": ["INVALID_INPUT", "READ_FAILED", "SCAN_LIMIT", "SUBPROCESS_TIMEOUT", "SUBPROCESS_OUTPUT_LIMIT"]
+      "errors": ["INVALID_INPUT", "PATH_INVALID", "READ_FAILED", "SCAN_LIMIT", "SUBPROCESS_TIMEOUT", "SUBPROCESS_OUTPUT_LIMIT"]
     },
     "obsidian_commit_meta": {
       "status": "mvp",

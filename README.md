@@ -645,6 +645,17 @@ retryable. Their recovery action requires manual verification of
 If `recovery.required` remains true, follow its action before changing the key
 or editing affected files manually.
 
+`obsidian_find_notes` reads every note it covers on each call. Pass the optional
+`folder` (a vault-relative path such as `Projects/Example`) to search one folder
+and its subfolders; hidden folders, build folders such as `node_modules`, and
+symlinks are never searched. A search that covers more than
+`MCP_MAX_SCAN_ENTRIES` folders and notes (default 50000, maximum 1000000) or
+`MCP_MAX_SCAN_BYTES` bytes of notes (default 268435456, maximum 4294967296)
+fails with `SCAN_LIMIT`, and the message names the setting to raise. An invalid
+value stops the server at startup. Over HTTP the search must also finish within
+`MCP_HTTP_REQUEST_TIMEOUT_MS`, so on a slow disk prefer `folder` to a higher
+limit.
+
 Each write runs the keeper under a per-call-type subprocess cap:
 `MCP_KEEPER_SAVE_TIMEOUT_MS` (default 25000) for `obsidian_keeper_save`, which
 also reconciles the folder INDEX, `MCP_DAILY_APPEND_TIMEOUT_MS` (default 10000)

@@ -77,7 +77,7 @@ With the single local `obsidian` entry, allow `"obsidian_obsidian_keeper_save": 
 
 ## Supported Workflows
 
-- **Bounded Search**: Call `obsidian_find_notes` with `{ "query": "..." }` to find up to 5 matching note snippets.
+- **Bounded Search**: Call `obsidian_find_notes` with `{ "query": "..." }` to find up to 5 matching note snippets. Add `"folder": "Projects/Example"` to search one folder.
 - **Published Resources**: Read `obsidian://taxonomy`, `obsidian://daily/{date}`, `obsidian://librarian`, and `obsidian://pending`.
 - **Commit Metadata**: Read sanitized git commit information via `obsidian_commit_meta`.
 - **Guarded Note Writes**: Save notes with `obsidian_keeper_save` using an idempotency key.
