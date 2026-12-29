@@ -1,11 +1,11 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "contractVersion": "0.1.5",
+  "contractVersion": "0.1.6",
   "protocol": {
-    "sdk": "@modelcontextprotocol/server@2.0.0",
+    "sdk": "@modelcontextprotocol/server@2.4.0",
     "modernRevision": "2026-07-28",
     "compatibilityRevisions": ["2025-11-25"],
-    "node": ">=20",
+    "node": ">=22",
     "transports": {
       "mvp": ["stdio", "streamable-http"],
       "planned": [],
@@ -49,6 +49,9 @@
     "previewCharacters": 240,
     "toolOutputBytes": 65536,
     "subprocessTimeoutMs": 5000,
+    "commitMetaTimeoutMsDefault": 5000,
+    "keeperSaveTimeoutMsDefault": 25000,
+    "dailyAppendTimeoutMsDefault": 10000,
     "maxRepositoryPathCharacters": 4096,
     "maxScanEntries": 50000,
     "maxScanBytes": 268435456,
@@ -101,7 +104,7 @@
         }
       },
       "idempotency": "not-required-read-only",
-      "errors": ["INVALID_INPUT", "PATH_INVALID", "READ_FAILED", "SCAN_LIMIT", "SUBPROCESS_TIMEOUT", "SUBPROCESS_OUTPUT_LIMIT"]
+      "errors": ["INVALID_INPUT", "PATH_INVALID", "READ_FAILED", "SCAN_LIMIT", "SUBPROCESS_TIMEOUT", "SUBPROCESS_OUTPUT_LIMIT", "CANCELLED"]
     },
     "obsidian_commit_meta": {
       "status": "mvp",
@@ -139,7 +142,7 @@
         }
       },
       "idempotency": "not-required-read-only",
-      "errors": ["INVALID_INPUT", "PATH_INVALID", "METADATA_INCOMPLETE", "READ_FAILED", "SUBPROCESS_TIMEOUT", "SUBPROCESS_OUTPUT_LIMIT"]
+      "errors": ["INVALID_INPUT", "PATH_INVALID", "CONFIG_INVALID", "METADATA_INCOMPLETE", "READ_FAILED", "SUBPROCESS_TIMEOUT", "SUBPROCESS_OUTPUT_LIMIT", "CANCELLED"]
     },
     "obsidian_keeper_save": {
       "status": "mvp",
@@ -177,8 +180,8 @@
         "required": ["status", "request_id", "idempotency_key", "path", "affected_paths", "warnings", "recovery", "error_code", "retryable"],
         "properties": {
           "status": { "type": "string", "enum": ["committed", "skipped", "conflict", "partial", "failed"] },
-          "request_id": { "type": "string" },
-          "idempotency_key": { "type": "string" },
+          "request_id": { "type": "string", "minLength": 1, "maxLength": 240 },
+          "idempotency_key": { "type": "string", "maxLength": 240 },
           "path": { "type": "string" },
           "affected_paths": { "type": "array", "items": { "type": "string" } },
           "warnings": { "type": "array", "items": { "type": "string" } },
@@ -227,8 +230,8 @@
         "required": ["status", "request_id", "idempotency_key", "path", "affected_paths", "warnings", "recovery", "error_code", "retryable"],
         "properties": {
           "status": { "type": "string", "enum": ["committed", "skipped", "conflict", "partial", "failed"] },
-          "request_id": { "type": "string" },
-          "idempotency_key": { "type": "string" },
+          "request_id": { "type": "string", "minLength": 1, "maxLength": 240 },
+          "idempotency_key": { "type": "string", "maxLength": 240 },
           "path": { "type": "string" },
           "affected_paths": { "type": "array", "items": { "type": "string" } },
           "warnings": { "type": "array", "items": { "type": "string" } },

@@ -4,9 +4,11 @@ import { test } from "node:test";
 
 const contract = JSON.parse(await readFile(new URL("../contract.json", import.meta.url), "utf8"));
 const fixtures = JSON.parse(await readFile(new URL("./fixtures/contract-fixtures.json", import.meta.url), "utf8"));
+const packageManifest = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
 
 test("pins the MCP protocol and transport boundary", () => {
-  assert.equal(contract.protocol.sdk, "@modelcontextprotocol/server@2.0.0");
+  assert.equal(contract.protocol.sdk, `@modelcontextprotocol/server@${packageManifest.dependencies["@modelcontextprotocol/server"]}`);
+  assert.equal(contract.protocol.node, packageManifest.engines.node);
   assert.equal(contract.protocol.modernRevision, "2026-07-28");
   assert.deepEqual(contract.protocol.compatibilityRevisions, ["2025-11-25"]);
   assert.deepEqual(contract.protocol.transports.mvp, ["stdio", "streamable-http"]);
@@ -93,8 +95,38 @@ test("pins tool surface including write tools", () => {
   assert.ok(contract.tools.obsidian_keeper_save.errors.includes("KEEPER_PROTOCOL_ERROR"));
   assert.ok(contract.tools.obsidian_keeper_save.errors.includes("SUBPROCESS_OUTPUT_LIMIT"));
   assert.ok(contract.tools.obsidian_daily_append.errors.includes("CONFIG_INVALID"));
+  assert.ok(contract.tools.obsidian_commit_meta.errors.includes("CONFIG_INVALID"));
+  assert.ok(contract.tools.obsidian_commit_meta.errors.includes("CANCELLED"));
+  assert.ok(contract.tools.obsidian_find_notes.errors.includes("CANCELLED"));
+  assert.equal(contract.limits.commitMetaTimeoutMsDefault, 5000);
+  assert.equal(contract.limits.keeperSaveTimeoutMsDefault, 25000);
+  assert.equal(contract.limits.dailyAppendTimeoutMsDefault, 10000);
   assert.equal(contract.tools.obsidian_daily_append.inputSchema.properties.skip_if_hash.minLength, 7);
   assert.deepEqual(fixtures.toolCalls.map(({ name }) => name), Object.keys(contract.tools));
+});
+
+test("validates contract fixtures against contract result and error schemas", () => {
+  const knownErrors = new Set(contract.errors.codes);
+  for (const call of fixtures.toolCalls) {
+    const schema = contract.tools[call.name].resultSchema;
+    assert.ok(call.result && typeof call.result === "object" && !Array.isArray(call.result), `${call.name} fixture result must be an object`);
+    const keys = Object.keys(call.result);
+    for (const req of schema.required) {
+      assert.ok(keys.includes(req), `${call.name} fixture result missing required field ${req}`);
+    }
+    if (schema.additionalProperties === false) {
+      for (const key of keys) {
+        assert.ok(key in schema.properties, `${call.name} fixture result has unexpected field ${key}`);
+      }
+    }
+    for (const req of contract.tools[call.name].inputSchema.required) {
+      assert.ok(req in call.arguments, `${call.name} fixture arguments missing required field ${req}`);
+    }
+  }
+  for (const err of fixtures.errors) {
+    assert.equal(err.isError, true);
+    assert.ok(knownErrors.has(err.code), `fixture error ${err.code} must exist in contract.errors.codes`);
+  }
 });
 
 test("pins read prompts and released write status", () => {

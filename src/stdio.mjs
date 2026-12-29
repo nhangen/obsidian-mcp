@@ -653,7 +653,7 @@ function writeRequestFallback(toolName, args, configuration) {
     ? values.idempotency_key
     : "";
   if (toolName === "obsidian_keeper_save") {
-    const target = normalizedKeeperSaveTarget(values.title, values.folder_hint);
+    const target = normalizedKeeperSaveTarget(values.title, values.folder_hint || values.target);
     const linked = target && typeof values.session_link_date === "string" && isCalendarDate(values.session_link_date) && configuration.dailyPath
       ? [`${configuration.dailyPath}/${values.session_link_date}.md`]
       : [];
@@ -717,8 +717,8 @@ function compatibleKeeperExit(code, outcome) {
 }
 
 // Progress markers: `keeper-progress <token>: <event>` lines on the keeper's
-// stderr (see keeper_progress in scripts/keeper). tests/keeper-progress.sh is
-// the protocol contract; this parser must accept exactly what it pins. Steps
+// stderr (see keeper_progress in helpers/keeper). test/keeper-outcomes.test.mjs
+// verifies this parser against the emitted marker format. Steps
 // are named the way a caller recognizes them; a step this adapter does not
 // know is reported by its raw name. The daily link is pending only when the
 // save passed session_link_date, and the idempotency record is the implicit

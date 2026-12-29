@@ -62,7 +62,7 @@ const { outputFiles: [stdio] } = await build({
   bundle: true,
   format: "esm",
   platform: "node",
-  target: "node20",
+  target: "node22",
   write: false,
 });
 
