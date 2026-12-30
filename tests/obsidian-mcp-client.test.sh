@@ -84,12 +84,18 @@ manifest = json.loads(pathlib.Path(sys.argv[1]).read_text())
 contract_bytes = pathlib.Path(sys.argv[2]).read_bytes()
 assert manifest["bundleVersion"] == 1
 assert manifest["mcpRemotePackage"] == "mcp-remote@0.14.3"
+readme = pathlib.Path(sys.argv[3]).read_text()
 documented_release = re.search(
     r"^The standalone server release is \[([^\]]+)\]\(https://github\.com/nhangen/obsidian-mcp/releases/tag/\1\)",
-    pathlib.Path(sys.argv[3]).read_text(), re.MULTILINE,
+    readme, re.MULTILINE,
 )
 assert documented_release, "standalone server release missing from the root README"
 assert manifest["pinnedServer"]["release"] == documented_release.group(1), "default capture pin differs from the documented server"
+releases = r"https://github\.com/nhangen/obsidian-mcp/releases"
+client_link = re.search(rf"\[client release\]\({releases}/tag/(client-v[\d.]+)\)", readme)
+client_url = re.search(rf"^release={releases}/download/(client-v[\d.]+)$", readme, re.MULTILINE)
+assert client_link and client_url, "client release link or download URL missing from the quickstart"
+assert client_link.group(1) == client_url.group(1), "quickstart client release link and download URL differ"
 assert manifest["pinnedServer"]["contractVersion"] == "0.1.6"
 assert len(manifest["pinnedServer"]["contractSha256"]) == 64
 assert hashlib.sha256(contract_bytes).hexdigest() == manifest["pinnedServer"]["contractSha256"]
