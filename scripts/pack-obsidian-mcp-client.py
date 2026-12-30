@@ -198,12 +198,12 @@ def server_reference(catalog: dict, contract_bytes: bytes) -> dict[str, str]:
     version = tag.removeprefix("mcp-v")
     if not version:
         fail(f"catalog release.tag is missing a version suffix: {tag!r}")
+    releases_url = f"https://github.com/{contract_pin.get('repository')}/releases"
     release_url = release.get("url")
-    if not isinstance(release_url, str) or not release_url.endswith(
-        f"/releases/tag/{tag}"
-    ):
+    if release_url != f"{releases_url}/tag/{tag}":
         fail(
-            f"catalog release.url does not match release.tag {tag!r}: "
+            f"catalog release.url does not match contract.repository and "
+            f"release.tag {tag!r}: "
             f"{release_url!r}"
         )
     for field, suffix in (("asset", "tgz"), ("metadata", "release.json")):
@@ -218,12 +218,10 @@ def server_reference(catalog: dict, contract_bytes: bytes) -> dict[str, str]:
                 f"{tag!r}: expected {expected_name!r}, got {name!r}"
             )
         url = entry.get("url")
-        if not isinstance(url, str) or not url.endswith(
-            f"/releases/download/{tag}/{name}"
-        ):
+        if url != f"{releases_url}/download/{tag}/{name}":
             fail(
-                f"catalog release.{field}.url does not match release.tag "
-                f"{tag!r} and {field}.name {name!r}: {url!r}"
+                f"catalog release.{field}.url does not match "
+                f"contract.repository, release.tag {tag!r} and {field}.name {name!r}: {url!r}"
             )
     return {
         "release": tag,
