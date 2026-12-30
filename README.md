@@ -188,13 +188,13 @@ unset MCP_HTTP_JWT_SECRET
 
 ### 2. Install the published portable client
 
-Download from the [client release](https://github.com/nhangen/obsidian-mcp/releases/tag/client-v0.3.8)
+Download from the [client release](https://github.com/nhangen/obsidian-mcp/releases/tag/client-v0.3.11)
 on the machine running your MCP app. Use the installer and checksum manifest
 from the same HTTPS release page, not from inside the archive being verified.
 
 ```bash
 downloads="$(mktemp -d /tmp/obsidian-mcp-client.XXXXXXXX)"
-release=https://github.com/nhangen/obsidian-mcp/releases/download/client-v0.3.8
+release=https://github.com/nhangen/obsidian-mcp/releases/download/client-v0.3.11
 for asset in obsidian-mcp-client.tgz obsidian-mcp-client-install obsidian-mcp-client.release.json obsidian-mcp-client.sha256; do
   curl -fSLo "$downloads/$asset" "$release/$asset" || { echo "Download failed: $asset" >&2; break; }
 done
