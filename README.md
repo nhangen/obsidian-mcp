@@ -390,7 +390,7 @@ The server is usable through standard MCP without the plugin.
 
 ## Shared runtime for integrations
 
-The standalone server release is [mcp-v0.2.9](https://github.com/nhangen/obsidian-mcp/releases/tag/mcp-v0.2.9).
+The standalone server release is [mcp-v0.2.10](https://github.com/nhangen/obsidian-mcp/releases/tag/mcp-v0.2.10).
 The portable client pins that release.
 The public portable client source is in [`packages/client`](https://github.com/nhangen/obsidian-mcp/blob/master/packages/client/README.md),
 including the pinned bridge, lifecycle installer, optional isolated Codex capture,
