@@ -15,8 +15,7 @@ index_state_file() {
 
 # The helpers from here to vault_index_is_owned answer one note at a time.
 # vault_index_plan/apply answer the same questions in batch; these remain for
-# vault_index_coverage_check, the librarian, and the per-note test oracle in
-# tests/vault-index-batch.sh, which pins the batch to them.
+# vault_index_coverage_check and the librarian.
 state_last_reconciled() {
   [ -f "$1" ] || return 0
   sed -n 's/^# last_reconciled://p' "$1" | head -1
