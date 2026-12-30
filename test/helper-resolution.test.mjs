@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHmac } from "node:crypto";
-import { copyFile, mkdir, mkdtemp, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
 import { stopChild } from "./helpers/child.mjs";
 
 const packageRoot = resolve(dirname(new URL(import.meta.url).pathname), "..");
+const contract = JSON.parse(await readFile(join(packageRoot, "contract.json"), "utf8"));
 const distRoot = join(packageRoot, "dist");
 const secret = "0123456789abcdef0123456789abcdef";
 const issuer = "https://issuer.example";
@@ -386,6 +387,7 @@ for (const missing of ["commit-meta.sh", "lib/commit-capture-parse.sh"]) {
     const payload = JSON.parse(response.result.content[0].text);
     const expectedPath = layout.expectedHelper(missing);
     assert.equal(payload.code, "CONFIG_INVALID");
+    assert.ok(contract.tools.obsidian_commit_meta.errors.includes(payload.code), `${payload.code} is not declared in contract.json`);
     assert.ok(payload.detail?.includes(expectedPath), `expected ${expectedPath} in ${payload.detail}`);
   });
 }

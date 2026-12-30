@@ -48,7 +48,6 @@
     "searchResults": 5,
     "previewCharacters": 240,
     "toolOutputBytes": 65536,
-    "subprocessTimeoutMs": 5000,
     "commitMetaTimeoutMsDefault": 5000,
     "keeperSaveTimeoutMsDefault": 25000,
     "dailyAppendTimeoutMsDefault": 10000,
@@ -104,7 +103,7 @@
         }
       },
       "idempotency": "not-required-read-only",
-      "errors": ["INVALID_INPUT", "PATH_INVALID", "READ_FAILED", "SCAN_LIMIT", "SUBPROCESS_TIMEOUT", "SUBPROCESS_OUTPUT_LIMIT", "CANCELLED"]
+      "errors": ["INVALID_INPUT", "PATH_INVALID", "READ_FAILED", "SCAN_LIMIT", "SUBPROCESS_OUTPUT_LIMIT", "CANCELLED"]
     },
     "obsidian_commit_meta": {
       "status": "mvp",
@@ -196,7 +195,7 @@
         }
       },
       "idempotency": "required for Streamable HTTP writes and optional for local stdio compatibility; same key and payload skips, same key with a different payload conflicts",
-      "errors": ["INVALID_INPUT", "PATH_INVALID", "CONFIG_INVALID", "FORBIDDEN", "IDEMPOTENCY_CONFLICT", "CONFLICT", "PARTIAL", "WRITE_FAILED", "KEEPER_PROTOCOL_ERROR", "SUBPROCESS_TIMEOUT", "SUBPROCESS_OUTPUT_LIMIT", "CANCELLED"]
+      "errors": ["INVALID_INPUT", "PATH_INVALID", "CONFIG_INVALID", "IDEMPOTENCY_CONFLICT", "CONFLICT", "PARTIAL", "WRITE_FAILED", "KEEPER_PROTOCOL_ERROR", "SUBPROCESS_TIMEOUT", "SUBPROCESS_OUTPUT_LIMIT", "CANCELLED"]
     },
     "obsidian_daily_append": {
       "status": "mvp",
@@ -246,7 +245,7 @@
         }
       },
       "idempotency": "required for Streamable HTTP writes and optional for local stdio compatibility; same key and payload skips, same key with a different payload conflicts; an exact heading hash skips while a strict abbreviation/full-hash relation conflicts without writing",
-      "errors": ["INVALID_INPUT", "PATH_INVALID", "CONFIG_INVALID", "FORBIDDEN", "IDEMPOTENCY_CONFLICT", "CONFLICT", "PARTIAL", "WRITE_FAILED", "KEEPER_PROTOCOL_ERROR", "SUBPROCESS_TIMEOUT", "SUBPROCESS_OUTPUT_LIMIT", "CANCELLED"]
+      "errors": ["INVALID_INPUT", "PATH_INVALID", "CONFIG_INVALID", "IDEMPOTENCY_CONFLICT", "CONFLICT", "PARTIAL", "WRITE_FAILED", "KEEPER_PROTOCOL_ERROR", "SUBPROCESS_TIMEOUT", "SUBPROCESS_OUTPUT_LIMIT", "CANCELLED"]
     }
   },
   "resources": {
@@ -321,7 +320,7 @@
     ]
   },
   "errors": {
-    "codes": ["INVALID_INPUT", "PATH_INVALID", "CONFIG_INVALID", "READ_FAILED", "SCAN_LIMIT", "METADATA_INCOMPLETE", "FORBIDDEN", "IDEMPOTENCY_CONFLICT", "CONFLICT", "PARTIAL", "WRITE_FAILED", "KEEPER_PROTOCOL_ERROR", "SUBPROCESS_TIMEOUT", "SUBPROCESS_OUTPUT_LIMIT", "CANCELLED"],
+    "codes": ["INVALID_INPUT", "PATH_INVALID", "CONFIG_INVALID", "READ_FAILED", "SCAN_LIMIT", "METADATA_INCOMPLETE", "IDEMPOTENCY_CONFLICT", "CONFLICT", "PARTIAL", "WRITE_FAILED", "KEEPER_PROTOCOL_ERROR", "SUBPROCESS_TIMEOUT", "SUBPROCESS_OUTPUT_LIMIT", "CANCELLED"],
     "schema": {
       "type": "object",
       "additionalProperties": false,
@@ -330,8 +329,8 @@
         "code": { "type": "string" },
         "detail": { "type": "string", "maxLength": 240 },
         "status": { "type": "string", "enum": ["conflict", "partial", "failed"] },
-        "request_id": { "type": "string" },
-        "idempotency_key": { "type": "string" },
+        "request_id": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "idempotency_key": { "type": "string", "maxLength": 240 },
         "path": { "type": "string" },
         "affected_paths": { "type": "array", "items": { "type": "string" } },
         "warnings": { "type": "array", "items": { "type": "string" } },

@@ -5,7 +5,7 @@
     "commit": "ba27a0443b85e5a818ddf68f8be97443a244d424",
     "path": "contract.json",
     "contractVersion": "0.1.6",
-    "sha256": "0583ed555485d004129d1b076cf2ffccf7e310382cabe80e9ad2594616cebbd6"
+    "sha256": "ce59ce1e8ff6ad2eb7b0dc14f08ab498666ce8c2d8b040060dd3875083e6123b"
   },
   "release": {
     "tag": "mcp-v0.2.9",

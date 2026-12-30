@@ -50,15 +50,20 @@
     { "uri": "obsidian://pending" }
   ],
   "errors": [
-    { "code": "INVALID_INPUT", "isError": true },
-    { "code": "PATH_INVALID", "isError": true },
-    { "code": "FORBIDDEN", "isError": true },
-    { "code": "CONFLICT", "isError": true },
-    { "code": "PARTIAL", "isError": true },
-    { "code": "WRITE_FAILED", "isError": true },
-    { "code": "KEEPER_PROTOCOL_ERROR", "isError": true },
-    { "code": "SUBPROCESS_TIMEOUT", "isError": true },
-    { "code": "SUBPROCESS_OUTPUT_LIMIT", "isError": true }
+    { "code": "INVALID_INPUT", "detail": "invalid tool input", "isError": true },
+    { "code": "PATH_INVALID", "detail": "requested path is not allowed", "isError": true },
+    { "code": "CONFIG_INVALID", "detail": "Obsidian configuration is invalid", "isError": true },
+    { "code": "READ_FAILED", "detail": "read failed", "isError": true },
+    { "code": "SCAN_LIMIT", "detail": "vault scan limit exceeded", "isError": true },
+    { "code": "METADATA_INCOMPLETE", "detail": "commit metadata was incomplete", "isError": true },
+    { "code": "IDEMPOTENCY_CONFLICT", "detail": "idempotency key already belongs to another save; to save this content as new, send it again with a new idempotency_key", "isError": true },
+    { "code": "CONFLICT", "detail": "write conflict", "isError": true },
+    { "code": "PARTIAL", "detail": "partial write occurred", "isError": true },
+    { "code": "WRITE_FAILED", "detail": "write failed", "isError": true },
+    { "code": "KEEPER_PROTOCOL_ERROR", "detail": "keeper result contract failed", "isError": true },
+    { "code": "SUBPROCESS_TIMEOUT", "detail": "subprocess timed out", "isError": true },
+    { "code": "SUBPROCESS_OUTPUT_LIMIT", "detail": "output limit exceeded", "isError": true },
+    { "code": "CANCELLED", "detail": "request cancelled", "isError": true }
   ],
   "writeStatuses": ["committed", "skipped", "partial", "conflict", "failed"]
 }
