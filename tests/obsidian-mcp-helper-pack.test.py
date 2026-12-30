@@ -594,6 +594,7 @@ class PackerHelperValidationTest(unittest.TestCase):
     def server_reference_inputs(self, contract: bytes) -> dict:
         return {
             "contract": {
+                "repository": "nhangen/obsidian-mcp",
                 "sha256": hashlib.sha256(contract).hexdigest(),
                 "contractVersion": 1,
                 "commit": "abc",
