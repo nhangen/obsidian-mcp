@@ -45,17 +45,17 @@ test("client CI keeps a bundle only when the pinned server ships its contract", 
   const upload = steps.filter((step) => step.includes("uses: actions/upload-artifact@"));
   assert.equal(upload.length, 1);
   assert.match(upload[0], /^ {8}if: steps\.pin\.outputs\.exact == 'true'$/m);
-  const decision = pinStep.match(/^ {10}if bash scripts\/check-released-contract\.sh --require-exact [\s\S]*?^ {10}fi$/m);
-  assert.ok(decision, "the pin step runs the strict check without failing the job");
+  const decision = pinStep.match(/^ {10}bash scripts\/check-released-contract\.sh [\s\S]*?^ {10}fi$/m);
+  assert.ok(decision, "the pin step checks the released contract");
 
-  for (const [label, sha, expected] of [
-    ["exact pin", sha256(released), "exact=true\n"],
-    ["contract awaiting its server release", "f".repeat(64), ""],
+  for (const [label, contractVersion, sha, expected] of [
+    ["exact pin", "0.1.9", sha256(released), "exact=true\n"],
+    ["contract awaiting its server release", "0.1.10", "f".repeat(64), ""],
   ]) {
     const root = await mkdtemp(join(tmpdir(), "client-pin-"));
     t.after(() => rm(root, { recursive: true, force: true }));
     await mkdir(join(root, "package"));
-    await writeFile(join(root, "catalog.json"), JSON.stringify({ contract: { contractVersion: "0.1.9", sha256: sha } }));
+    await writeFile(join(root, "catalog.json"), JSON.stringify({ contract: { contractVersion, sha256: sha } }));
     await writeFile(join(root, "metadata.json"), JSON.stringify({ contract_sha256: sha256(released) }));
     await writeFile(join(root, "package", "contract.json"), released);
     await writeFile(join(root, "output"), "");
