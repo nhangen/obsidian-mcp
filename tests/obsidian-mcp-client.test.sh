@@ -350,6 +350,21 @@ expect_error(
     "release.metadata.url",
     "stale metadata.url",
 )
+for field, entry_of in (
+    ("url", lambda c: c["release"]),
+    ("asset.url", lambda c: c["release"]["asset"]),
+    ("metadata.url", lambda c: c["release"]["metadata"]),
+):
+    for label, old, new in (
+        ("host", "https://github.com/", "https://example.invalid/"),
+        ("repository", "/nhangen/obsidian-mcp/", "/nhangen/other/"),
+    ):
+        def point_elsewhere(c, entry_of=entry_of, old=old, new=new):
+            entry = entry_of(c)
+            assert old in entry["url"]
+            entry["url"] = entry["url"].replace(old, new)
+
+        expect_error(point_elsewhere, f"release.{field}", f"release.{field} on another {label}")
 expect_error(
     lambda c: c["release"].update({"tag": c["release"]["tag"].removeprefix("mcp-v")}),
     "must start with 'mcp-v'",

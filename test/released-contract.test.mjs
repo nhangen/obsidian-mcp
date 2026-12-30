@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
@@ -36,3 +36,35 @@ for (const [label, { version, sha = "f".repeat(64), metadataSha = sha256(release
     assert.match(result.stdout + result.stderr, output);
   });
 }
+
+test("client CI keeps a bundle only when the pinned server ships its contract", async (t) => {
+  const workflow = await readFile(resolve(import.meta.dirname, "../.github/workflows/client.yml"), "utf8");
+  const steps = workflow.split(/\n(?= {6}- )/);
+  const pinStep = steps.find((step) => /^ {8}id: pin$/m.test(step));
+  assert.ok(pinStep, "a step has the id pin");
+  const upload = steps.filter((step) => step.includes("uses: actions/upload-artifact@"));
+  assert.equal(upload.length, 1);
+  assert.match(upload[0], /^ {8}if: steps\.pin\.outputs\.exact == 'true'$/m);
+  const decision = pinStep.match(/^ {10}bash scripts\/check-released-contract\.sh [\s\S]*?^ {10}fi$/m);
+  assert.ok(decision, "the pin step checks the released contract");
+
+  for (const [label, contractVersion, sha, expected] of [
+    ["exact pin", "0.1.9", sha256(released), "exact=true\n"],
+    ["contract awaiting its server release", "0.1.10", "f".repeat(64), ""],
+  ]) {
+    const root = await mkdtemp(join(tmpdir(), "client-pin-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    await mkdir(join(root, "package"));
+    await writeFile(join(root, "catalog.json"), JSON.stringify({ contract: { contractVersion, sha256: sha } }));
+    await writeFile(join(root, "metadata.json"), JSON.stringify({ contract_sha256: sha256(released) }));
+    await writeFile(join(root, "package", "contract.json"), released);
+    await writeFile(join(root, "output"), "");
+    const result = spawnSync("bash", ["-e", "-c", decision[0]], {
+      cwd: resolve(import.meta.dirname, ".."),
+      encoding: "utf8",
+      env: { ...process.env, catalog: join(root, "catalog.json"), server: root, metadata: "metadata.json", GITHUB_OUTPUT: join(root, "output") },
+    });
+    assert.equal(result.status, 0, `${label}: ${result.stderr}`);
+    assert.equal(await readFile(join(root, "output"), "utf8"), expected, label);
+  }
+});

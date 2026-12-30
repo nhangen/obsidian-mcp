@@ -83,6 +83,7 @@ jobs:
           cp packages/client/vendor/mcp-remote-read/build-package-lock.json "$RUNNER_TEMP/bridge-dependency-audit/package-lock.json"
           python3 -c 'import os, runpy; from pathlib import Path; build = runpy.run_path("packages/client/vendor/mcp-remote-read/build.py"); build["audit_dependencies"](Path(os.environ["RUNNER_TEMP"]) / "bridge-dependency-audit", dict(os.environ))'
       - name: Install the pinned server for the capture pairing test
+        id: pin
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -101,6 +102,12 @@ jobs:
           ' "$server/$metadata"
           tar -xzf "$server/$asset" -C "$server"
           bash scripts/check-released-contract.sh "$catalog" "$server/$metadata" "$server/package/contract.json"
+          # Client releases are published from this job's artifact.
+          if bash scripts/check-released-contract.sh --require-exact "$catalog" "$server/$metadata" "$server/package/contract.json"; then
+            echo "exact=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Not keeping the client bundle: the pinned server does not ship this contract."
+          fi
           cp "$server/package/dist/runtime-lock.json" "$server/package/package-lock.json"
           npm ci --omit=dev --ignore-scripts --prefix "$server/package"
           echo "OBSIDIAN_MCP_TEST_RELEASE_SERVER=$server/package/dist/http.mjs" >> "$GITHUB_ENV"
@@ -127,6 +134,7 @@ jobs:
           cd "$RUNNER_TEMP"
           sha256sum obsidian-mcp-client.tgz obsidian-mcp-client.release.json obsidian-mcp-client-install > obsidian-mcp-client.sha256
       - name: Retain bundle with POSIX modes and external trust metadata
+        if: steps.pin.outputs.exact == 'true'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: portable-client-${{ github.sha }}
