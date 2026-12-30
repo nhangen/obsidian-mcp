@@ -456,7 +456,8 @@ test("obsidian_keeper_save target alias preserves fallback path and affected_pat
   const vault = join(fixture, "vault");
   const config = join(fixture, "obsidian.local.md");
   await mkdir(vault);
-  // Omit daily_path so session_link_date triggers CONFIG_INVALID via writeRequestFallback.
+  // Without daily_path, session_link_date fails before the save runs, so the
+  // paths in the result come from writeRequestFallback.
   await writeFile(config, `---\nvault_path: ${vault}\n---\n`);
 
   const server = startServer(config, { MCP_STDIO_PROFILE: "write" });
@@ -492,7 +493,18 @@ test("obsidian_keeper_save target alias preserves fallback path and affected_pat
   assert.equal(withTarget.result.structuredContent.error_code, "CONFIG_INVALID");
   assert.equal(withTarget.result.structuredContent.path, "Inbox/AliasTest.md");
   assert.equal(withTarget.result.structuredContent.path, withFolderHint.result.structuredContent.path);
+  assert.deepEqual(withTarget.result.structuredContent.affected_paths, ["Inbox/AliasTest.md", "Inbox/INDEX.md"]);
   assert.deepEqual(withTarget.result.structuredContent.affected_paths, withFolderHint.result.structuredContent.affected_paths);
+
+  const withBoth = await server.request({
+    jsonrpc: "2.0", id: 4, method: "tools/call",
+    params: {
+      name: "obsidian_keeper_save",
+      arguments: { title: "AliasTest", body: "hello", resolved: true, folder_hint: "Inbox", target: "Other", session_link_date: "2026-12-29" },
+    },
+  }, 4);
+  assert.equal(withBoth.result.structuredContent.error_code, "CONFIG_INVALID");
+  assert.equal(withBoth.result.structuredContent.path, "Inbox/AliasTest.md", "folder_hint wins, as it does in the save itself");
 });
 
 test("createServer defaults to read scopes for direct callers", async (t) => {
