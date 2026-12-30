@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
+import { z } from "zod";
 
 const contract = JSON.parse(await readFile(new URL("../contract.json", import.meta.url), "utf8"));
 const fixtures = JSON.parse(await readFile(new URL("./fixtures/contract-fixtures.json", import.meta.url), "utf8"));
+const packageManifest = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
 
 test("pins the MCP protocol and transport boundary", () => {
-  assert.equal(contract.protocol.sdk, "@modelcontextprotocol/server@2.0.0");
+  assert.equal(contract.protocol.sdk, `@modelcontextprotocol/server@${packageManifest.dependencies["@modelcontextprotocol/server"]}`);
+  assert.equal(contract.protocol.node, packageManifest.engines.node);
   assert.equal(contract.protocol.modernRevision, "2026-07-28");
   assert.deepEqual(contract.protocol.compatibilityRevisions, ["2025-11-25"]);
   assert.deepEqual(contract.protocol.transports.mvp, ["stdio", "streamable-http"]);
@@ -90,11 +93,48 @@ test("pins tool surface including write tools", () => {
     "status", "request_id", "idempotency_key", "path", "affected_paths", "warnings", "recovery", "error_code", "retryable"
   ]);
   assert.deepEqual(contract.tools.obsidian_daily_append.resultSchema.required, contract.tools.obsidian_keeper_save.resultSchema.required);
-  assert.ok(contract.tools.obsidian_keeper_save.errors.includes("KEEPER_PROTOCOL_ERROR"));
-  assert.ok(contract.tools.obsidian_keeper_save.errors.includes("SUBPROCESS_OUTPUT_LIMIT"));
-  assert.ok(contract.tools.obsidian_daily_append.errors.includes("CONFIG_INVALID"));
+  const writeErrors = [
+    "INVALID_INPUT", "PATH_INVALID", "CONFIG_INVALID", "IDEMPOTENCY_CONFLICT", "CONFLICT", "PARTIAL", "WRITE_FAILED",
+    "KEEPER_PROTOCOL_ERROR", "SUBPROCESS_TIMEOUT", "SUBPROCESS_OUTPUT_LIMIT", "CANCELLED",
+  ];
+  // obsidian-mcp-capture-commit reads the daily-append list at runtime and drops
+  // the recovery advice of any code missing from it, so the lists are exact.
+  assert.deepEqual(Object.fromEntries(Object.entries(contract.tools).map(([name, { errors }]) => [name, errors])), {
+    obsidian_find_notes: ["INVALID_INPUT", "PATH_INVALID", "READ_FAILED", "SCAN_LIMIT", "SUBPROCESS_OUTPUT_LIMIT", "CANCELLED"],
+    obsidian_commit_meta: [
+      "INVALID_INPUT", "PATH_INVALID", "CONFIG_INVALID", "METADATA_INCOMPLETE", "READ_FAILED",
+      "SUBPROCESS_TIMEOUT", "SUBPROCESS_OUTPUT_LIMIT", "CANCELLED",
+    ],
+    obsidian_keeper_save: writeErrors,
+    obsidian_daily_append: writeErrors,
+  });
+  assert.deepEqual(
+    [...contract.errors.codes].sort(),
+    [...new Set(Object.values(contract.tools).flatMap(({ errors }) => errors))].sort(),
+    "contract.errors.codes must be exactly the codes the tools declare",
+  );
   assert.equal(contract.tools.obsidian_daily_append.inputSchema.properties.skip_if_hash.minLength, 7);
   assert.deepEqual(fixtures.toolCalls.map(({ name }) => name), Object.keys(contract.tools));
+});
+
+function assertMatches(schema, value, label) {
+  const result = z.fromJSONSchema(schema).safeParse(value);
+  assert.ok(result.success, `${label}: ${JSON.stringify(result.error?.issues)}`);
+}
+
+test("validates contract fixtures against contract input, result and error schemas", () => {
+  for (const { name, arguments: input, result } of fixtures.toolCalls) {
+    assertMatches(contract.tools[name].inputSchema, input, `${name} arguments`);
+    assertMatches(contract.tools[name].resultSchema, result, `${name} result`);
+  }
+  for (const { isError, ...payload } of fixtures.errors) {
+    assert.equal(isError, true);
+    assertMatches(contract.errors.schema, payload, `${payload.code} error`);
+  }
+  assert.deepEqual(fixtures.errors.map(({ code }) => code).sort(), [...contract.errors.codes].sort());
+  const { request_id, idempotency_key } = contract.tools.obsidian_keeper_save.resultSchema.properties;
+  assert.deepEqual(contract.errors.schema.properties.request_id, request_id);
+  assert.deepEqual(contract.errors.schema.properties.idempotency_key, idempotency_key);
 });
 
 test("pins read prompts and released write status", () => {
@@ -117,13 +157,10 @@ test("pins read prompts and released write status", () => {
   assert.equal(contract.writes.released, true);
   assert.equal(contract.writes.mvp, true);
   assert.deepEqual(contract.writes.statuses, fixtures.writeStatuses);
-  assert.ok(fixtures.errors.every(({ isError }) => isError === true));
   assert.ok(contract.cancellation.handlerSignal.includes("mcpReq.signal"));
-  assert.ok(contract.tools.obsidian_commit_meta.errors.includes("PATH_INVALID"));
   assert.equal(contract.tools.obsidian_commit_meta.resultSchema.properties.repositoryPath, undefined);
   assert.equal(contract.limits.maxScanEntries, 50000);
   assert.equal(contract.limits.maxScanBytes, 268435456);
-  assert.ok(contract.tools.obsidian_find_notes.errors.includes("PATH_INVALID"));
   assert.equal(contract.limits.httpRequestTimeoutMsDefault, 30000);
   assert.deepEqual(contract.errors.schema.required, ["code", "detail"]);
 });

@@ -12,6 +12,7 @@ import { keeperDiagnostics, keeperProgress, keeperSave, noteWrittenStopOutcome, 
 import { stopChild } from "./helpers/child.mjs";
 
 const packageRoot = resolve(dirname(new URL(import.meta.url).pathname), "..");
+const contract = JSON.parse(await readFile(join(packageRoot, "contract.json"), "utf8"));
 
 const keyed = Object.freeze({
   status: "failed",
@@ -38,7 +39,37 @@ test("subprocess caps default to 25 s for keeper saves, 10 s for daily appends, 
     `const m = await import(${JSON.stringify(pathToFileURL(join(packageRoot, "src", "stdio.mjs")).href)});
      process.stdout.write(JSON.stringify(m.subprocessTimeouts));`], { env, encoding: "utf8", timeout: 20_000 });
   assert.equal(result.status, 0, result.stderr);
-  assert.deepEqual(JSON.parse(result.stdout), { commitMeta: 5_000, keeperSave: 25_000, dailyAppend: 10_000 });
+  const defaults = JSON.parse(result.stdout);
+  assert.deepEqual(defaults, { commitMeta: 5_000, keeperSave: 25_000, dailyAppend: 10_000 });
+  assert.deepEqual({
+    commitMeta: contract.limits.commitMetaTimeoutMsDefault,
+    keeperSave: contract.limits.keeperSaveTimeoutMsDefault,
+    dailyAppend: contract.limits.dailyAppendTimeoutMsDefault,
+  }, defaults);
+  assert.equal(contract.limits.subprocessTimeoutMs, undefined, "no single cap applies to every subprocess");
+});
+
+test("the real keeper emits every progress marker the parser knows", { timeout: 30_000 }, async (t) => {
+  const vault = await mkdtemp(join(tmpdir(), "keeper-markers-"));
+  t.after(() => rm(vault, { recursive: true, force: true }));
+  await mkdir(join(vault, "Inbox"));
+  await mkdir(join(vault, "Daily"));
+  const result = spawnSync("bash", [
+    join(packageRoot, "helpers", "keeper"), "insert", "--vault", vault, "--target", "Inbox/Markers.md", "--title", "Markers",
+    "--request-id", "markers", "--idempotency-key", "markers-1", "--session-link-date", "2026-12-29", "--daily-path", "Daily", "--format", "json",
+  ], { env: { ...process.env, KEEPER_PROGRESS_TOKEN: "tok" }, input: "Body", encoding: "utf8", timeout: 25_000 });
+  assert.equal(result.status, 0, result.stderr);
+  const markers = result.stderr.split("\n").filter((line) => line.startsWith("keeper-progress "));
+  assert.deepEqual(markers, [
+    "keeper-progress tok: note-written pending=index,daily-link,idempotency",
+    "keeper-progress tok: index-written",
+    "keeper-progress tok: daily-link-written",
+    "keeper-progress tok: idempotency-written",
+  ]);
+  const steps = ["INDEX", "daily Session Link", "idempotency record (retry with the same idempotency_key)"];
+  for (let count = 1; count <= markers.length; count++) {
+    assert.deepEqual(keeperProgress(markers.slice(0, count).join("\n"), "tok"), { noteWritten: true, unfinished: steps.slice(count - 1) });
+  }
 });
 
 test("progress parser accepts only this run's token and the pinned events", { timeout: 10_000 }, () => {

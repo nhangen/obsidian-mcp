@@ -157,6 +157,8 @@ test("stdio server exposes read-only tools with clean MCP framing", async (t) =>
   for (const tool of tools.result.tools) {
     const { $schema, ...advertisedInputSchema } = tool.inputSchema;
     assert.deepEqual(advertisedInputSchema, contract.tools[tool.name].inputSchema);
+    const { $schema: _outSchema, ...advertisedOutputSchema } = tool.outputSchema;
+    assert.deepEqual(advertisedOutputSchema, contract.tools[tool.name].resultSchema);
     assert.deepEqual(tool.annotations, contract.tools[tool.name].annotations);
   }
   assert.equal(searchTool.inputSchema.type, "object");
@@ -443,8 +445,66 @@ test("stdio write profile exposes write tools only when explicitly enabled", asy
   for (const tool of tools.result.tools) {
     const { $schema, ...advertisedInputSchema } = tool.inputSchema;
     assert.deepEqual(advertisedInputSchema, contract.tools[tool.name].inputSchema);
+    const { $schema: _outSchema, ...advertisedOutputSchema } = tool.outputSchema;
+    assert.deepEqual(advertisedOutputSchema, contract.tools[tool.name].resultSchema);
     assert.deepEqual(tool.annotations, contract.tools[tool.name].annotations);
   }
+});
+
+test("obsidian_keeper_save target alias preserves fallback path and affected_paths on failure", async (t) => {
+  const fixture = await mkdtemp(join(tmpdir(), "mcp-target-alias-fallback-"));
+  const vault = join(fixture, "vault");
+  const config = join(fixture, "obsidian.local.md");
+  await mkdir(vault);
+  // Without daily_path, session_link_date fails before the save runs, so the
+  // paths in the result come from writeRequestFallback.
+  await writeFile(config, `---\nvault_path: ${vault}\n---\n`);
+
+  const server = startServer(config, { MCP_STDIO_PROFILE: "write" });
+  t.after(async () => {
+    await stopChild(server.child);
+    await rm(fixture, { recursive: true, force: true });
+  });
+
+  await server.request({
+    jsonrpc: "2.0", id: 1, method: "initialize",
+    params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "alias-fallback-test", version: "1" } },
+  }, 1);
+  server.notification({ jsonrpc: "2.0", method: "notifications/initialized" });
+
+  const withFolderHint = await server.request({
+    jsonrpc: "2.0", id: 2, method: "tools/call",
+    params: {
+      name: "obsidian_keeper_save",
+      arguments: { title: "AliasTest", body: "hello", resolved: true, folder_hint: "Inbox", session_link_date: "2026-12-29" },
+    },
+  }, 2);
+  const withTarget = await server.request({
+    jsonrpc: "2.0", id: 3, method: "tools/call",
+    params: {
+      name: "obsidian_keeper_save",
+      arguments: { title: "AliasTest", body: "hello", resolved: true, target: "Inbox", session_link_date: "2026-12-29" },
+    },
+  }, 3);
+
+  assert.equal(withFolderHint.result.isError, true);
+  assert.equal(withTarget.result.isError, true);
+  assert.equal(withFolderHint.result.structuredContent.error_code, "CONFIG_INVALID");
+  assert.equal(withTarget.result.structuredContent.error_code, "CONFIG_INVALID");
+  assert.equal(withTarget.result.structuredContent.path, "Inbox/AliasTest.md");
+  assert.equal(withTarget.result.structuredContent.path, withFolderHint.result.structuredContent.path);
+  assert.deepEqual(withTarget.result.structuredContent.affected_paths, ["Inbox/AliasTest.md", "Inbox/INDEX.md"]);
+  assert.deepEqual(withTarget.result.structuredContent.affected_paths, withFolderHint.result.structuredContent.affected_paths);
+
+  const withBoth = await server.request({
+    jsonrpc: "2.0", id: 4, method: "tools/call",
+    params: {
+      name: "obsidian_keeper_save",
+      arguments: { title: "AliasTest", body: "hello", resolved: true, folder_hint: "Inbox", target: "Other", session_link_date: "2026-12-29" },
+    },
+  }, 4);
+  assert.equal(withBoth.result.structuredContent.error_code, "CONFIG_INVALID");
+  assert.equal(withBoth.result.structuredContent.path, "Inbox/AliasTest.md", "folder_hint wins, as it does in the save itself");
 });
 
 test("createServer defaults to read scopes for direct callers", async (t) => {

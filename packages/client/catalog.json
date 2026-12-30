@@ -4,8 +4,8 @@
     "repository": "nhangen/obsidian-mcp",
     "commit": "ba27a0443b85e5a818ddf68f8be97443a244d424",
     "path": "contract.json",
-    "contractVersion": "0.1.5",
-    "sha256": "24ec53eb96a1afcc06374985e36a1946fb842a34bf4c51af45e4a83cb97737b7"
+    "contractVersion": "0.1.6",
+    "sha256": "ce59ce1e8ff6ad2eb7b0dc14f08ab498666ce8c2d8b040060dd3875083e6123b"
   },
   "release": {
     "tag": "mcp-v0.2.9",

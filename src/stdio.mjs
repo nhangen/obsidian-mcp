@@ -653,7 +653,7 @@ function writeRequestFallback(toolName, args, configuration) {
     ? values.idempotency_key
     : "";
   if (toolName === "obsidian_keeper_save") {
-    const target = normalizedKeeperSaveTarget(values.title, values.folder_hint);
+    const target = normalizedKeeperSaveTarget(values.title, values.folder_hint || values.target);
     const linked = target && typeof values.session_link_date === "string" && isCalendarDate(values.session_link_date) && configuration.dailyPath
       ? [`${configuration.dailyPath}/${values.session_link_date}.md`]
       : [];
@@ -717,12 +717,12 @@ function compatibleKeeperExit(code, outcome) {
 }
 
 // Progress markers: `keeper-progress <token>: <event>` lines on the keeper's
-// stderr (see keeper_progress in scripts/keeper). tests/keeper-progress.sh is
-// the protocol contract; this parser must accept exactly what it pins. Steps
-// are named the way a caller recognizes them; a step this adapter does not
-// know is reported by its raw name. The daily link is pending only when the
-// save passed session_link_date, and the idempotency record is the implicit
-// last step of every keyed insert.
+// stderr (see keeper_progress in helpers/keeper). test/keeper-outcomes.test.mjs
+// checks this parser against the markers the real keeper emits. Steps are named
+// the way a caller recognizes them; a step this adapter does not know is
+// reported by its raw name. The daily link is pending only when the save passed
+// session_link_date, and the idempotency record is the implicit last step of
+// every keyed insert.
 const keeperStepNames = Object.freeze({
   index: "INDEX",
   "daily-link": "daily Session Link",
@@ -1176,14 +1176,13 @@ function errorResult(error) {
   const knownCodes = new Set([
     "INVALID_INPUT", "PATH_INVALID", "READ_FAILED", "SCAN_LIMIT",
     "METADATA_INCOMPLETE", "SUBPROCESS_TIMEOUT", "SUBPROCESS_OUTPUT_LIMIT",
-    "CANCELLED", "FORBIDDEN", "CONFIG_INVALID", "CONFLICT", "IDEMPOTENCY_CONFLICT", "PARTIAL", "WRITE_FAILED", "KEEPER_PROTOCOL_ERROR"
+    "CANCELLED", "CONFIG_INVALID", "CONFLICT", "IDEMPOTENCY_CONFLICT", "PARTIAL", "WRITE_FAILED", "KEEPER_PROTOCOL_ERROR"
   ]);
   const code = knownCodes.has(error?.code) ? error.code : "READ_FAILED";
   const genericDetail = {
     INVALID_INPUT: "invalid tool input",
     PATH_INVALID: "requested path is not allowed",
     CONFIG_INVALID: "Obsidian configuration is invalid",
-    FORBIDDEN: "insufficient scope",
     CONFLICT: "write conflict",
     IDEMPOTENCY_CONFLICT: "idempotency key already belongs to another save; to save this content as new, send it again with a new idempotency_key",
     PARTIAL: "partial write occurred",

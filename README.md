@@ -723,8 +723,8 @@ does not fit.
 When a keeper save is stopped after the note itself was written (its cap, its
 output limit, or the keeper exiting without a result), the result carries that
 code (`SUBPROCESS_TIMEOUT`, for example) and its warnings and
-`recovery.action` name the unfinished steps. `obsidian_keeper_save` does not
-link a daily note, so those are `INDEX` and, for a keyed save, the idempotency
+`recovery.action` name the unfinished steps: `INDEX`, the daily Session Link
+when `session_link_date` was sent, and, for a keyed save, the idempotency
 record. Do not write the note again. If the save had an idempotency key, the
 result is `partial` with `retryable: true`: retry with that key, after raising
 `MCP_KEEPER_SAVE_TIMEOUT_MS` when the cap was the cause (the same cap would
@@ -762,7 +762,15 @@ of lines, 80% of branches, and 90% of functions. Run the same checks locally wit
 A pushed `mcp-vVERSION` tag must match the package version exactly. The workflow
 retains the tested tarball and release metadata as a CI artifact and inspects
 the npm tarball without uploading it. Tag builds publish both files as GitHub Release
-assets. Before enabling npm publication:
+assets.
+
+`contract.json` records the exact `@modelcontextprotocol/server` version, so
+updating that dependency also means updating `protocol.sdk` there and the
+contract `sha256` in `packages/client/catalog.json`. If the current
+`contractVersion` is already released, raise it in both files and in
+`tests/obsidian-mcp-client.test.sh`.
+
+Before enabling npm publication:
 
 1. Configure a ruleset that restricts creation of `mcp-v*` tags to release
    maintainers and prohibits updating or deleting existing release tags.

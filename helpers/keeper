@@ -96,9 +96,9 @@ keeper_emit_outcome() {
 # the keeper mid-write (the MCP adapter) to say what is left. Off unless
 # KEEPER_PROGRESS_TOKEN is set; JSON format only; one stderr line per step,
 # tagged with the caller's per-run token so no other stderr text (a file name
-# in a diagnostic, say) can pass for one. The line format is a protocol:
-# tests/keeper-progress.sh is its contract, and the adapter's parser
-# (keeperProgress in packages/mcp-server/src/stdio.mjs) must match it.
+# in a diagnostic, say) can pass for one. The line format is a protocol
+# verified by test/keeper-outcomes.test.mjs, and the adapter's parser
+# (keeperProgress in src/stdio.mjs) must match it.
 keeper_progress() {
   [ "$KEEPER_FORMAT" = json ] || return 0
   case "${KEEPER_PROGRESS_TOKEN:-}" in ''|*[!A-Za-z0-9]*) return 0 ;; esac
